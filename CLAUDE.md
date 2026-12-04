@@ -68,6 +68,14 @@ decision gets a new ADR that supersedes the old one; never rewrite a historical 
   `origin/main`.
 - One branch per PR off an up-to-date `origin/main`. Never push to `main`, never merge your own PR,
   and never create or push a release tag — release tags belong to the human maintainer.
+- Independent tasks may run concurrently; dependencies decide the order, not a limit on open PRs
+  (platform ADR 0106). Work each task in **its own Git worktree and branch**, never one another
+  thread is using. Coordinate changes another thread also makes, such as shared files, migrations,
+  and CI workflows, and bring your PR up to date with `origin/main`, its checks passing, before it
+  merges. Signage is developed, versioned, and released on its own, against published Ekklesia
+  contracts only, never an unreleased Ekklesia branch. This authorizes no work: Stage 2.6's module
+  implementation (Track B) waits until Ekklesia's Stage 2.5a is complete and released, and every
+  review, verification, and release requirement here still applies.
 - Never start the **Release Signage** workflow (other than as a dry run you were asked for). A release
   is made only by that workflow, started by a maintainer listed in `.github/release-maintainers.txt`
   (`docs/releasing.md`, ADR 0009): there is no version-bump pull request. Do not edit the version in
