@@ -1,0 +1,1583 @@
+/*
+ * The Signage management UI's own stylesheet.
+ *
+ * Compiled into the declared browser artifact as text and installed by the host into this artifact's
+ * isolated root at mount (ADR 0040), so these selectors reach nothing outside Signage and nothing
+ * outside Signage reaches in.
+ *
+ * Every value is either a registered Ekklesia token or a private `--signage-*` alias derived from
+ * one. Signage declares no `--ekklesia-*` property: those belong to the platform's global theme, and
+ * the build rejects a stylesheet that invents one (ADR 0039). Nothing here recolours a provider's
+ * output or an uploaded image — the Dashboard's theme is the Dashboard's, and a television's content
+ * belongs to whoever made it.
+ *
+ * Layout responds to the room the page really has, not to the window. The Dashboard's sidebar (open,
+ * collapsed to a rail, or a phone drawer) decides that, so every responsive rule is a container query
+ * on `.signage-page` rather than a media query. Three widths matter: wide (a desktop with the sidebar
+ * open), medium (a tablet, or a collapsed phone-sized column beside a rail), and narrow (a phone).
+ */
+
+/*
+ * The box model for the tree Signage owns.
+ *
+ * An isolated root inherits nothing from the page around it, and the platform's stylesheet declares
+ * no reset of its own — so under the initial `content-box` a `.ek-control`, which is `width: 100%`,
+ * is laid out wider than the field containing it by its own padding and border, and slides under
+ * whatever sits beside it. Setting the box model once here fixes that everywhere, rather than
+ * subtracting padding by hand in each panel.
+ */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+:host {
+  --signage-gap: var(--ekklesia-spacing-xl);
+  --signage-gap-tight: var(--ekklesia-spacing-sm);
+  --signage-panel-radius: var(--ekklesia-radius-lg);
+  --signage-thumbnail-width: 220px;
+  --signage-touch-height: var(--ekklesia-control-height-lg);
+}
+
+/*
+ * One page, one width.
+ *
+ * `container-type: inline-size` makes the page the thing the layout queries below measure. It also
+ * fixes the page's width from its parent rather than from its content, so a long list arriving, or a
+ * page that is wider inside than the room it has, cannot widen or narrow it. (The Dashboard reserves
+ * the scroll bar's width itself, so a short page and a long one sit in the same column.)
+ */
+.signage-page {
+  container: signage / inline-size;
+  display: grid;
+  gap: var(--ekklesia-spacing-lg);
+  grid-auto-rows: max-content;
+}
+
+.signage-workspace {
+  display: grid;
+  min-width: 0;
+}
+
+/* The shared field is a one-column grid whose column sizes to its widest child, so a select with a long
+   choice in it, or a long label, could stretch a narrow card or row. One column that can shrink, and a
+   control that fills it, keeps every field inside the room it was given. */
+.signage-page .ek-field {
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+}
+
+.signage-placeholder {
+  display: grid;
+  gap: var(--signage-gap-tight);
+}
+
+.signage-columns {
+  display: grid;
+  gap: var(--signage-gap);
+  min-width: 0;
+}
+
+.signage-muted {
+  color: var(--ekklesia-text-secondary);
+  font-size: var(--ekklesia-typography-size-sm);
+  margin: 0;
+}
+
+/* A badge in a panel's header is sized by what it says; the header stacks its parts on a phone and
+   would otherwise stretch it across the whole width. */
+.signage-chip-slot {
+  display: inline-flex;
+  justify-self: start;
+}
+
+.signage-link-button {
+  text-decoration: none;
+}
+
+.signage-inline-form {
+  align-items: end;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--signage-gap-tight);
+}
+
+/*
+ * A labelled control beside the button that submits it. The field takes the width its control asks
+ * for and is allowed to shrink below it, so a narrow header squeezes the control rather than sliding
+ * the button on top of it.
+ */
+.signage-inline-form > .ek-field {
+  min-width: 0;
+  position: relative;
+}
+
+.signage-inline-form .ek-control {
+  min-width: 0;
+}
+
+.signage-failure {
+  margin-block-start: var(--signage-gap-tight);
+}
+
+/*
+ * A list row that carries a name beside its metadata. The platform's list item is a plain block, so
+ * without this the two run together into one unreadable word — and the row's own children already
+ * assume a flex line.
+ */
+.signage-row {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ekklesia-spacing-sm);
+}
+
+.signage-row__name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* A thumbnail beside a name: one size and shape everywhere an image appears in a list. */
+.signage-thumb {
+  aspect-ratio: 16 / 9;
+  background: var(--ekklesia-background-inset);
+  border-radius: var(--ekklesia-radius-sm);
+  display: block;
+  flex: 0 0 auto;
+  height: 2.5rem;
+  object-fit: contain;
+  width: auto;
+}
+
+.signage-thumb--none {
+  align-items: center;
+  color: var(--ekklesia-text-muted);
+  display: inline-flex;
+  justify-content: center;
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * Images.
+ * ------------------------------------------------------------------------------------------- */
+
+.signage-upload-trigger {
+  cursor: pointer;
+  display: inline-flex;
+  position: relative;
+}
+
+/* Visually hidden, but still the real control: the keyboard reaches it, and its focus is drawn on the
+   button that stands in for it. */
+.signage-upload-input {
+  height: 1px;
+  opacity: 0;
+  position: absolute;
+  width: 1px;
+}
+
+/* `:where` keeps this rule from outranking the layout rules for the same button further down. */
+:where(.signage-upload-trigger:focus-within) > .ek-button {
+  outline: var(--ekklesia-state-focus-visible-width) solid var(--ekklesia-accent-focus);
+  outline-offset: var(--ekklesia-state-focus-visible-offset);
+}
+
+.signage-uploads {
+  display: grid;
+  gap: var(--signage-gap-tight);
+  justify-items: start;
+}
+
+.signage-uploads > .ek-list {
+  width: 100%;
+}
+
+.signage-uploads__message {
+  color: var(--ekklesia-text-secondary);
+  font-size: var(--ekklesia-typography-size-sm);
+}
+
+.signage-image-grid {
+  display: grid;
+  gap: var(--signage-gap);
+  grid-template-columns: repeat(auto-fill, minmax(var(--signage-thumbnail-width), 1fr));
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+/* Library tools: find by name, choose the order, and say how many are showing. */
+.signage-library-tools {
+  align-items: end;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--signage-gap-tight) var(--ekklesia-spacing-md);
+}
+
+.signage-library-tools > .ek-field {
+  min-width: 0;
+}
+
+.signage-library-tools > .ek-field:first-child {
+  flex: 1 1 14rem;
+}
+
+.signage-library-sort {
+  flex: 0 1 12rem;
+}
+
+/* The folders: one chip each, wrapping, with the chosen one filled. All images and Not in a folder are
+   always first, so it is never unclear which of the three kinds of view is open. */
+.signage-folder-bar {
+  border: 0;
+  display: flex;
+  margin: 0;
+  min-width: 0;
+  padding: 0;
+  flex-wrap: wrap;
+  gap: var(--ekklesia-spacing-xs);
+}
+
+.signage-folder-chip {
+  max-width: 100%;
+}
+
+.signage-folder-chip__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.signage-folder-chip__count {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.8;
+}
+
+.signage-folder-tip {
+  margin: 0;
+}
+
+/* What is open, said once in words: the folder's name, how many pictures, and what can be done to it. */
+.signage-library-view {
+  align-items: center;
+  border-block-end: var(--ekklesia-border-width) solid var(--ekklesia-border-divider);
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ekklesia-spacing-xs) var(--ekklesia-spacing-md);
+  padding-block-end: var(--ekklesia-spacing-xs);
+}
+
+.signage-library-view__title {
+  font-size: var(--ekklesia-typography-size-lg);
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.signage-library-view__actions {
+  display: flex;
+  gap: var(--ekklesia-spacing-2xs);
+  margin-inline-start: auto;
+}
+
+.signage-image__folder {
+  min-width: 0;
+}
+
+.signage-library-count {
+  margin: 0;
+}
+
+/*
+ * One card, always the same three parts at the same sizes: a fixed picture frame, a one-line name
+ * block, and the actions pinned to the bottom. The grid row stretches every card to the tallest, and
+ * the middle part takes the slack, so a long name or an expiry badge on one card never moves a button
+ * on its neighbour.
+ */
+.signage-image {
+  background: var(--ekklesia-background-surface);
+  border: var(--ekklesia-border-width) solid var(--ekklesia-border-divider);
+  border-radius: var(--ekklesia-radius-md);
+  display: grid;
+  gap: var(--ekklesia-spacing-sm);
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto 1fr auto;
+  min-width: 0;
+  overflow: hidden;
+  padding: var(--ekklesia-spacing-md);
+}
+
+/* The frame is a fixed 16:9 box. The picture fits inside it whole (contain), never cropped and never
+   stretched, with the frame's own ground showing as letterbox or pillarbox bars. */
+.signage-image__frame {
+  align-items: center;
+  aspect-ratio: 16 / 9;
+  background: var(--ekklesia-background-inset);
+  border-radius: var(--ekklesia-radius-sm);
+  display: flex;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.signage-image__thumbnail {
+  display: block;
+  height: 100%;
+  object-fit: contain;
+  width: 100%;
+}
+
+.signage-image__missing {
+  color: var(--ekklesia-text-muted);
+  font-size: var(--ekklesia-typography-size-sm);
+}
+
+.signage-image__meta {
+  align-content: start;
+  display: grid;
+  gap: var(--ekklesia-spacing-2xs);
+  /* One column that may shrink: a select or a long name inside never widens the card past its grid cell. */
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+}
+
+/* A badge is sized by what it says, not by the column it lands in. */
+.signage-image__expiry {
+  justify-self: start;
+}
+
+/* The name's row: always as tall as the rename box, so the card does not change height when one
+   appears in its place. */
+.signage-image__title {
+  align-items: center;
+  display: flex;
+  min-height: var(--ekklesia-control-height-md);
+  min-width: 0;
+}
+
+.signage-page .signage-image__name-input {
+  min-width: 0;
+  width: 100%;
+}
+
+/* One line, ending in an ellipsis; the full name is the tooltip and the rename field. */
+.signage-image__name {
+  min-width: 0;
+  font-weight: var(--ekklesia-typography-weight-medium);
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.signage-image__detail {
+  color: var(--ekklesia-text-secondary);
+  font-size: var(--ekklesia-typography-size-sm);
+  margin: 0;
+  /* One line always: a note or a refusal replaces the size and date here and never adds a row. */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.signage-image__detail[data-problem="true"] {
+  color: var(--ekklesia-text-danger);
+}
+
+.signage-confirm-inline {
+  display: grid;
+  gap: var(--ekklesia-spacing-xs);
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/* Two equal buttons side by side, whatever the card says above them. Armed, the delete confirmation
+   needs the whole row, so the other button steps aside. */
+.signage-image__actions {
+  display: grid;
+  gap: var(--ekklesia-spacing-xs);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.signage-image__actions > .ek-button {
+  min-width: 0;
+  width: 100%;
+}
+
+.signage-image__actions:has(.signage-confirm-inline) {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.signage-image__actions:has(.signage-confirm-inline) > .ek-button {
+  display: none;
+}
+
+.signage-image__actions .signage-image__actions .signage-confirm-inline > .ek-button {
+  min-width: 0;
+  white-space: normal;
+  width: 100%;
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * Timelines.
+ * ------------------------------------------------------------------------------------------- */
+
+.signage-timeline-list,
+.signage-slot-list,
+.signage-picker__items,
+.signage-provider-list {
+  display: grid;
+  gap: var(--ekklesia-spacing-xs);
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+/*
+ * A timeline row is a name block and two fixed-size buttons. Edit and Activate (or Active) are the
+ * same width on every row, so the buttons line up down the list whether a timeline is playing or not;
+ * which one is playing is said by the badge, the accent edge, and the disabled "Active" button.
+ */
+.signage-timeline-row {
+  align-items: center;
+  background: var(--ekklesia-background-surface);
+  border: var(--ekklesia-border-width) solid var(--ekklesia-border-divider);
+  border-radius: var(--ekklesia-radius-md);
+  border-inline-start: var(--ekklesia-spacing-2xs) solid var(--ekklesia-border-divider);
+  display: grid;
+  gap: var(--ekklesia-spacing-sm) var(--ekklesia-spacing-md);
+  grid-template-columns: minmax(0, 1fr) auto;
+  padding: var(--ekklesia-spacing-sm) var(--ekklesia-spacing-md);
+}
+
+/* The edge is always the same width, so a playing timeline's text does not shift; only its colour says. */
+.signage-timeline-row[data-active="true"] {
+  border-inline-start-color: var(--ekklesia-status-success-border);
+}
+
+.signage-timeline-row[data-selected="true"] {
+  background: var(--ekklesia-accent-subtle);
+  border-color: var(--ekklesia-accent-base);
+}
+
+.signage-timeline-row[data-selected="true"][data-active="true"] {
+  border-inline-start-color: var(--ekklesia-status-success-border);
+}
+
+.signage-timeline-row__main {
+  display: grid;
+  gap: var(--ekklesia-spacing-2xs);
+  min-width: 0;
+}
+
+.signage-timeline-row__name {
+  font-weight: var(--ekklesia-typography-weight-bold);
+  overflow-wrap: anywhere;
+}
+
+.signage-timeline-row__meta {
+  align-items: center;
+  color: var(--ekklesia-text-secondary);
+  display: flex;
+  flex-wrap: wrap;
+  font-size: var(--ekklesia-typography-size-sm);
+  gap: var(--ekklesia-spacing-xs) var(--ekklesia-spacing-sm);
+}
+
+.signage-timeline-row__actions {
+  display: grid;
+  gap: var(--ekklesia-spacing-xs);
+  grid-template-columns: repeat(2, 6.5rem);
+}
+
+.signage-action-button {
+  min-width: 0;
+  width: 100%;
+}
+
+.signage-editor {
+  display: grid;
+  gap: var(--signage-gap);
+}
+
+.signage-editor__subtitle {
+  color: var(--ekklesia-text-secondary);
+  font-size: var(--ekklesia-typography-size-sm);
+  font-weight: var(--ekklesia-typography-weight-medium);
+  letter-spacing: 0.04em;
+  margin: 0;
+  text-transform: uppercase;
+}
+
+.signage-editor__footer {
+  border-block-start: var(--ekklesia-border-width) solid var(--ekklesia-border-divider);
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--signage-gap-tight);
+  padding-block-start: var(--ekklesia-spacing-md);
+}
+
+.signage-editor__sources,
+.signage-editor__slots {
+  display: grid;
+  gap: var(--ekklesia-spacing-sm);
+}
+
+.signage-editor__source {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--signage-gap-tight);
+}
+
+.signage-editor__source-name {
+  font-weight: var(--ekklesia-typography-weight-medium);
+  overflow-wrap: anywhere;
+}
+
+/* The picker: where an operator chooses what goes into the loop. Its list scrolls inside itself, so
+   a library of a hundred images never pushes the slide list out of reach. */
+.signage-picker {
+  background: var(--ekklesia-background-inset);
+  border-radius: var(--ekklesia-radius-md);
+  display: grid;
+  gap: var(--ekklesia-spacing-md);
+  padding: var(--ekklesia-spacing-md);
+}
+
+.signage-picker__sources {
+  display: grid;
+  gap: var(--ekklesia-spacing-sm);
+}
+
+.signage-picker__source {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ekklesia-spacing-sm);
+  justify-content: space-between;
+}
+
+.signage-picker__source-text {
+  display: grid;
+  flex: 1 1 14rem;
+  gap: var(--ekklesia-spacing-2xs);
+  min-width: 0;
+}
+
+.signage-picker__source-name,
+.signage-picker__item-name {
+  font-weight: var(--ekklesia-typography-weight-medium);
+  overflow-wrap: anywhere;
+}
+
+.signage-picker__items {
+  max-height: 18rem;
+  overflow: auto;
+  /* Room for the first row's border and every row's focus ring inside the scroll box. */
+  padding: var(--ekklesia-spacing-2xs);
+}
+
+.signage-picker__item {
+  align-items: center;
+  background: var(--ekklesia-background-surface);
+  border: var(--ekklesia-border-width) solid var(--ekklesia-border-divider);
+  border-radius: var(--ekklesia-radius-md);
+  display: flex;
+  gap: var(--ekklesia-spacing-sm);
+  padding: var(--ekklesia-spacing-xs) var(--ekklesia-spacing-sm);
+}
+
+.signage-picker__item-name {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* One slide in the loop: its place, a picture, what it is, and what can be done with it. */
+/* One slide in the loop: its place, a picture, what it is, how long it shows, and its controls. */
+.signage-slot {
+  align-items: center;
+  background: var(--ekklesia-background-surface);
+  border: var(--ekklesia-border-width) solid var(--ekklesia-border-divider);
+  border-radius: var(--ekklesia-radius-md);
+  display: grid;
+  gap: var(--ekklesia-spacing-sm) var(--ekklesia-spacing-md);
+  grid-template-columns: 1.5rem auto minmax(0, 1fr) auto auto;
+  padding: var(--ekklesia-spacing-sm) var(--ekklesia-spacing-md);
+}
+
+:where(.signage-slot[data-enabled="false"]) > :where(.signage-slot__content, .signage-thumb) {
+  opacity: 0.55;
+}
+
+.signage-slot__number {
+  color: var(--ekklesia-text-muted);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.signage-slot__content {
+  display: grid;
+  gap: var(--ekklesia-spacing-2xs);
+  min-width: 0;
+}
+
+.signage-slot__name {
+  font-weight: var(--ekklesia-typography-weight-medium);
+  overflow-wrap: anywhere;
+}
+
+.signage-slot__meta {
+  align-items: center;
+  color: var(--ekklesia-text-secondary);
+  display: flex;
+  flex-wrap: wrap;
+  font-size: var(--ekklesia-typography-size-sm);
+  gap: var(--ekklesia-spacing-xs);
+}
+
+/* The length box: label, a small number box, its unit, and a way back to the default, on one line that
+   shares its centre line with On, Up, Down and Remove. The note about a bad entry sits under it. */
+.signage-slot__length {
+  align-self: center;
+  display: grid;
+  gap: var(--ekklesia-spacing-2xs);
+  min-width: 0;
+}
+
+.signage-slot__length-box {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ekklesia-spacing-xs);
+}
+
+.signage-slot__length-label,
+.signage-slot__length-unit {
+  color: var(--ekklesia-text-secondary);
+  font-size: var(--ekklesia-typography-size-sm);
+  white-space: nowrap;
+}
+
+.signage-page .signage-slot__length-input {
+  flex: 0 0 auto;
+  text-align: end;
+  width: 4.75rem;
+}
+
+.signage-slot__length-problem {
+  color: var(--ekklesia-text-danger);
+  font-size: var(--ekklesia-typography-size-xs);
+}
+
+.signage-slot__controls {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ekklesia-spacing-sm) var(--ekklesia-spacing-md);
+}
+
+.signage-slot__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ekklesia-spacing-xs);
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * Playback.
+ * ------------------------------------------------------------------------------------------- */
+
+.signage-playback {
+  display: grid;
+  gap: var(--signage-gap);
+}
+
+.signage-playback__status,
+.signage-playback__controls,
+.signage-playback__activate {
+  align-items: end;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--signage-gap-tight);
+}
+
+.signage-playback__item {
+  align-items: center;
+  display: flex;
+  gap: var(--ekklesia-spacing-md);
+}
+
+.signage-playback__thumbnail {
+  aspect-ratio: 16 / 9;
+  background: var(--ekklesia-background-surface);
+  border-radius: var(--ekklesia-radius-sm);
+  flex: 0 0 auto;
+  height: 3.5rem;
+  object-fit: contain;
+  width: auto;
+}
+
+.signage-playback__thumbnail--none {
+  border: var(--ekklesia-border-width) dashed var(--ekklesia-border-base);
+  display: inline-block;
+}
+
+.signage-playback__current {
+  column-gap: var(--signage-gap);
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  margin: 0;
+  row-gap: var(--ekklesia-spacing-2xs);
+}
+
+.signage-playback__now {
+  background: var(--ekklesia-background-inset);
+  border-radius: var(--ekklesia-radius-md);
+  display: grid;
+  gap: var(--ekklesia-spacing-md);
+  padding: var(--ekklesia-spacing-md);
+}
+
+.signage-playback__now h3 {
+  font-size: var(--ekklesia-typography-size-lg);
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.signage-playback__current dt {
+  color: var(--ekklesia-text-secondary);
+  font-size: var(--ekklesia-typography-size-sm);
+}
+
+.signage-playback__current dd {
+  font-variant-numeric: tabular-nums;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.signage-playback__history-meta {
+  color: var(--ekklesia-text-secondary);
+  font-size: var(--ekklesia-typography-size-sm);
+}
+
+.signage-playback__history {
+  display: grid;
+  gap: var(--ekklesia-spacing-sm);
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * Groups, audiences, and providers.
+ * ------------------------------------------------------------------------------------------- */
+
+.signage-groups {
+  display: grid;
+  gap: var(--signage-gap);
+}
+
+.signage-group {
+  background: var(--ekklesia-background-inset);
+  border: var(--ekklesia-border-width) solid var(--ekklesia-border-divider);
+  border-radius: var(--signage-panel-radius);
+  display: grid;
+  gap: var(--signage-gap);
+  min-width: 0;
+  padding: var(--ekklesia-spacing-lg);
+}
+
+.signage-group__header {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--signage-gap-tight);
+}
+
+.signage-group__header > .ek-button,
+.signage-group__header > .ek-badge:last-child {
+  margin-inline-start: auto;
+}
+
+.signage-group__identity {
+  display: grid;
+  gap: var(--ekklesia-spacing-2xs);
+}
+
+.signage-group__identity h3,
+.signage-channel__header h4,
+.signage-channel-form__heading h4,
+.signage-audiences-advanced__group {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.signage-advanced > summary {
+  color: var(--ekklesia-text-secondary);
+  cursor: pointer;
+  font-size: var(--ekklesia-typography-size-sm);
+  min-height: var(--ekklesia-control-height-sm);
+}
+
+.signage-advanced[open] > summary {
+  margin-block-end: var(--signage-gap-tight);
+}
+
+.signage-confirm-inline {
+  align-items: center;
+  border: 0;
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--signage-gap-tight);
+  margin: 0;
+  min-width: 0;
+  padding: 0;
+}
+
+.signage-channel-list {
+  display: grid;
+  gap: var(--signage-gap-tight);
+}
+
+.signage-channel {
+  background: var(--ekklesia-background-surface);
+  border: var(--ekklesia-border-width) solid var(--ekklesia-border-divider);
+  border-inline-start: var(--ekklesia-spacing-2xs) solid var(--ekklesia-accent-base);
+  border-radius: var(--ekklesia-radius-md);
+  display: grid;
+  gap: var(--signage-gap-tight);
+  margin-inline-start: var(--ekklesia-spacing-md);
+  min-width: 0;
+  padding: var(--ekklesia-spacing-md);
+}
+
+.signage-channel__header {
+  align-items: start;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--signage-gap-tight);
+  justify-content: space-between;
+}
+
+.signage-channel__header > div {
+  display: grid;
+  gap: var(--ekklesia-spacing-xs);
+}
+
+.signage-channel__meta {
+  align-items: center;
+  color: var(--ekklesia-text-secondary);
+  display: flex;
+  flex-wrap: wrap;
+  font-size: var(--ekklesia-typography-size-sm);
+  gap: var(--ekklesia-spacing-xs);
+}
+
+.signage-channel__empty {
+  color: var(--ekklesia-text-muted);
+  font-size: var(--ekklesia-typography-size-sm);
+  margin: 0;
+}
+
+.signage-channel-form,
+.signage-unassigned {
+  background: var(--ekklesia-background-surface);
+  border: var(--ekklesia-border-width) solid var(--ekklesia-border-divider);
+  border-radius: var(--ekklesia-radius-md);
+  display: grid;
+  gap: var(--signage-gap-tight);
+  margin-inline-start: var(--ekklesia-spacing-md);
+  padding: var(--ekklesia-spacing-md);
+}
+
+.signage-channel-form {
+  align-items: start;
+  grid-template-columns: minmax(14rem, 2fr) minmax(12rem, 1fr);
+}
+
+.signage-channel-form__heading,
+.signage-channel-form > .ek-button {
+  grid-column: 1 / -1;
+}
+
+.signage-channel-form__heading {
+  display: grid;
+  gap: var(--ekklesia-spacing-2xs);
+}
+
+.signage-channel-form__heading span {
+  color: var(--ekklesia-text-secondary);
+  font-size: var(--ekklesia-typography-size-sm);
+}
+
+.signage-channel-form > .ek-button {
+  justify-self: start;
+}
+
+.signage-provider {
+  background: var(--ekklesia-background-surface);
+  border: var(--ekklesia-border-width) solid var(--ekklesia-border-divider);
+  border-radius: var(--ekklesia-radius-md);
+  display: grid;
+  gap: var(--ekklesia-spacing-sm);
+  padding: var(--ekklesia-spacing-md);
+}
+
+.signage-provider__identity {
+  align-items: baseline;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ekklesia-spacing-2xs) var(--ekklesia-spacing-sm);
+}
+
+.signage-provider__id {
+  font-weight: var(--ekklesia-typography-weight-bold);
+  overflow-wrap: anywhere;
+}
+
+.signage-provider__version {
+  color: var(--ekklesia-text-muted);
+  font-size: var(--ekklesia-typography-size-sm);
+}
+
+.signage-provider__facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ekklesia-spacing-sm) var(--signage-gap);
+  margin: 0;
+}
+
+.signage-provider__facts > div {
+  display: grid;
+  gap: var(--ekklesia-spacing-2xs);
+}
+
+.signage-provider__facts dt {
+  color: var(--ekklesia-text-secondary);
+  font-size: var(--ekklesia-typography-size-xs);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.signage-provider__facts dd {
+  margin: 0;
+}
+
+.signage-provider__hint {
+  margin: 0;
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * Screens: each is a row of who it is, which group it plays in, and what can be done with it.
+ * ------------------------------------------------------------------------------------------- */
+
+.signage-group__playing {
+  color: var(--ekklesia-text-secondary);
+  font-size: var(--ekklesia-typography-size-sm);
+  margin: 0;
+}
+
+.signage-group__playing strong {
+  color: var(--ekklesia-text-primary);
+}
+
+.signage-display-list {
+  display: grid;
+  gap: var(--ekklesia-spacing-xs);
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.signage-display {
+  align-items: start;
+  background: var(--ekklesia-background-surface);
+  border: var(--ekklesia-border-width) solid var(--ekklesia-border-divider);
+  border-radius: var(--ekklesia-radius-md);
+  display: grid;
+  gap: var(--ekklesia-spacing-sm) var(--ekklesia-spacing-md);
+  grid-template-columns: minmax(0, 1fr) 13rem 15rem;
+  padding: var(--ekklesia-spacing-sm) var(--ekklesia-spacing-md);
+}
+
+.signage-display__identity {
+  display: grid;
+  gap: var(--ekklesia-spacing-2xs);
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+}
+
+.signage-display__name {
+  font-weight: var(--ekklesia-typography-weight-bold);
+  overflow-wrap: anywhere;
+}
+
+.signage-display__meta {
+  color: var(--ekklesia-text-secondary);
+  font-size: var(--ekklesia-typography-size-sm);
+}
+
+.signage-display__badges {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ekklesia-spacing-xs) var(--ekklesia-spacing-sm);
+}
+
+.signage-display__error {
+  color: var(--ekklesia-text-danger);
+  font-size: var(--ekklesia-typography-size-sm);
+}
+
+.signage-display__group {
+  min-width: 0;
+}
+
+.signage-display__actions {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ekklesia-spacing-xs);
+  justify-content: flex-end;
+  padding-block-start: var(--ekklesia-spacing-lg);
+}
+
+.signage-unassigned {
+  margin-inline-start: 0;
+}
+
+.ek-dialog.signage-dialog--preview {
+  max-width: min(44rem, 100%);
+}
+
+/* Advanced and diagnostic sections: closed, quiet, and the same width as everything else. */
+.signage-audiences-advanced,
+.signage-diagnostics {
+  background: var(--ekklesia-background-surface);
+  border: var(--ekklesia-border-width) solid var(--ekklesia-border-divider);
+  border-radius: var(--ekklesia-radius-lg);
+  padding: var(--ekklesia-spacing-md) var(--ekklesia-spacing-lg);
+}
+
+.signage-audiences-advanced[open] > summary,
+.signage-diagnostics[open] > summary {
+  margin-block-end: var(--ekklesia-spacing-md);
+}
+
+.signage-audiences-advanced__group {
+  font-size: var(--ekklesia-typography-size-md);
+  margin: 0;
+}
+
+.signage-audiences-advanced__assign {
+  display: grid;
+  gap: var(--ekklesia-spacing-sm);
+  margin-block-start: var(--ekklesia-spacing-md);
+}
+
+.signage-diagnostics__body {
+  display: grid;
+  gap: var(--ekklesia-spacing-sm);
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * Responsive layout, by the room the page has.
+ * ------------------------------------------------------------------------------------------- */
+
+/* ---------------------------------------------------------------------------------------------
+ * Editor toolbar, dialogs, and the image picker.
+ * ------------------------------------------------------------------------------------------- */
+
+/* Buttons in a panel's header sit side by side and keep their size; on a phone they may wrap. */
+.signage-panel-actions {
+  align-items: center;
+  display: flex;
+  flex: 0 0 auto;
+  gap: var(--ekklesia-spacing-xs);
+}
+
+.signage-editor__toolbar {
+  background: var(--ekklesia-background-inset);
+  border-radius: var(--ekklesia-radius-md);
+  display: grid;
+  gap: var(--ekklesia-spacing-sm);
+  padding: var(--ekklesia-spacing-md);
+}
+
+.signage-editor__toolbar-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ekklesia-spacing-sm);
+}
+
+.signage-rename > .ek-field {
+  flex: 1 1 16rem;
+}
+
+.signage-dialog-form {
+  display: grid;
+  gap: var(--ekklesia-spacing-md);
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/* The shared dialog has a width but no height limit, so a long list would run off the screen. This
+   keeps the heading and the buttons in view and lets only the middle scroll. */
+.ek-dialog.signage-dialog--wide {
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  max-height: calc(100dvh - (var(--ekklesia-spacing-lg) * 2));
+  max-width: min(56rem, 100%);
+  overflow: auto;
+}
+
+.signage-pick {
+  display: grid;
+  gap: var(--ekklesia-spacing-sm);
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
+  min-height: 0;
+}
+
+.signage-pick__tools {
+  align-items: end;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ekklesia-spacing-sm) var(--ekklesia-spacing-md);
+}
+
+.signage-pick__tools > .ek-field {
+  flex: 1 1 14rem;
+  min-width: 0;
+}
+
+.signage-pick__folder {
+  flex: 0 1 12rem;
+  min-width: 0;
+}
+
+.signage-pick__bulk {
+  align-items: center;
+  display: flex;
+  gap: var(--ekklesia-spacing-sm);
+}
+
+.signage-pick__scroll {
+  /* Never squeezed to nothing: on a short window (a zoomed-in browser) the whole dialog scrolls
+     instead, so its title and buttons stay reachable. */
+  min-height: 11rem;
+  overflow: auto;
+  padding: var(--ekklesia-spacing-2xs);
+}
+
+.signage-pick__grid {
+  display: grid;
+  gap: var(--ekklesia-spacing-sm);
+  grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr));
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.signage-pick__tile {
+  background: var(--ekklesia-background-surface);
+  border: var(--ekklesia-border-width) solid var(--ekklesia-border-divider);
+  border-radius: var(--ekklesia-radius-md);
+  min-width: 0;
+  position: relative;
+}
+
+.signage-pick__tile[data-selected="true"] {
+  background: var(--ekklesia-accent-subtle);
+  border-color: var(--ekklesia-accent-base);
+}
+
+/* The checkbox sits on the picture's corner and the whole tile is its label, so the target is large. */
+.signage-pick__tile > .ek-checkbox {
+  display: block;
+  padding: var(--ekklesia-spacing-xs);
+}
+
+.signage-pick__tile .ek-checkbox__input {
+  background: var(--ekklesia-background-surface);
+  inset-block-start: var(--ekklesia-spacing-sm);
+  inset-inline-start: var(--ekklesia-spacing-sm);
+  position: absolute;
+  z-index: 1;
+}
+
+.signage-pick__label {
+  display: grid;
+  gap: var(--ekklesia-spacing-2xs);
+  min-width: 0;
+}
+
+.signage-pick__frame {
+  align-items: center;
+  aspect-ratio: 16 / 9;
+  background: var(--ekklesia-background-inset);
+  border-radius: var(--ekklesia-radius-sm);
+  display: flex;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.signage-pick__thumb {
+  display: block;
+  height: 100%;
+  object-fit: contain;
+  width: 100%;
+}
+
+.signage-pick__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.signage-pick__note {
+  color: var(--ekklesia-text-secondary);
+  font-size: var(--ekklesia-typography-size-xs);
+  min-height: 1.2em;
+}
+
+/* A select menu fills its field like any other control; in a row of controls it has a sensible width. */
+.signage-group-select {
+  min-width: 10rem;
+}
+
+.signage-playback__choose {
+  flex: 1 1 14rem;
+}
+
+/* Wide: operate on the left, watch on the right. */
+@container signage (min-width: 62rem) {
+  .signage-playback-layout {
+    align-items: start;
+    grid-template-columns: minmax(0, 1fr) minmax(24rem, 1fr);
+  }
+}
+
+/* Wide: the length box keeps one width whether it shows "s, the default" or "s" and Use default, so
+   choosing a length never re-wraps the slide's description or changes the row's height. */
+@container signage (min-width: 56.01rem) {
+  .signage-slot__length-box {
+    justify-content: flex-end;
+    min-width: 17.5rem;
+  }
+}
+
+/* Medium and below: a slide's controls drop under it, and the roster's columns stack. */
+@container signage (max-width: 56rem) {
+  .signage-slot {
+    grid-template-columns: 1.5rem auto minmax(0, 1fr);
+  }
+
+  .signage-slot__length,
+  .signage-slot__controls {
+    grid-column: 2 / -1;
+  }
+}
+
+/* Medium: the display roster's three columns would each be too narrow to read. */
+@container signage (max-width: 62rem) {
+  .signage-display {
+    grid-template-columns: minmax(0, 1fr) 13rem;
+  }
+
+  .signage-display__actions {
+    grid-column: 1 / -1;
+  }
+
+  .signage-channel-form {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Narrow: a phone. One column, comfortable touch targets, nothing that needs a side scroll. */
+@container signage (max-width: 40rem) {
+  .signage-page {
+    gap: var(--ekklesia-spacing-md);
+  }
+
+  .signage-page .ek-panel {
+    gap: var(--ekklesia-spacing-md);
+    padding: var(--ekklesia-spacing-md);
+  }
+
+  .signage-columns,
+  .signage-groups {
+    gap: var(--ekklesia-spacing-md);
+  }
+
+  /* Forms stack: the field takes the full width and its button sits under it. */
+  .signage-inline-form {
+    align-items: stretch;
+    flex-direction: column;
+    width: 100%;
+  }
+
+  .signage-inline-form > .ek-field {
+    width: 100%;
+  }
+
+  .signage-image-grid {
+    gap: var(--ekklesia-spacing-sm);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .signage-image {
+    padding: var(--ekklesia-spacing-sm);
+  }
+
+  .signage-image__actions {
+    flex-direction: column;
+  }
+
+  .signage-image__actions > *,
+  .signage-image__actions .signage-confirm-inline {
+    width: 100%;
+  }
+
+  /* The two buttons take a row of their own, still the same size on every row. */
+  .signage-timeline-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .signage-timeline-row__actions {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .signage-slot__controls {
+    justify-content: space-between;
+  }
+
+  .signage-slot__actions {
+    flex: 1 1 auto;
+    justify-content: flex-end;
+  }
+
+  .signage-pick__grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .signage-picker__source > .ek-button,
+  .signage-editor__footer > .ek-button {
+    flex: 1 1 auto;
+  }
+
+  .signage-group {
+    padding: var(--ekklesia-spacing-md);
+  }
+
+  .signage-panel-actions {
+    flex-wrap: wrap;
+  }
+
+  .signage-library-sort,
+  .signage-pick__folder {
+    flex: 1 1 100%;
+  }
+
+  .signage-library-view__actions {
+    margin-inline-start: 0;
+  }
+
+  .signage-display {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .signage-display__actions {
+    justify-content: flex-start;
+    padding-block-start: 0;
+  }
+
+  .signage-channel,
+  .signage-channel-form,
+  .signage-unassigned {
+    margin-inline-start: 0;
+  }
+
+  .signage-group__header > .ek-button {
+    margin-inline-start: 0;
+    width: 100%;
+  }
+
+  .signage-playback__controls > .ek-button,
+  .signage-playback__activate > .ek-button {
+    flex: 1 1 8rem;
+  }
+
+  .signage-playback__activate > .ek-field {
+    flex: 1 1 100%;
+  }
+
+  .signage-playback__item {
+    align-items: flex-start;
+  }
+}
+
+/* A person who asked the system for less motion gets none from Signage's own styles either. */
+@media (prefers-reduced-motion: reduce) {
+  .signage-page * {
+    scroll-behavior: auto;
+  }
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * Live preview.
+ *
+ * The frame is a 16:9 box with a black ground, because that is what a television is. Inside it the
+ * display's own scene layers render exactly as they do on a wall — this panel supplies a size and
+ * nothing else.
+ * ------------------------------------------------------------------------------------------- */
+
+.signage-preview {
+  display: grid;
+  gap: var(--signage-gap-tight);
+}
+
+.signage-preview__frame {
+  aspect-ratio: 16 / 9;
+  background: #000000;
+  border: var(--ekklesia-border-width) solid var(--ekklesia-border-strong);
+  border-radius: var(--ekklesia-radius-md);
+  overflow: hidden;
+  position: relative;
+  width: 100%;
+}
+
+.signage-preview__frame--loading {
+  background: var(--ekklesia-background-inset);
+  border-color: var(--ekklesia-border-divider);
+}
+
+.signage-preview .signage-stage {
+  height: 100%;
+  inset: 0;
+  min-height: 0;
+  position: absolute;
+  width: 100%;
+}
+
+.signage-preview .signage-layer {
+  height: 100%;
+  inset: 0;
+  opacity: 0;
+  position: absolute;
+  transition-duration: 0ms;
+  transition-property: opacity;
+  transition-timing-function: linear;
+  width: 100%;
+}
+
+.signage-preview .signage-layer__background {
+  background: #000000;
+  inset: 0;
+  position: absolute;
+}
+
+.signage-preview .signage-layer__background-image {
+  display: none;
+  height: 100%;
+  inset: 0;
+  object-fit: cover;
+  position: absolute;
+  transform: scale(1.08);
+  width: 100%;
+}
+
+.signage-preview .signage-layer__darken {
+  background: #000000;
+  inset: 0;
+  opacity: 0;
+  position: absolute;
+}
+
+.signage-preview .signage-layer__foreground {
+  height: 100%;
+  inset: 0;
+  object-fit: contain;
+  position: absolute;
+  width: 100%;
+}
+
+.signage-preview .signage-layer__renderer {
+  inset: 0;
+  position: absolute;
+}
+
+.signage-preview .signage-blackout {
+  background: #000000;
+  inset: 0;
+  opacity: 0;
+  pointer-events: none;
+  position: absolute;
+  transition: opacity 200ms linear;
+  z-index: 20;
+}
+
+.signage-preview [data-blackout="true"] > .signage-blackout {
+  opacity: 1;
+}
+
+.signage-preview .signage-slate-host {
+  inset: 0;
+  opacity: 0;
+  pointer-events: none;
+  position: absolute;
+  z-index: 10;
+}
+
+.signage-preview [data-slate="true"] > .signage-slate-host {
+  opacity: 1;
+}
+
+.signage-preview .signage-slate {
+  align-items: stretch;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  inset: 0;
+  position: absolute;
+  width: 100%;
+}
+
+.signage-preview .signage-slate__bars {
+  display: grid;
+  flex: 1 1 auto;
+  grid-template-columns: repeat(6, 1fr);
+}
+
+.signage-preview .signage-slate__bar {
+  display: block;
+  height: 100%;
+}
+
+.signage-preview .signage-slate__bar--one {
+  background: #6f6f6f;
+}
+
+.signage-preview .signage-slate__bar--two {
+  background: #6f6f2f;
+}
+
+.signage-preview .signage-slate__bar--three {
+  background: #2f6f6f;
+}
+
+.signage-preview .signage-slate__bar--four {
+  background: #2f6f2f;
+}
+
+.signage-preview .signage-slate__bar--five {
+  background: #6f2f6f;
+}
+
+.signage-preview .signage-slate__bar--six {
+  background: #6f2f2f;
+}
+
+.signage-preview .signage-slate__message {
+  background: #000000;
+  color: #ffffff;
+  flex: 0 0 auto;
+  font-size: 2vh;
+  letter-spacing: 0.08em;
+  margin: 0;
+  padding: 1.5vh 0;
+  text-align: center;
+  text-transform: uppercase;
+}

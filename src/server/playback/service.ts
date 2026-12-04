@@ -1,0 +1,1005 @@
+import { randomUUID } from "node:crypto";
+import { SIGNAGE_NATIVE_PROVIDER_ID, SIGNAGE_NATIVE_RENDERER } from "../../shared/native-images.js";
+import {
+  advanceCursor,
+  nextTimingBoundary,
+  remainingMs,
+  resumeWindow,
+  type TimingSlot,
+  type TimingTimeline,
+} from "../../shared/playback-timing.js";
+import type { SignageSettings } from "../../shared/settings.js";
+import { SignageError } from "../errors.js";
+import { SIGNAGE_DEFAULT_AUDIENCE_KEY } from "../providers/contract.js";
+import type { ProviderCallOutcome, SignageProviderRegistry } from "../providers/registry.js";
+import type { ParsedProviderResolution } from "../providers/validation.js";
+import type {
+  SignageStore,
+  StoredChannelGroupDetail,
+  StoredSelection,
+  StoredSelectionVariant,
+  StoredSlot,
+  StoredTimelineDetail,
+  StoredTransport,
+} from "../store/types.js";
+
+/**
+ * Authoritative playback (ADR 0005).
+ *
+ * One serialized service owns every channel group's persisted state and timers. Every mutation — a
+ * timer firing, an operator command, a provider invalidation — runs serialized against its group,
+ * so two commands can never interleave into a state neither asked for.
+ *
+ * The arithmetic lives in `shared/playback-timing.ts`, compiled into the browser too, so a
+ * disconnected display continues with the *same* rules the server reconciles with.
+ */
+
+/** What a display and the dashboard are told. Compact by design: large state — timelines, history,
+ * renderer payloads — is fetched over authorized HTTP keyed by revision, so a realtime frame stays
+ * far inside the platform's ceiling and a client that missed one refetches rather than guesses. */
+export interface PlaybackSnapshot {
+  readonly groupId: string;
+  readonly revision: number;
+  readonly serverNowMs: number;
+  readonly transport: StoredTransport;
+  readonly blackout: boolean;
+  readonly activeTimelineId: string | null;
+  readonly pendingTimelineId: string | null;
+  readonly scheduledTimelineId: string | null;
+  readonly scheduledActivationAtMs: number | null;
+  readonly currentSelectionId: string | null;
+  readonly currentSlotId: string | null;
+  readonly startedAtMs: number | null;
+  readonly deadlineAtMs: number | null;
+  readonly remainingMs: number | null;
+  /** The current selection's own revision. A change here means "same slide, new payload", which is
+   * what updates a mounted renderer in place rather than restarting its slot. */
+  readonly selectionRevision: number | null;
+  readonly staticAssetId: string | null;
+}
+
+export type PlaybackReason =
+  | "activated"
+  | "blackout"
+  | "invalidated"
+  | "next"
+  | "paused"
+  | "previous"
+  | "reload"
+  | "resumed"
+  | "startup"
+  | "static"
+  | "timer";
+
+export interface SignagePlaybackServiceOptions {
+  readonly store: SignageStore;
+  readonly registry: SignageProviderRegistry;
+  readonly settings: SignageSettings;
+  readonly now?: () => number;
+  readonly setTimer?: (handler: () => void, delayMs: number) => unknown;
+  readonly clearTimer?: (handle: unknown) => void;
+  readonly onSnapshot?: (snapshot: PlaybackSnapshot, reason: PlaybackReason) => void;
+  readonly newId?: () => string;
+}
+
+/** How far ahead a timer may be armed. A schedule months away must not become one enormous timer a
+ * restart silently loses; the service simply looks again sooner. */
+const MAX_TIMER_MS = 60 * 60 * 1000;
+
+export interface SignagePlaybackService {
+  /** Creates the one default channel group and its default channel if this installation has none.
+   * Exactly one, and no `in-person` or `online` channel: those are an administrator's decision. */
+  ensureDefaultGroup(): Promise<StoredChannelGroupDetail>;
+  snapshot(groupId: string): Promise<PlaybackSnapshot>;
+  reconcile(groupId: string, reason?: PlaybackReason): Promise<PlaybackSnapshot>;
+  activate(
+    groupId: string,
+    timelineId: string,
+    when: "now" | "next-boundary" | { readonly at: Date },
+  ): Promise<PlaybackSnapshot>;
+  pause(groupId: string): Promise<PlaybackSnapshot>;
+  resume(groupId: string): Promise<PlaybackSnapshot>;
+  next(groupId: string): Promise<PlaybackSnapshot>;
+  previous(groupId: string): Promise<PlaybackSnapshot>;
+  setBlackout(groupId: string, on: boolean): Promise<PlaybackSnapshot>;
+  setStaticHold(groupId: string, assetId: string | null): Promise<PlaybackSnapshot>;
+  reload(groupId: string): Promise<PlaybackSnapshot>;
+  /** A provider's notification that something it already resolved may have changed. */
+  invalidate(notice: {
+    readonly providerId: string;
+    readonly sourceId?: string;
+    readonly itemId?: string;
+  }): Promise<void>;
+  /** Reconciles every group and arms its timer. */
+  start(): Promise<void>;
+  stop(): void;
+}
+
+export function createPlaybackService(
+  options: SignagePlaybackServiceOptions,
+): SignagePlaybackService {
+  const now = options.now ?? (() => Date.now());
+  const newId = options.newId ?? randomUUID;
+  const setTimer =
+    options.setTimer ??
+    ((handler: () => void, delayMs: number) => {
+      const handle = setTimeout(handler, delayMs);
+      handle.unref?.();
+      return handle;
+    });
+  const clearTimer = options.clearTimer ?? ((handle: unknown) => clearTimeout(handle as never));
+
+  /** One promise chain per group. Serialization is the property every guarantee below rests on. */
+  const locks = new Map<string, Promise<unknown>>();
+  const timers = new Map<string, unknown>();
+  let running = false;
+
+  function withGroupLock<Result>(groupId: string, run: () => Promise<Result>): Promise<Result> {
+    const previous = locks.get(groupId) ?? Promise.resolve();
+    const next = previous.then(run, run);
+    // The chain must not break on a failure, or one rejected command would deadlock the group.
+    locks.set(
+      groupId,
+      next.catch(() => undefined),
+    );
+    return next;
+  }
+
+  async function requireGroup(groupId: string): Promise<StoredChannelGroupDetail> {
+    const detail = await options.store.findChannelGroup(groupId);
+    if (!detail) {
+      throw new SignageError("SIGNAGE_NOT_FOUND");
+    }
+    return detail;
+  }
+
+  function providerIdFor(slot: StoredSlot, timeline: StoredTimelineDetail): string | undefined {
+    if (slot.kind === "pinned-item") {
+      return slot.providerId ?? undefined;
+    }
+    return timeline.sources.find((source) => source.id === slot.sourceId)?.providerId;
+  }
+
+  function estimatedDurationFor(slot: StoredSlot, timeline: StoredTimelineDetail): number {
+    if (slot.durationOverrideMs !== null) {
+      return slot.durationOverrideMs;
+    }
+    const providerId = providerIdFor(slot, timeline);
+    const registered =
+      providerId === undefined ? undefined : options.registry.defaultDurationMs(providerId);
+    return registered ?? options.settings.nativeImageDurationMs;
+  }
+
+  function timingTimelineFor(timeline: StoredTimelineDetail): TimingTimeline {
+    const slots: TimingSlot[] = timeline.slots.map((slot) => ({
+      eligibleFromMs: slot.eligibleFrom?.getTime() ?? null,
+      eligibleUntilMs: slot.eligibleUntil?.getTime() ?? null,
+      enabled: slot.enabled,
+      estimatedDurationMs: estimatedDurationFor(slot, timeline),
+      id: slot.id,
+      position: slot.position,
+    }));
+    return {
+      eligibleFromMs: timeline.timeline.eligibleFrom?.getTime() ?? null,
+      eligibleUntilMs: timeline.timeline.eligibleUntil?.getTime() ?? null,
+      id: timeline.timeline.id,
+      slots,
+    };
+  }
+
+  function variantsOf(
+    resolution: ParsedProviderResolution,
+    audienceKeys: readonly string[],
+  ): StoredSelectionVariant[] {
+    const variants: StoredSelectionVariant[] = [];
+    const seen = new Set<string>();
+    for (const [audienceKey, payload] of resolution.variants) {
+      // Only audiences this group actually has, plus the required default. A provider that offered a
+      // variant for an audience nobody configured is not an error; it is simply unused.
+      if (audienceKey !== SIGNAGE_DEFAULT_AUDIENCE_KEY && !audienceKeys.includes(audienceKey)) {
+        continue;
+      }
+      variants.push({
+        audienceKey,
+        isDefault: audienceKey === SIGNAGE_DEFAULT_AUDIENCE_KEY,
+        payload,
+      });
+      seen.add(audienceKey);
+    }
+    if (!seen.has(SIGNAGE_DEFAULT_AUDIENCE_KEY)) {
+      // Unreachable: validation already requires the default. Kept because a selection with no
+      // default would leave a channel with nothing to render, which is worse than a loud failure.
+      throw new SignageError("SIGNAGE_OPERATION_FAILED");
+    }
+    return variants;
+  }
+
+  /** Resolves one slot's content. `null` means "skip this slot": a provider with nothing available,
+   * an unregistered provider, or one that failed. Which of those it was is already recorded in
+   * provider health; playback's only decision is to move on. */
+  async function resolveSlot(
+    group: StoredChannelGroupDetail,
+    timeline: StoredTimelineDetail,
+    slot: StoredSlot,
+    atMs: number,
+  ): Promise<{
+    readonly resolution: ParsedProviderResolution;
+    readonly providerId: string;
+    readonly selectionScope: string | null;
+  } | null> {
+    const providerId = providerIdFor(slot, timeline);
+    if (providerId === undefined) {
+      return null;
+    }
+    const audienceKeys = group.channels.map((channel) => channel.key);
+    const request = {
+      at: new Date(atMs).toISOString(),
+      audienceKeys,
+      channelGroupId: group.group.id,
+      timelineId: timeline.timeline.id,
+      timezone: options.settings.timezone,
+    };
+
+    let outcome: ProviderCallOutcome;
+    let selectionScope: string | null = null;
+    if (slot.kind === "pinned-item") {
+      outcome = await options.registry.refresh(providerId, {
+        ...request,
+        itemId: slot.itemId ?? "",
+      });
+    } else {
+      const source = timeline.sources.find((candidate) => candidate.id === slot.sourceId);
+      if (!source) {
+        return null;
+      }
+      selectionScope = source.selectionScope;
+      outcome = await options.registry.resolveNext(providerId, {
+        ...request,
+        selectionScopeId: source.selectionScope,
+        sourceId: source.sourceId,
+      });
+    }
+
+    if (outcome.kind !== "resolved" || !outcome.resolution || outcome.resolution.withdrawn) {
+      return null;
+    }
+    return { providerId, resolution: outcome.resolution, selectionScope };
+  }
+
+  function durationFor(
+    slot: StoredSlot,
+    resolution: ParsedProviderResolution,
+    providerId: string,
+  ): number {
+    // A slot override wins over everything, then the provider's own answer for this item, then the
+    // provider's registered default, then Signage's native-image default.
+    return (
+      slot.durationOverrideMs ??
+      resolution.durationMs ??
+      options.registry.defaultDurationMs(providerId) ??
+      options.settings.nativeImageDurationMs
+    );
+  }
+
+  async function recordSelection(input: {
+    readonly group: StoredChannelGroupDetail;
+    readonly timeline: StoredTimelineDetail;
+    readonly slot: StoredSlot;
+    readonly providerId: string;
+    readonly selectionScope: string | null;
+    readonly resolution: ParsedProviderResolution;
+    readonly startedAtMs: number;
+  }): Promise<StoredSelection> {
+    const durationMs = durationFor(input.slot, input.resolution, input.providerId);
+    const renderer =
+      input.providerId === SIGNAGE_NATIVE_PROVIDER_ID
+        ? { contributionId: SIGNAGE_NATIVE_RENDERER, contributionVersion: "1.0.0" }
+        : options.registry.rendererFor(input.providerId);
+    const id = newId();
+    const sequence = await options.store.takeSelectionSequence(input.group.group.id);
+    await options.store.insertSelection({
+      availableUntil: input.resolution.availableUntil,
+      deadlineAt: new Date(input.startedAtMs + durationMs),
+      durationMs,
+      groupId: input.group.group.id,
+      id,
+      itemId: input.resolution.itemId,
+      itemRevision: input.resolution.itemRevision,
+      presentation: input.resolution.presentation ?? null,
+      providerId: input.providerId,
+      rendererContributionId: renderer?.contributionId ?? null,
+      rendererContributionVersion: renderer?.contributionVersion ?? null,
+      selectionScope: input.selectionScope,
+      sequence,
+      slotId: input.slot.id,
+      stale: false,
+      startedAt: new Date(input.startedAtMs),
+      timelineId: input.timeline.timeline.id,
+      variants: variantsOf(
+        input.resolution,
+        input.group.channels.map((channel) => channel.key),
+      ),
+      withdrawn: false,
+    });
+    await options.store.pruneSelections(
+      input.group.group.id,
+      options.settings.playbackHistoryLimit,
+    );
+    const stored = await options.store.findSelection(id);
+    if (!stored) {
+      throw new SignageError("SIGNAGE_OPERATION_FAILED");
+    }
+    return stored;
+  }
+
+  function transportOf(state: {
+    readonly paused: boolean;
+    readonly staticAssetId: string | null;
+    readonly currentSelectionId: string | null;
+  }): StoredTransport {
+    if (state.staticAssetId !== null) {
+      return "static";
+    }
+    if (state.paused) {
+      return "paused";
+    }
+    return state.currentSelectionId === null ? "idle" : "playing";
+  }
+
+  async function buildSnapshot(groupId: string, atMs: number): Promise<PlaybackSnapshot> {
+    const detail = await requireGroup(groupId);
+    const state = detail.playback;
+    const selection =
+      state.currentSelectionId === null
+        ? undefined
+        : await options.store.findSelection(state.currentSelectionId);
+    const cursor = {
+      deadlineAtMs: state.slotDeadlineAt?.getTime() ?? null,
+      slotId: state.currentSlotId,
+      startedAtMs: state.slotStartedAt?.getTime() ?? null,
+    };
+    return {
+      activeTimelineId: state.activeTimelineId,
+      blackout: state.blackout,
+      currentSelectionId: state.currentSelectionId,
+      currentSlotId: state.currentSlotId,
+      deadlineAtMs: cursor.deadlineAtMs,
+      groupId,
+      pendingTimelineId: state.pendingTimelineId,
+      remainingMs:
+        state.paused || state.staticAssetId !== null
+          ? state.pausedRemainingMs
+          : remainingMs(cursor, atMs),
+      revision: state.revision,
+      scheduledActivationAtMs: state.scheduledActivationAt?.getTime() ?? null,
+      scheduledTimelineId: state.scheduledTimelineId,
+      selectionRevision: selection?.revision ?? null,
+      serverNowMs: atMs,
+      startedAtMs: cursor.startedAtMs,
+      staticAssetId: state.staticAssetId,
+      transport: transportOf(state),
+    };
+  }
+
+  function armTimer(groupId: string, boundaryMs: number | null, atMs: number): void {
+    const existing = timers.get(groupId);
+    if (existing !== undefined) {
+      clearTimer(existing);
+      timers.delete(groupId);
+    }
+    if (!running || boundaryMs === null) {
+      return;
+    }
+    const delay = Math.min(MAX_TIMER_MS, Math.max(0, boundaryMs - atMs));
+    timers.set(
+      groupId,
+      setTimer(() => {
+        timers.delete(groupId);
+        void reconcile(groupId, "timer").catch(() => {
+          // A failed reconciliation must not stop the clock. The next command or the next arm
+          // recovers, and nothing about the failure reaches a screen.
+          armTimer(groupId, atMs + 1000, atMs);
+        });
+      }, delay),
+    );
+  }
+
+  function publish(snapshot: PlaybackSnapshot, reason: PlaybackReason): void {
+    try {
+      options.onSnapshot?.(snapshot, reason);
+    } catch {
+      // Observability must never change committed playback state.
+    }
+  }
+
+  /**
+   * Walks one group's clock forward to `atMs`.
+   *
+   * The order is deliberate: a due scheduled activation first (it is the operator's intention for
+   * this instant), then held states, then the pending activation at a boundary, then the ordinary
+   * advance. Doing the advance first would spend one slide of the old timeline after the moment the
+   * new one was supposed to start.
+   */
+  async function reconcileLocked(
+    groupId: string,
+    atMs: number,
+    reason: PlaybackReason,
+  ): Promise<PlaybackSnapshot> {
+    let detail = await requireGroup(groupId);
+    let state = detail.playback;
+
+    // A scheduled activation is applied at its own instant, not at the moment the timer happened to
+    // fire, so a late callback does not shift the service.
+    if (state.scheduledTimelineId !== null && state.scheduledActivationAt !== null) {
+      const dueAtMs = state.scheduledActivationAt.getTime();
+      if (dueAtMs <= atMs) {
+        await options.store.updatePlayback(groupId, {
+          activeTimelineId: state.scheduledTimelineId,
+          currentSelectionId: null,
+          currentSlotId: null,
+          pendingRequestedAt: null,
+          pendingTimelineId: null,
+          scheduledActivationAt: null,
+          scheduledTimelineId: null,
+          slotDeadlineAt: null,
+          slotStartedAt: null,
+        });
+        detail = await requireGroup(groupId);
+        state = detail.playback;
+      }
+    }
+
+    if (state.activeTimelineId === null) {
+      const snapshot = await buildSnapshot(groupId, atMs);
+      armTimer(groupId, state.scheduledActivationAt?.getTime() ?? null, atMs);
+      publish(snapshot, reason);
+      return snapshot;
+    }
+
+    // Paused and static hold both freeze the cursor. The hidden timeline does not advance, and the
+    // remainder is preserved exactly so resuming continues the same slide.
+    if (state.paused || state.staticAssetId !== null) {
+      const snapshot = await buildSnapshot(groupId, atMs);
+      armTimer(groupId, state.scheduledActivationAt?.getTime() ?? null, atMs);
+      publish(snapshot, reason);
+      return snapshot;
+    }
+
+    let timeline = await options.store.findTimeline(state.activeTimelineId);
+    if (!timeline) {
+      // The active timeline was deleted out from under playback. Nothing can be shown, and inventing
+      // content would be worse than saying so.
+      await options.store.updatePlayback(groupId, {
+        activeTimelineId: null,
+        currentSelectionId: null,
+        currentSlotId: null,
+        slotDeadlineAt: null,
+        slotStartedAt: null,
+      });
+      const snapshot = await buildSnapshot(groupId, atMs);
+      publish(snapshot, reason);
+      return snapshot;
+    }
+
+    let cursor = {
+      deadlineAtMs: state.slotDeadlineAt?.getTime() ?? null,
+      slotId: state.currentSlotId,
+      startedAtMs: state.slotStartedAt?.getTime() ?? null,
+    };
+
+    // A queued activation takes effect at the first boundary, which is the whole point of asking for
+    // one: an operator who wanted it now would have said now.
+    if (state.pendingTimelineId !== null) {
+      const boundaryMs = cursor.deadlineAtMs;
+      if (boundaryMs === null || boundaryMs <= atMs) {
+        const pending = await options.store.findTimeline(state.pendingTimelineId);
+        await options.store.updatePlayback(groupId, {
+          activeTimelineId: state.pendingTimelineId,
+          currentSelectionId: null,
+          currentSlotId: null,
+          pendingRequestedAt: null,
+          pendingTimelineId: null,
+          slotDeadlineAt: null,
+          slotStartedAt: null,
+        });
+        detail = await requireGroup(groupId);
+        state = detail.playback;
+        if (!pending) {
+          const snapshot = await buildSnapshot(groupId, atMs);
+          publish(snapshot, reason);
+          return snapshot;
+        }
+        timeline = pending;
+        cursor = {
+          deadlineAtMs: null,
+          slotId: null,
+          startedAtMs: boundaryMs === null ? atMs : boundaryMs,
+        };
+      }
+    }
+
+    const timing = timingTimelineFor(timeline);
+    // Bounded: every slot may legitimately have nothing available, and one pass proves it.
+    const attempts = Math.max(1, timeline.slots.length);
+    for (let attempt = 0; attempt <= attempts; attempt += 1) {
+      const advance = advanceCursor(timing, cursor, atMs);
+
+      if (advance.kind === "hold") {
+        const snapshot = await buildSnapshot(groupId, atMs);
+        armTimer(groupId, nextTimingBoundary(timing, cursor, atMs), atMs);
+        publish(snapshot, reason);
+        return snapshot;
+      }
+
+      if (advance.kind === "empty") {
+        await options.store.updatePlayback(groupId, {
+          currentSelectionId: null,
+          currentSlotId: null,
+          slotDeadlineAt: null,
+          slotStartedAt: null,
+        });
+        const snapshot = await buildSnapshot(groupId, atMs);
+        armTimer(groupId, nextTimingBoundary(timing, cursor, atMs), atMs);
+        publish(snapshot, reason);
+        return snapshot;
+      }
+
+      const slot = timeline.slots.find((candidate) => candidate.id === advance.slotId);
+      if (!slot) {
+        break;
+      }
+      const resolved = await resolveSlot(detail, timeline, slot, advance.startedAtMs);
+      if (!resolved) {
+        // Nothing available for this slot right now. Skip it **immediately** — no error, no gap, no
+        // slate — by continuing from exactly where it would have started.
+        cursor = {
+          deadlineAtMs: advance.startedAtMs,
+          slotId: slot.id,
+          startedAtMs: advance.startedAtMs,
+        };
+        continue;
+      }
+
+      const selection = await recordSelection({
+        group: detail,
+        providerId: resolved.providerId,
+        resolution: resolved.resolution,
+        selectionScope: resolved.selectionScope,
+        slot,
+        startedAtMs: advance.startedAtMs,
+        timeline,
+      });
+      await options.store.updatePlayback(groupId, {
+        currentSelectionId: selection.id,
+        currentSlotId: slot.id,
+        pausedRemainingMs: null,
+        slotDeadlineAt: selection.deadlineAt,
+        slotStartedAt: selection.startedAt,
+      });
+      const snapshot = await buildSnapshot(groupId, atMs);
+      armTimer(
+        groupId,
+        nextTimingBoundary(
+          timing,
+          {
+            deadlineAtMs: selection.deadlineAt?.getTime() ?? null,
+            slotId: slot.id,
+            startedAtMs: selection.startedAt?.getTime() ?? null,
+          },
+          atMs,
+        ),
+        atMs,
+      );
+      publish(snapshot, reason);
+      return snapshot;
+    }
+
+    // Every eligible slot had nothing available. The display shows its slate; nothing is invented.
+    await options.store.updatePlayback(groupId, {
+      currentSelectionId: null,
+      currentSlotId: null,
+      slotDeadlineAt: null,
+      slotStartedAt: null,
+    });
+    const snapshot = await buildSnapshot(groupId, atMs);
+    armTimer(groupId, nextTimingBoundary(timing, cursor, atMs), atMs);
+    publish(snapshot, reason);
+    return snapshot;
+  }
+
+  function reconcile(groupId: string, reason: PlaybackReason = "timer"): Promise<PlaybackSnapshot> {
+    return withGroupLock(groupId, () => reconcileLocked(groupId, now(), reason));
+  }
+
+  /** Re-resolves one already-showing selection **without touching its deadline**. This is what turns
+   * a cancelled event into an updated React slide rather than a restarted slot. */
+  async function refreshCurrent(
+    groupId: string,
+    atMs: number,
+  ): Promise<{ readonly changed: boolean }> {
+    const detail = await requireGroup(groupId);
+    const selectionId = detail.playback.currentSelectionId;
+    if (selectionId === null) {
+      return { changed: false };
+    }
+    const selection = await options.store.findSelection(selectionId);
+    if (!selection || selection.timelineId === null) {
+      return { changed: false };
+    }
+    const timeline = await options.store.findTimeline(selection.timelineId);
+    if (!timeline) {
+      return { changed: false };
+    }
+    const outcome = await options.registry.refresh(selection.providerId, {
+      at: new Date(atMs).toISOString(),
+      audienceKeys: detail.channels.map((channel) => channel.key),
+      channelGroupId: groupId,
+      itemId: selection.itemId,
+      timelineId: timeline.timeline.id,
+      timezone: options.settings.timezone,
+      ...(selection.selectionScope === null ? {} : { selectionScopeId: selection.selectionScope }),
+    });
+
+    if (outcome.kind === "failed" || outcome.kind === "unregistered") {
+      // A temporary failure keeps the last known good item and marks it stale. It never resets the
+      // slot, and it never erases what was already persisted.
+      if (!selection.stale) {
+        await options.store.updateSelection(selectionId, { bumpRevision: true, stale: true });
+        return { changed: true };
+      }
+      return { changed: false };
+    }
+
+    if (!outcome.resolution) {
+      // Nothing available now. The current frame stays; the slot ends on its own deadline.
+      return { changed: false };
+    }
+    if (outcome.resolution.withdrawn) {
+      // Explicitly gone. Marked, and removed at the next reconciliation boundary rather than
+      // mid-slide.
+      await options.store.updateSelection(selectionId, { bumpRevision: true, withdrawn: true });
+      return { changed: true };
+    }
+    if (
+      outcome.resolution.itemRevision === selection.itemRevision &&
+      !selection.stale &&
+      outcome.resolution.itemId === selection.itemId
+    ) {
+      // Nothing semantically changed: no revision bump, so no client is woken by nothing.
+      return { changed: false };
+    }
+
+    await options.store.updateSelection(selectionId, {
+      availableUntil: outcome.resolution.availableUntil,
+      bumpRevision: true,
+      itemRevision: outcome.resolution.itemRevision,
+      presentation: outcome.resolution.presentation ?? null,
+      stale: false,
+      variants: variantsOf(
+        outcome.resolution,
+        detail.channels.map((channel) => channel.key),
+      ),
+    });
+    return { changed: true };
+  }
+
+  const service: SignagePlaybackService = {
+    async activate(
+      groupId: string,
+      timelineId: string,
+      when: "now" | "next-boundary" | { readonly at: Date },
+    ): Promise<PlaybackSnapshot> {
+      return withGroupLock(groupId, async () => {
+        const atMs = now();
+        const detail = await requireGroup(groupId);
+        const timeline = await options.store.findTimeline(timelineId);
+        if (!timeline) {
+          throw new SignageError("SIGNAGE_NOT_FOUND");
+        }
+
+        if (typeof when === "object") {
+          if (when.at.getTime() <= atMs) {
+            throw new SignageError("SIGNAGE_INVALID_REQUEST", { field: "at" });
+          }
+          await options.store.updatePlayback(groupId, {
+            scheduledActivationAt: when.at,
+            scheduledTimelineId: timelineId,
+          });
+          return reconcileLocked(groupId, atMs, "activated");
+        }
+
+        if (when === "next-boundary" && detail.playback.activeTimelineId !== null) {
+          if (detail.playback.activeTimelineId === timelineId) {
+            // Already what is running. An exact no-op writes nothing.
+            return buildSnapshot(groupId, atMs);
+          }
+          await options.store.updatePlayback(groupId, {
+            pendingRequestedAt: new Date(atMs),
+            pendingTimelineId: timelineId,
+          });
+          return reconcileLocked(groupId, atMs, "activated");
+        }
+
+        await options.store.updatePlayback(groupId, {
+          activeTimelineId: timelineId,
+          currentSelectionId: null,
+          currentSlotId: null,
+          pausedRemainingMs: null,
+          pendingRequestedAt: null,
+          pendingTimelineId: null,
+          slotDeadlineAt: null,
+          slotStartedAt: null,
+        });
+        return reconcileLocked(groupId, atMs, "activated");
+      });
+    },
+
+    async ensureDefaultGroup(): Promise<StoredChannelGroupDetail> {
+      const existing = await options.store.listChannelGroups();
+      const first = existing[0];
+      if (first) {
+        return first;
+      }
+      const groupId = newId();
+      await options.store.createChannelGroup({
+        channelId: newId(),
+        channelName: "Default",
+        groupId,
+        name: "Main",
+      });
+      return requireGroup(groupId);
+    },
+
+    async invalidate(notice): Promise<void> {
+      const groups = await options.store.listChannelGroups();
+      for (const group of groups) {
+        await withGroupLock(group.group.id, async () => {
+          const atMs = now();
+          const detail = await requireGroup(group.group.id);
+          const selectionId = detail.playback.currentSelectionId;
+          if (selectionId === null) {
+            return;
+          }
+          const selection = await options.store.findSelection(selectionId);
+          if (!selection || selection.providerId !== notice.providerId) {
+            return;
+          }
+          if (notice.itemId !== undefined && selection.itemId !== notice.itemId) {
+            return;
+          }
+          if (
+            notice.sourceId !== undefined &&
+            selection.selectionScope !== null &&
+            notice.itemId === undefined
+          ) {
+            // A source-wide notification is about what comes next as much as what is showing, so the
+            // current item is refreshed rather than assumed unaffected.
+          }
+          const result = await refreshCurrent(group.group.id, atMs);
+          if (result.changed) {
+            publish(await buildSnapshot(group.group.id, atMs), "invalidated");
+          }
+        });
+      }
+    },
+
+    async next(groupId: string): Promise<PlaybackSnapshot> {
+      return withGroupLock(groupId, async () => {
+        const atMs = now();
+        const detail = await requireGroup(groupId);
+        // Ending the current slot *now* is what "next" means; reconciliation then does the ordinary
+        // work of choosing what follows, so skipping, wraparound, and eligibility all still apply.
+        await options.store.updatePlayback(groupId, {
+          pausedRemainingMs: null,
+          slotDeadlineAt: new Date(atMs),
+          slotStartedAt: detail.playback.slotStartedAt ?? new Date(atMs),
+        });
+        return reconcileLocked(groupId, atMs, "next");
+      });
+    },
+
+    async pause(groupId: string): Promise<PlaybackSnapshot> {
+      return withGroupLock(groupId, async () => {
+        const atMs = now();
+        const detail = await requireGroup(groupId);
+        if (detail.playback.paused) {
+          return buildSnapshot(groupId, atMs);
+        }
+        const remaining = remainingMs(
+          {
+            deadlineAtMs: detail.playback.slotDeadlineAt?.getTime() ?? null,
+            slotId: detail.playback.currentSlotId,
+            startedAtMs: detail.playback.slotStartedAt?.getTime() ?? null,
+          },
+          atMs,
+        );
+        // The remainder is preserved and the window cleared, so nothing about the frozen slide can
+        // be mistaken for a running one.
+        await options.store.updatePlayback(groupId, {
+          paused: true,
+          pausedRemainingMs: remaining,
+          slotDeadlineAt: null,
+          slotStartedAt: null,
+        });
+        const snapshot = await buildSnapshot(groupId, atMs);
+        armTimer(groupId, null, atMs);
+        publish(snapshot, "paused");
+        return snapshot;
+      });
+    },
+
+    async previous(groupId: string): Promise<PlaybackSnapshot> {
+      return withGroupLock(groupId, async () => {
+        const atMs = now();
+        const detail = await requireGroup(groupId);
+        const history = await options.store.listSelections(
+          groupId,
+          options.settings.playbackHistoryLimit,
+        );
+        const currentIndex = history.findIndex(
+          (selection) => selection.id === detail.playback.currentSelectionId,
+        );
+        // `previous` walks **actual resolved playback**, not the slot order: what was on screen
+        // before is what an operator means, including a slot that was skipped for being empty.
+        const target = history[currentIndex + 1];
+        if (!target) {
+          return buildSnapshot(groupId, atMs);
+        }
+        // The same occurrence is re-anchored rather than duplicated, so pressing previous twice
+        // continues backwards instead of oscillating.
+        await options.store.updateSelection(target.id, {
+          deadlineAt: new Date(atMs + target.durationMs),
+          startedAt: new Date(atMs),
+        });
+        await options.store.updatePlayback(groupId, {
+          currentSelectionId: target.id,
+          currentSlotId: target.slotId,
+          pausedRemainingMs: null,
+          slotDeadlineAt: new Date(atMs + target.durationMs),
+          slotStartedAt: new Date(atMs),
+        });
+        const snapshot = await buildSnapshot(groupId, atMs);
+        armTimer(groupId, atMs + target.durationMs, atMs);
+        publish(snapshot, "previous");
+        return snapshot;
+      });
+    },
+
+    async reconcile(groupId: string, reason: PlaybackReason = "timer"): Promise<PlaybackSnapshot> {
+      return reconcile(groupId, reason);
+    },
+
+    async reload(groupId: string): Promise<PlaybackSnapshot> {
+      return withGroupLock(groupId, async () => {
+        const atMs = now();
+        // The current frame and its deadline are deliberately untouched: reload refreshes what is
+        // showing and what comes next, and an operator pressing it must not see the wall blink.
+        await refreshCurrent(groupId, atMs);
+        const snapshot = await buildSnapshot(groupId, atMs);
+        publish(snapshot, "reload");
+        return snapshot;
+      });
+    },
+
+    async resume(groupId: string): Promise<PlaybackSnapshot> {
+      return withGroupLock(groupId, async () => {
+        const atMs = now();
+        const detail = await requireGroup(groupId);
+        if (!detail.playback.paused && detail.playback.staticAssetId === null) {
+          return buildSnapshot(groupId, atMs);
+        }
+        const selection =
+          detail.playback.currentSelectionId === null
+            ? undefined
+            : await options.store.findSelection(detail.playback.currentSelectionId);
+        const window = resumeWindow(
+          atMs,
+          detail.playback.pausedRemainingMs ?? selection?.durationMs ?? 0,
+          selection?.durationMs ?? 0,
+        );
+        await options.store.updatePlayback(groupId, {
+          paused: false,
+          pausedRemainingMs: null,
+          slotDeadlineAt: selection ? new Date(window.deadlineAtMs) : null,
+          slotStartedAt: selection ? new Date(window.startedAtMs) : null,
+          staticAssetId: null,
+        });
+        return reconcileLocked(groupId, atMs, "resumed");
+      });
+    },
+
+    async setBlackout(groupId: string, on: boolean): Promise<PlaybackSnapshot> {
+      return withGroupLock(groupId, async () => {
+        const atMs = now();
+        const detail = await requireGroup(groupId);
+        if (detail.playback.blackout === on) {
+          return buildSnapshot(groupId, atMs);
+        }
+        // Blackout covers the output and changes nothing else: the hidden timeline keeps its
+        // deadlines, keeps advancing, and keeps resolving, so clearing it lands where it would have.
+        await options.store.updatePlayback(groupId, { blackout: on });
+        const snapshot = await buildSnapshot(groupId, atMs);
+        publish(snapshot, "blackout");
+        return snapshot;
+      });
+    },
+
+    async setStaticHold(groupId: string, assetId: string | null): Promise<PlaybackSnapshot> {
+      return withGroupLock(groupId, async () => {
+        const atMs = now();
+        const detail = await requireGroup(groupId);
+        if (assetId === null) {
+          if (detail.playback.staticAssetId === null) {
+            return buildSnapshot(groupId, atMs);
+          }
+          const selection =
+            detail.playback.currentSelectionId === null
+              ? undefined
+              : await options.store.findSelection(detail.playback.currentSelectionId);
+          const window = resumeWindow(
+            atMs,
+            detail.playback.pausedRemainingMs ?? selection?.durationMs ?? 0,
+            selection?.durationMs ?? 0,
+          );
+          await options.store.updatePlayback(groupId, {
+            pausedRemainingMs: null,
+            slotDeadlineAt: selection ? new Date(window.deadlineAtMs) : null,
+            slotStartedAt: selection ? new Date(window.startedAtMs) : null,
+            staticAssetId: null,
+          });
+          return reconcileLocked(groupId, atMs, "static");
+        }
+
+        const image = await options.store.findImage(assetId);
+        if (image?.status !== "ready") {
+          throw new SignageError("SIGNAGE_NOT_FOUND");
+        }
+        if (image.expiresAt !== null && image.expiresAt.getTime() <= atMs) {
+          throw new SignageError("SIGNAGE_CONFLICT", { reason: "expired" });
+        }
+        // The normal cursor and its remainder are preserved underneath, which is exactly what makes
+        // clearing a hold continue the same slide rather than restart the loop.
+        const remaining = remainingMs(
+          {
+            deadlineAtMs: detail.playback.slotDeadlineAt?.getTime() ?? null,
+            slotId: detail.playback.currentSlotId,
+            startedAtMs: detail.playback.slotStartedAt?.getTime() ?? null,
+          },
+          atMs,
+        );
+        await options.store.updatePlayback(groupId, {
+          pausedRemainingMs: detail.playback.pausedRemainingMs ?? remaining,
+          slotDeadlineAt: null,
+          slotStartedAt: null,
+          staticAssetId: assetId,
+        });
+        const snapshot = await buildSnapshot(groupId, atMs);
+        armTimer(groupId, null, atMs);
+        publish(snapshot, "static");
+        return snapshot;
+      });
+    },
+
+    async snapshot(groupId: string): Promise<PlaybackSnapshot> {
+      return buildSnapshot(groupId, now());
+    },
+
+    async start(): Promise<void> {
+      running = true;
+      const groups = await options.store.listChannelGroups();
+      for (const group of groups) {
+        await reconcile(group.group.id, "startup");
+      }
+    },
+
+    stop(): void {
+      running = false;
+      for (const handle of timers.values()) {
+        clearTimer(handle);
+      }
+      timers.clear();
+    },
+  };
+
+  return service;
+}

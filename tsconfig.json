@@ -1,0 +1,15 @@
+{
+  "extends": "@ekklesia/typescript-config/node.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "types": ["node", "vitest/globals"]
+  },
+  "include": ["drizzle.config.ts", "src/**/*.ts", "tests/**/*.ts"],
+  "exclude": [
+    "src/browser/**",
+    "src/contributions/**",
+    "src/display/**",
+    "src/ui/**",
+    "tests/browser/**"
+  ]
+}

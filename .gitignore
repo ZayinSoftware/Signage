@@ -1,0 +1,9 @@
+node_modules/
+.pnpm-store/
+dist/
+.turbo/
+coverage/
+build/
+__pycache__/
+*.log
+.DS_Store

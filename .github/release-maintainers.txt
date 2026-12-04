@@ -1,0 +1,6 @@
+# Logins allowed to run the "Release Signage" workflow (docs/releasing.md), one per line.
+#
+# The workflow reads this file from the commit it runs on, and a release runs only on main, which is
+# protected: adding someone here is a reviewed change. Someone who can start a workflow but is not
+# listed here is refused before anything is read or written.
+jpeet1218

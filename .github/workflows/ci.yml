@@ -1,0 +1,280 @@
+name: CI
+
+# Signage is a standalone repository: every job installs it with --frozen-lockfile from its own
+# pnpm-lock.yaml and takes Ekklesia's module-development packages (@ekklesia/*) from Ekklesia's
+# public package registry (.npmrc; platform ADRs 0053 and 0054). Only the integration job fetches
+# Core source: one immutable commit through the pinned ref in ci/platform.env, used as the generic
+# deployment harness and image source, never as a workspace dependency.
+#
+# The same trust rules as the platform's own CI (docs/development/security.md there):
+#   * every action is pinned by a full commit SHA;
+#   * every checkout sets `persist-credentials: false`, and nothing in this workflow pushes;
+#   * no repository, organization, or environment secret is referenced;
+#   * there is no `pull_request_target`.
+#
+# Jobs run on GitHub-hosted runners: each job gets a fresh machine, so there is no shared Docker
+# daemon to sweep for other jobs' stacks. This workflow never publishes or mutates a release: only
+# Release Signage (release.yml) does.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          # Nothing here pushes, so the job token is never needed after checkout and must not be left
+          # in .git/config for a later step to read.
+          persist-credentials: false
+
+      - name: Set up Node.js at the repository's version
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .node-version
+
+      # pnpm at exactly the `packageManager` version, and @ekklesia/* from the public registry named in
+      # .npmrc: no token, and no Ekklesia checkout.
+      - name: Install (frozen lockfile)
+        run: |
+          corepack enable
+          corepack install
+          pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Check that CI cleans up every stack it starts
+        run: |
+          bash ci/check-cleanup.sh
+          python3 -m unittest ci/test_release_assets.py ci/test_release.py
+
+  typecheck:
+    name: typecheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          # Nothing here pushes, so the job token is never needed after checkout and must not be left
+          # in .git/config for a later step to read.
+          persist-credentials: false
+
+      - name: Set up Node.js at the repository's version
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .node-version
+
+      # pnpm at exactly the `packageManager` version, and @ekklesia/* from the public registry named in
+      # .npmrc: no token, and no Ekklesia checkout.
+      - name: Install (frozen lockfile)
+        run: |
+          corepack enable
+          corepack install
+          pnpm install --frozen-lockfile
+
+      - name: Typecheck the server, browser, and browser-test projects
+        run: pnpm typecheck
+
+  test:
+    name: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          # Nothing here pushes, so the job token is never needed after checkout and must not be left
+          # in .git/config for a later step to read.
+          persist-credentials: false
+
+      - name: Set up Node.js at the repository's version
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .node-version
+
+      # pnpm at exactly the `packageManager` version, and @ekklesia/* from the public registry named in
+      # .npmrc: no token, and no Ekklesia checkout.
+      - name: Install (frozen lockfile)
+        run: |
+          corepack enable
+          corepack install
+          pnpm install --frozen-lockfile
+
+      - name: Unit, browser, and display contract tests
+        run: pnpm test
+
+      # A release runs this suite on its release commit, which states a version main does not
+      # (docs/releasing.md). Prove now that nothing depends on main's version, not at release time.
+      - name: The same tests at another version, as a release commit states it
+        run: |
+          python3 ci/release_version.py set 98.76.54
+          pnpm test
+          git checkout -- package.json ekklesia.module.json src/shared/version.ts
+
+  build:
+    name: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          # Nothing here pushes, so the job token is never needed after checkout and must not be left
+          # in .git/config for a later step to read.
+          persist-credentials: false
+
+      - name: Set up Node.js at the repository's version
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .node-version
+
+      # pnpm at exactly the `packageManager` version, and @ekklesia/* from the public registry named in
+      # .npmrc: no token, and no Ekklesia checkout.
+      - name: Install (frozen lockfile)
+        run: |
+          corepack enable
+          corepack install
+          pnpm install --frozen-lockfile
+
+      - name: Build the server and both browser artifacts
+        run: pnpm build
+
+      # The built package and its migrations, read the way the platform reads them, with only the
+      # published SDK parsers (scripts/validate-module.mjs says what only Ekklesia itself can check).
+      - name: Validate the built module and its migrations
+        run: pnpm validate
+
+  # Build the canonical pair once. Integration downloads these exact bytes and may not repackage.
+  package:
+    name: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      sha256: ${{ steps.canonical.outputs.sha256 }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js at the repository's version
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .node-version
+
+      - name: Install (frozen lockfile)
+        run: |
+          corepack enable
+          corepack install
+          pnpm install --frozen-lockfile
+
+      - name: Build the canonical Module Package pair
+        id: canonical
+        run: bash ci/package.sh
+
+      - name: Hand the canonical pair to its consumers
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: signage-module-package
+          path: build/module-package/
+          if-no-files-found: error
+          retention-days: 30
+
+  # The real linux-x64-glibc Signage Module Package inside Ekklesia, end to end. The pinned platform
+  # builds one generic image with no bundled module source, verifies and installs Signage into
+  # persistent module storage, applies its migrations, and drives its split-origin Dashboard and
+  # kiosk display in real browsers. It then checks process restart, container recreation, lifecycle
+  # disable/re-enable, removal, and reinstall against the same database and package.
+  # The real package against every Core its range claims (Stage 2 plan decision D3): the minimum, a
+  # released Core by its tag (ci/platform.env), and Core main at a pinned commit
+  # (ci/platform-main.env). Each leg is its own job on its own stack.
+  integration-platforms:
+    name: integration (${{ matrix.platform }})
+    needs:
+      - test
+      - build
+      - package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - minimum
+          - main
+    env:
+      DOCKER_BUILDKIT: "1"
+      EXPECTED_PACKAGE_SHA256: ${{ needs.package.outputs.sha256 }}
+      EKKLESIA_PLATFORM_PIN: ${{ matrix.platform == 'main' && 'ci/platform-main.env' || 'ci/platform.env' }}
+      # Names this job's stacks, so its final step removes exactly these (the platform's
+      # scripts/lib/ci-project.sh). One key per leg: one leg's cleanup never removes the other's.
+      EKKLESIA_CI_JOB_KEY: signage-integration-${{ matrix.platform }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js at the repository's version
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .node-version
+
+      - name: Install (frozen lockfile)
+        run: |
+          corepack enable
+          corepack install
+          pnpm install --frozen-lockfile
+
+      - name: Receive the canonical Module Package pair
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: signage-module-package
+          path: build/module-package/
+
+      - name: Fetch the pinned Ekklesia integration harness
+        run: bash ci/fetch-platform.sh
+
+      - name: Install and run the prebuilt external Signage package
+        run: bash ci/integration.sh
+
+      # Whatever happened above, this job's own stacks do not outlive it. If the first step failed,
+      # nothing was started.
+      - name: Remove this job's CI stacks
+        if: always()
+        run: |
+          if [ -f build/platform/scripts/ci-sweep.sh ]; then
+            bash build/platform/scripts/ci-sweep.sh --job
+          fi
+
+  # Branch protection requires the check named "CI / integration". It passes only when every platform
+  # leg passed (and fails, rather than being skipped, when one did not).
+  integration:
+    name: integration
+    needs: integration-platforms
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every platform leg passed
+        env:
+          LEGS: ${{ needs.integration-platforms.result }}
+        run: |
+          echo "integration legs: ${LEGS:-unknown}"
+          [ "$LEGS" = "success" ]

@@ -1,0 +1,281 @@
+name: Release Signage
+
+# PUBLISHING IS NOT ENABLED ON GITHUB YET. Signage moved its development home from Gitea to GitHub;
+# release.py still speaks the Gitea release API, and GitHub-native publishing (trusted npm publishing,
+# immutable releases, the actor checks in every job) must pass its security requirements first. Until
+# then the first step of `prepare` stops every run, dry runs included.
+
+# One manually started workflow makes a whole Signage release (docs/releasing.md, ADR 0009, ADR 0010),
+# modelled on Ekklesia's "Release Ekklesia": it checks the version against the release tags and the
+# published releases, writes it into a release commit, proves the result, and tags and publishes the
+# release with its six files. There is no version-bump pull request, and nothing is ever written
+# to main: main states 0.0.0-development, and released versions live only in release commits, tags,
+# and published releases.
+#
+# Open Actions -> Release Signage -> Run workflow, enter the version (for example 0.3.1), and run it.
+# "Dry run" does everything that cannot change anything, so it can be tried at any time.
+#
+# Safety, in the order it is checked:
+#   * Only workflow_dispatch can start it: no pull request or push does.
+#   * Only a login listed in .github/release-maintainers.txt, only on main (a dry run may be rehearsed
+#     on any branch: it writes nothing and receives no credential that can).
+#   * The version must be the next patch, minor, or major after every tag and every published release.
+#     An existing version is never reused, a tag is never moved.
+#   * The main commit being released must have passed all the CI checks main requires.
+#   * `prepare` has a read-only token. It builds the release commit (main's tip plus the version edit
+#     and nothing else: never the Ekklesia compatibility range), checks every versioned file of that
+#     commit states the version, runs the same gate as CI on it, packages it once, installs that exact
+#     package into the lowest Ekklesia it supports, and builds the corresponding source.
+#   * `publish` is the only job that can write. Everything before the tag is reversible: it pushes
+#     release/v<version> and prepares a DRAFT release holding every file, verified byte for byte. Only
+#     then does it tag the verified commit and publish the release. A failed run is finished by running
+#     it again with the same version.
+#   * Runs never overlap, and a started release is never cancelled part way.
+#
+# Inputs, as the run form shows them:
+#   Version        the release, MAJOR.MINOR.PATCH with no "v", such as 0.3.1.
+#   Title, Notes   optional; empty uses a draft release prepared for the tag, or generated
+#                  notes. Notes are Markdown; type \n for a new line. Edit them afterwards.
+#   Pre-release    ticked by default before 1.0.
+#   Dry run        checks and builds everything, changes nothing.
+#
+# Credentials (docs/releasing.md):
+#   EKKLESIA_RELEASE_TOKEN  the Zayin organization's secret, shared with Release Ekklesia: the release
+#                           bot's token (write:repository), allowed by the v* tag protection rule. It
+#                           pushes the release branch and tag and manages the release. Without it the
+#                           job token is used, which a protected tag refuses. Never written to main.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version (such as 0.3.1)
+        required: true
+        type: string
+      title:
+        description: Title (optional)
+        required: false
+        type: string
+      notes:
+        description: Notes (optional)
+        required: false
+        type: string
+      prerelease:
+        description: Pre-release
+        required: false
+        default: true
+        type: boolean
+      dry_run:
+        description: Dry run
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+# Never two releases at once, and never cancel one part way. A rerun resumes safely.
+concurrency:
+  group: release-signage
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      version: ${{ steps.plan.outputs.version }}
+      commit: ${{ steps.commit.outputs.commit }}
+    env:
+      DOCKER_BUILDKIT: "1"
+      # Names this job's stacks, so its cleanup removes exactly these (the platform's ci-project.sh).
+      EKKLESIA_CI_JOB_KEY: signage-release
+    steps:
+      - name: Publishing is not enabled on GitHub yet
+        run: |
+          echo "::error::publishing is not enabled on GitHub yet (see the note at the top of release.yml)"
+          exit 1
+
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Read-only: who, where, which version, and what already exists. Inputs reach the script as
+      # environment variables, never as shell text.
+      - name: Check the release is allowed
+        id: plan
+        env:
+          RELEASE_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_TITLE: ${{ inputs.title }}
+          RELEASE_NOTES: ${{ inputs.notes }}
+          RELEASE_PRERELEASE: ${{ inputs.prerelease }}
+          RELEASE_DRY_RUN: ${{ inputs.dry_run }}
+          RELEASE_ACTOR: ${{ github.actor }}
+        run: python3 ci/release.py plan
+
+      # main's tip plus the version edit and nothing else. Nothing is pushed.
+      - name: Make the release commit
+        id: commit
+        env:
+          RELEASE_TOKEN: ${{ github.token }}
+        run: python3 ci/release.py commit
+
+      # From here the tree is the release commit: every versioned file must state the version, and the
+      # frozen lockfile must still match it.
+      - name: Check out the release commit
+        env:
+          RELEASE_COMMIT: ${{ steps.commit.outputs.commit }}
+        run: git checkout --quiet --detach "$RELEASE_COMMIT"
+
+      - name: Check every versioned file states the version
+        run: python3 ci/release.py check
+
+      - name: Set up Node.js at the repository's version
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .node-version
+
+      - name: Install (frozen lockfile)
+        run: |
+          corepack enable
+          corepack install
+          pnpm install --frozen-lockfile
+
+      # The same gate CI runs on every pull request, now on the release commit.
+      - name: Verify the release commit
+        run: |
+          pnpm lint
+          pnpm typecheck
+          pnpm test
+          bash ci/check-cleanup.sh
+          python3 -m unittest ci/test_release_assets.py ci/test_release.py
+
+      # The only package build in the workflow: the release commit, named as its source revision.
+      # Every later step consumes this directory.
+      - name: Build the Module Package once
+        id: canonical
+        env:
+          SIGNAGE_SOURCE_REVISION: ${{ steps.commit.outputs.commit }}
+        run: bash ci/package.sh build/release-assets
+
+      - name: Verify the Module Package names the version and the release commit
+        env:
+          EXPECTED_PACKAGE_SHA256: ${{ steps.canonical.outputs.sha256 }}
+          RELEASE_VERSION: ${{ steps.plan.outputs.version }}
+          RELEASE_COMMIT: ${{ steps.commit.outputs.commit }}
+        run: |
+          pnpm validate
+          python3 ci/release-assets.py verify-package \
+            build/release-assets "v$RELEASE_VERSION" "$RELEASE_COMMIT"
+
+      # The exact package, installed into the lowest Ekklesia its range admits (ci/platform.env).
+      - name: Fetch the pinned Ekklesia integration harness
+        run: bash ci/fetch-platform.sh
+
+      - name: Install and run the release package in Ekklesia
+        env:
+          EXPECTED_PACKAGE_SHA256: ${{ steps.canonical.outputs.sha256 }}
+        run: bash ci/integration.sh "$GITHUB_WORKSPACE/build/release-assets"
+
+      - name: Remove this release's CI stacks
+        if: always()
+        run: |
+          if [ -f build/platform/scripts/ci-sweep.sh ]; then
+            bash build/platform/scripts/ci-sweep.sh --job
+          fi
+
+      - name: Build and verify the corresponding source
+        env:
+          EXPECTED_PACKAGE_SHA256: ${{ steps.canonical.outputs.sha256 }}
+          RELEASE_VERSION: ${{ steps.plan.outputs.version }}
+          RELEASE_COMMIT: ${{ steps.commit.outputs.commit }}
+        run: |
+          package="$(find build/release-assets -maxdepth 1 -type f -name 'signage-*-linux-x64-glibc.tar.gz')"
+          pnpm exec ekklesia-corresponding-source acquire \
+            --package "$package" --cache "$RUNNER_TEMP/signage-corresponding-sources"
+          pnpm exec ekklesia-corresponding-source build \
+            --package "$package" --cache "$RUNNER_TEMP/signage-corresponding-sources" \
+            --out build/release-assets
+          source="${package%.tar.gz}-corresponding-source.tar.gz"
+          metadata="${package%.tar.gz}.redistribution.json"
+          pnpm exec ekklesia-corresponding-source verify \
+            --package "$package" --source "$source" --metadata "$metadata"
+
+      # The six files, the package naming this version and commit, and its manifest exactly the
+      # release commit's (so its Ekklesia range is what was reviewed), recorded for `publish`.
+      - name: Seal what was proven
+        env:
+          EXPECTED_PACKAGE_SHA256: ${{ steps.canonical.outputs.sha256 }}
+        run: python3 ci/release.py seal build/release-assets
+
+      # This is the run's own artifact, not a release file: a dry run publishes nothing.
+      - name: Hand the proven release on
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-prepared
+          path: build/release-prepared/
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Say what a dry run proved
+        if: steps.plan.outputs.mode == 'dry-run'
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          echo "Dry run complete: release $RELEASE_VERSION is allowed; its commit, package, and corresponding source are proven."
+          echo "Nothing was pushed, tagged, published, or released. Run again without Dry run to release."
+
+  publish:
+    needs: prepare
+    if: needs.prepare.outputs.mode == 'release' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      # Trusted scripts from main. The release commit differs from main only by the version edit,
+      # which `record` and `finalize` verify again before they push anything.
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Receive the release the gate proved
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-prepared
+          path: build/release-prepared/
+
+      # Reversible: pushes release/v<version> and prepares a draft release with every file, which
+      # proves this credential can do everything it must before anything is published.
+      - name: Record the release commit and prepare the draft release
+        env:
+          RELEASE_TOKEN: ${{ secrets.EKKLESIA_RELEASE_TOKEN || github.token }}
+        run: python3 ci/release.py record
+
+      # Verifies everything again, tags the verified commit, publishes the release, and reports
+      # success only when the branch, the tag, and every file (read back anonymously) are in place.
+      - name: Tag, publish the release, and verify it
+        env:
+          RELEASE_TOKEN: ${{ secrets.EKKLESIA_RELEASE_TOKEN || github.token }}
+        run: python3 ci/release.py finalize
+
+      - name: Keep the release report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-report
+          path: build/release-prepared/release-report.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Say how to finish a failed release
+        if: failure()
+        run: |
+          echo "The release did not finish. Nothing was overwritten or deleted."
+          echo "Run Release Signage again with the same version: it verifies what exists and resumes."
+          echo "See docs/releasing.md, 'When a release fails'."

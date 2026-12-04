@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "moduleId": "signage",
+  "entries": [
+    {
+      "tag": "0000_initial",
+      "destructive": {
+        "mode": "none"
+      }
+    },
+    {
+      "tag": "0001_image_folders",
+      "destructive": {
+        "mode": "none"
+      }
+    }
+  ]
+}

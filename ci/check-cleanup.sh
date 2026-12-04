@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Checks that Signage's CI cleans up every stack it starts, even when the runner kills a job (the
+# platform's rule: docs/development/security.md, "Disposable stacks never outlive their job").
+#
+#   bash ci/check-cleanup.sh
+#
+# The `integration-platforms` job (one leg per pinned Core, aggregated as the required `integration`
+# check) is the one that starts Docker stacks. It must have its own
+# EKKLESIA_CI_JOB_KEY and remove its own stacks in a final `if: always()` step. GitHub-hosted runners
+# give every job a fresh machine, so nothing sweeps other jobs' stale stacks. The pinned platform
+# smoke owns and labels every image and container.
+set -Eeuo pipefail
+
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+workflow="$root/.github/workflows/ci.yml"
+release_workflow="$root/.github/workflows/release.yml"
+failures=0
+check() {
+  if eval "$1"; then
+    echo "ok   $2"
+  else
+    echo "FAIL $2"
+    failures=$((failures + 1))
+  fi
+}
+
+# The integration job's lines, from its key to the next job (or the end of the file).
+job="$(awk '/^  integration-platforms:$/ { inside = 1; print; next } inside && /^  [a-z][a-z-]*:$/ { exit } inside { print }' "$workflow")"
+aggregate="$(awk '/^  integration:$/ { inside = 1; print; next } inside && /^  [a-z][a-z-]*:$/ { exit } inside { print }' "$workflow")"
+line_of() { grep -n -F -- "$1" <<<"$job" | head -1 | cut -d: -f1 || true; }
+
+run="$(line_of 'bash ci/integration.sh')"
+own="$(line_of 'ci-sweep.sh --job')"
+last_step="$(grep -n -- "      - name:" <<<"$job" | tail -1 | cut -d: -f1 || true)"
+
+check '[[ -n "$job" ]]' "the workflow has an integration job"
+first_release_step="$(awk '/^  prepare:$/ { inside = 1 } inside && /^      - name:/ { print; exit }' "$release_workflow")"
+check 'grep -q "Publishing is not enabled on GitHub yet" <<<"$first_release_step"' \
+  "publishing stays disabled: the release's first step refuses every run"
+check '! grep -q "if: false" <<<"$job"' "the integration job is enabled"
+check 'grep -q "EKKLESIA_CI_JOB_KEY: signage-integration-\${{ matrix.platform }}" <<<"$job"' "each integration leg names its stacks with its own key"
+check 'grep -q "name: integration$" <<<"$aggregate" && grep -q "needs: integration-platforms" <<<"$aggregate" && grep -q "if: always()" <<<"$aggregate"' \
+  "the required integration check passes only when every platform leg passed"
+check '! grep -q "ci-sweep.sh --stale" <<<"$job"' "it never sweeps other jobs' stacks (each hosted runner is fresh)"
+check '[[ -n "$own" && -n "$run" ]] && ((own > run)) && ((own > last_step))' \
+  "its last step removes its own stacks"
+check 'sed -n "${last_step},\$p" <<<"$job" | grep -q "if: always()"' "that last step always runs"
+check 'grep -q "EKKLESIA_SMOKE_MODULE_RELEASE_DIR" "$root/ci/integration.sh" && grep -q "bash scripts/smoke-deploy.sh" "$root/ci/integration.sh"' \
+  "the integration delegates its external package to the platform smoke"
+for pin in platform.env platform-main.env; do
+  check 'grep -Eq "^EKKLESIA_PLATFORM_REF=refs/(pull/[0-9]+/head|heads/main|tags/v[0-9]+\.[0-9]+\.[0-9]+)$" "$root/ci/$pin" && grep -Eq "^EKKLESIA_PLATFORM_COMMIT=[0-9a-f]{40}$" "$root/ci/$pin"' \
+    "the platform harness ${pin} is pinned by full ref and commit"
+done
+check 'grep -q "^EKKLESIA_PLATFORM_REF=refs/tags/" "$root/ci/platform.env"' \
+  "the minimum leg is a released Core, by its tag"
+check 'grep -qF "rev-parse \"refs/remotes/pinned^{commit}\"" "$root/ci/fetch-platform.sh" && grep -q "does not resolve to EKKLESIA_PLATFORM_COMMIT" "$root/ci/fetch-platform.sh"' \
+  "the fetch verifies that the pinned ref resolves to the pinned commit"
+
+# Normal CI builds the canonical archive once and hands those exact bytes to integration through a
+# GitHub Actions v4 artifact. It must contain no release trigger, permission, or mutation path.
+package_job="$(awk '/^  package:$/ { inside = 1; print; next } inside && /^  [a-z][a-z-]*:$/ { exit } inside { print }' "$workflow")"
+check 'grep -q "pull_request:" "$workflow" && grep -q "push:" "$workflow"' \
+  "normal CI still runs for pull requests and main pushes"
+check '! grep -q "workflow_dispatch:" "$workflow" && ! grep -q "tags:" "$workflow"' \
+  "normal CI has no manual-publish or tag trigger"
+check '! grep -q "contents: write" "$workflow" && ! grep -q "github.token" "$workflow"' \
+  "normal CI has no release-specific permission or token"
+check '! grep -q "ci/release.py" "$workflow" && ! grep -q "ekklesia-corresponding-source" "$workflow"' \
+  "normal CI cannot publish or prepare release assets"
+check 'grep -q "bash ci/package.sh" <<<"$package_job" && grep -q "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02" <<<"$package_job"' \
+  "the package job builds and transfers one canonical artifact"
+check 'grep -q "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093" <<<"$job" && ! grep -Eq "ci/package.sh|ekklesia-pack-module" <<<"$job"' \
+  "integration downloads that artifact and never rebuilds it"
+check 'grep -q "needs.package.outputs.sha256" <<<"$job" && grep -q "GITHUB_OUTPUT" "$root/ci/package.sh"' \
+  "integration binds the downloaded bytes to the package job's digest"
+
+# Releasing is an explicit maintainer action, one workflow (docs/releasing.md). `prepare` decides
+# whether the release may happen, makes the release commit, checks its versions, gates it as CI does,
+# packages it once, and integration-tests that package; only then may `publish`, the one job that can
+# write, record, tag, and publish exactly that.
+prepare_job="$(awk '/^  prepare:$/ { inside = 1; print; next } inside && /^  [a-z][a-z-]*:$/ { exit } inside { print }' "$release_workflow")"
+publish_job="$(awk '/^  publish:$/ { inside = 1; print; next } inside && /^  [a-z][a-z-]*:$/ { exit } inside { print }' "$release_workflow")"
+step_line() { grep -n -F -- "$2" <<<"$1" | head -1 | cut -d: -f1 || true; }
+check '[[ ! -e "$root/.github/workflows/publish-release.yml" ]] && [[ "$(grep -l "workflow_dispatch:" "$root"/.github/workflows/*.yml)" == "$release_workflow" ]]' \
+  "Release Signage is the only manual workflow; there is no second publishing path"
+check 'grep -q "workflow_dispatch:" "$release_workflow" && ! grep -Eq "^  (pull_request|pull_request_target|push|schedule):" "$release_workflow"' \
+  "releasing is workflow_dispatch only and cannot run for a PR, push, or schedule"
+check 'grep -q "      version:" "$release_workflow" && grep -q "required: true" "$release_workflow" && grep -q "      dry_run:" "$release_workflow" && grep -q "      prerelease:" "$release_workflow"' \
+  "a release takes an explicit version, a pre-release flag, and a dry run"
+check 'grep -q "group: release-signage" "$release_workflow" && grep -q "cancel-in-progress: false" "$release_workflow"' \
+  "releases never overlap and are never cancelled part way"
+plan="$(step_line "$prepare_job" "ci/release.py plan")"
+commit="$(step_line "$prepare_job" "ci/release.py commit")"
+checkout="$(step_line "$prepare_job" 'git checkout --quiet --detach "$RELEASE_COMMIT"')"
+version_check="$(step_line "$prepare_job" "ci/release.py check")"
+install="$(step_line "$prepare_job" "pnpm install --frozen-lockfile")"
+package="$(step_line "$prepare_job" "bash ci/package.sh")"
+integration="$(step_line "$prepare_job" "bash ci/integration.sh")"
+source_build="$(step_line "$prepare_job" "ekklesia-corresponding-source build")"
+seal="$(step_line "$prepare_job" "ci/release.py seal")"
+check '[[ -n "$plan" && -n "$commit" && -n "$checkout" && -n "$version_check" && -n "$install" && -n "$package" && -n "$integration" && -n "$seal" ]] && ((plan < commit && commit < checkout && checkout < version_check && version_check < install && install < package && package < integration && integration < source_build && source_build < seal))' \
+  "prepare plans, commits, checks the release commit's versions, then installs, packages, integrates (with the package pair alone), builds the source, and seals"
+check 'grep -q "pnpm lint" <<<"$prepare_job" && grep -q "pnpm typecheck" <<<"$prepare_job" && grep -q "pnpm test" <<<"$prepare_job" && grep -q "pnpm validate" <<<"$prepare_job" && grep -q "ci/test_release.py" <<<"$prepare_job"' \
+  "the release commit passes the same gate as CI"
+check '[[ "$(grep -c "bash ci/package.sh" "$release_workflow")" -eq 1 ]] && grep -q "SIGNAGE_SOURCE_REVISION: \${{ steps.commit.outputs.commit }}" <<<"$prepare_job"' \
+  "the release builds its Module Package exactly once, from the release commit"
+check 'grep -q "release-assets.py verify-package" <<<"$prepare_job" && grep -q "ekklesia-corresponding-source verify" <<<"$prepare_job" && grep -q "ci/integration.sh.*build/release-assets" <<<"$prepare_job"' \
+  "the package is verified, installed into Ekklesia, and given verified corresponding source"
+check 'grep -q "name: release-prepared" <<<"$prepare_job" && grep -q "name: release-prepared" <<<"$publish_job" && grep -q "needs: prepare" <<<"$publish_job"' \
+  "publish receives only what prepare proved"
+check 'grep -qF "if: needs.prepare.outputs.mode == '"'"'release'"'"' && github.ref == '"'"'refs/heads/main'"'"'" <<<"$publish_job"' \
+  "a dry run, or a run off main, never reaches the publish job"
+check 'grep -q "contents: write" <<<"$publish_job" && ! grep -q "contents: write" <<<"$prepare_job" && ! grep -q "secrets\." <<<"$prepare_job"' \
+  "only the publish job can write; prepare has no secret"
+check '[[ "$(grep -c "RELEASE_TOKEN: \${{ secrets.EKKLESIA_RELEASE_TOKEN || github.token }}" <<<"$publish_job")" -eq 2 ]] && ! grep -q "secrets\.SIGNAGE" "$release_workflow"' \
+  "publish tags with the organization's shared release credential, EKKLESIA_RELEASE_TOKEN"
+record="$(step_line "$publish_job" "ci/release.py record")"
+finalize="$(step_line "$publish_job" "ci/release.py finalize")"
+check '[[ -n "$record" && -n "$finalize" ]] && ((record < finalize)) && ! grep -Eq "git push|git tag|release-assets.py publish" "$release_workflow"' \
+  "publish records a draft before it tags and publishes, and only through ci/release.py"
+check 'grep -q "python3 -m unittest ci/test_release_assets.py ci/test_release.py" "$workflow"' \
+  "normal CI runs the release automation tests"
+check 'grep -q "python3 ci/release_version.py set " "$workflow"' \
+  "normal CI proves the tests pass at a version other than the one main states"
+
+# The release also owns a Docker integration stack, so it follows the same cleanup rule.
+release_own="$(step_line "$prepare_job" 'ci-sweep.sh --job')"
+check '! grep -q "ci-sweep.sh --stale" <<<"$prepare_job"' \
+  "the release never sweeps other jobs' stacks (each hosted runner is fresh)"
+check '[[ -n "$release_own" && -n "$integration" ]] && ((release_own > integration)) && sed -n "$((release_own - 4)),${release_own}p" <<<"$prepare_job" | grep -q "if: always()"' \
+  "the release always removes its own stacks after integration"
+check 'grep -q "EKKLESIA_CI_JOB_KEY: signage-release" <<<"$prepare_job"' \
+  "the release names its stacks with its own key"
+
+((failures == 0)) || {
+  echo "check-cleanup: ${failures} check(s) failed." >&2
+  exit 1
+}

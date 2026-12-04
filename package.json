@@ -1,0 +1,63 @@
+{
+  "name": "@ekklesia/signage",
+  "version": "0.0.0-development",
+  "private": true,
+  "license": "AGPL-3.0-or-later",
+  "type": "module",
+  "packageManager": "pnpm@11.12.0",
+  "engines": {
+    "node": ">=24.11.0 <25"
+  },
+  "description": "Ekklesia's visual programming, timeline, synchronization, and display-delivery module.",
+  "files": [
+    "dist",
+    "drizzle",
+    "ekklesia.module.json"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/server/index.d.ts",
+      "import": "./dist/server/index.js"
+    },
+    "./server": {
+      "types": "./dist/server/index.d.ts",
+      "import": "./dist/server/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc --project tsconfig.build.json && ekklesia-build-module-ui",
+    "lint": "biome lint .",
+    "migration:generate": "drizzle-kit generate --config=drizzle.config.ts",
+    "prepack": "pnpm run build",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit --project tsconfig.json && tsc --noEmit --project tsconfig.ui.json && tsc --noEmit --project tsconfig.ui-test.json",
+    "validate": "node scripts/validate-module.mjs"
+  },
+  "dependencies": {
+    "@ekklesia/design-tokens": "^0.2.10",
+    "@ekklesia/module-database": "^0.2.10",
+    "@ekklesia/module-sdk": "^0.2.10",
+    "@ekklesia/module-ui-sdk": "^0.2.10",
+    "@ekklesia/ui": "^0.2.10",
+    "drizzle-orm": "0.45.2",
+    "react": "19.2.8",
+    "react-dom": "19.2.8",
+    "sharp": "0.35.5"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.5.3",
+    "@ekklesia/module-pack": "0.2.10",
+    "@ekklesia/module-ui-build": "^0.2.10",
+    "@ekklesia/typescript-config": "^0.2.10",
+    "@types/node": "24.13.3",
+    "@types/react": "19.2.18",
+    "@types/react-dom": "19.2.4",
+    "drizzle-kit": "0.31.10",
+    "happy-dom": "20.0.11",
+    "typescript": "7.0.2",
+    "vitest": "4.1.10"
+  },
+  "ekklesia": {
+    "layer": "module"
+  }
+}

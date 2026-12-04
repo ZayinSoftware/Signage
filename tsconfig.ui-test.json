@@ -1,0 +1,8 @@
+{
+  "extends": "@ekklesia/typescript-config/browser-react.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "types": ["node", "vitest/globals"]
+  },
+  "include": ["src/module-styles.d.ts", "tests/browser/**/*.ts", "tests/browser/**/*.tsx"]
+}
