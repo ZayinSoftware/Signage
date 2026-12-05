@@ -1,6 +1,7 @@
 import {
   ANONYMOUS_PRINCIPAL,
   type CapabilityId,
+  createModuleAuthorizationRecorder,
   EMPTY_MODULE_CONFIGURATION,
   EMPTY_MODULE_STORAGE,
   type ModuleConfiguration,
@@ -94,6 +95,10 @@ export function fakeHandlerContext(
 ): ModuleRouteHandlerContext {
   const services = { database: undefined } as unknown as ModuleRuntimeServices;
   return Object.freeze({
+    // A handler context always carries the request's authorization (platform ADR 0094). Signage
+    // calls none, so this one holds no permission: a call it ever made would be refused, as Core
+    // refuses a permission the principal does not hold.
+    authorization: createModuleAuthorizationRecorder({}).authorization,
     config: EMPTY_MODULE_CONFIGURATION,
     moduleId: "signage",
     params: Object.freeze({}),
