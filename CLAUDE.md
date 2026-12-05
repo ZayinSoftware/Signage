@@ -95,7 +95,7 @@ decision gets a new ADR that supersedes the old one; never rewrite a historical 
 pnpm install --frozen-lockfile
 pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm validate
 bash ci/check-cleanup.sh
-python3 -m unittest ci/test_release_assets.py ci/test_release.py
+python3 -m unittest ci/test_release_assets.py ci/test_release.py ci/test_integration.py
 ```
 
 The CI `integration` check installs the real Module Package into each pinned platform (the minimum

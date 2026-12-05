@@ -152,7 +152,7 @@ jobs:
           pnpm typecheck
           pnpm test
           bash ci/check-cleanup.sh
-          python3 -m unittest ci/test_release_assets.py ci/test_release.py
+          python3 -m unittest ci/test_release_assets.py ci/test_release.py ci/test_integration.py
 
       # The only package build in the workflow: the release commit, named as its source revision.
       # Every later step consumes this directory.

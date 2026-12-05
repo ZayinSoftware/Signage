@@ -51,16 +51,21 @@ if [[ "$platform_ref" =~ ^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
   export EKKLESIA_SMOKE_PLATFORM_VERSION="${BASH_REMATCH[1]}"
   echo "integration: testing against the released platform ${EKKLESIA_SMOKE_PLATFORM_VERSION}"
 else
-  # A branch (Core main) is tested as the release it becomes next, read from the platform's release
-  # tags (Ekklesia ADR 0082): main states its line's development version (`0.2.0-development`), so
-  # that is the next release of that line after its highest tag, or `<line>.0` when the line has none.
+  # A branch (Core main) is tested as the release it becomes next, read from the platform's releases
+  # (Ekklesia ADR 0082): main states its line's development version (`0.2.0-development`), so that is
+  # the next release of that line after its highest release, or `<line>.0` when the line has none.
   # A main that still states a release version (before ADR 0082) is tested as the next patch after the
-  # highest tag, or as its own version when that is newer. The fetched copy has no Git history, so the
-  # tags are read from the platform repository here, and the version handed to the smoke explicitly.
+  # highest release, or as its own version when that is newer. The fetched copy has no Git history, so
+  # the tags are read from the platform repository here, and the version handed to the smoke
+  # explicitly. Releases made before Ekklesia moved to GitHub have no tag there; the platform lists
+  # them in its .github/earlier-releases.txt, which its own release tools and smoke read beside the
+  # tags, and so does this.
   platform_repository="$(sed -n 's/^EKKLESIA_PLATFORM_REPOSITORY=//p' "$pin_file")"
   tags="$(
-    git ls-remote --tags --refs "$platform_repository" 'v*' | sed 's#.*refs/tags/v##' |
-      grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V
+    {
+      git ls-remote --tags --refs "$platform_repository" 'v*' | sed 's#.*refs/tags/v##' || true
+      sed -e 's/#.*$//' -e 's/[[:space:]]//g' "$platform/.github/earlier-releases.txt" 2>/dev/null || true
+    } | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -uV
   )" || true
   highest="$(tail -n 1 <<<"$tags")"
   current="$(sed -n 's/^  "version": "\([0-9A-Za-z.-]*\)",$/\1/p' "$platform/package.json" | head -n 1)"
