@@ -18,13 +18,13 @@ playback rules, native images, and **its own management and display UI**. The pl
 that UI through the generic module loader and never rebuilds it; do not move Signage screens into the
 platform.
 
-## Product direction lives beside this repository
+## Product direction lives in the platform repository
 
-The current roadmap and product/interface design contract are `ROADMAP.md` and `DESIGN.md` in the
-parent development directory (`../ROADMAP.md` and `../DESIGN.md` in the standard
-`~/development/ekklesia/` layout). They are deliberately **not** committed here; do not copy them in.
-They are authoritative for product direction. If this repository's documentation disagrees with them,
-flag the conflict and correct the repository-local documentation; never silently follow stale text.
+The product documents are in the platform repository's
+[`docs/product/`](https://github.com/ZayinSoftware/Ekklesia/tree/main/docs/product): `PRINCIPLES.md`,
+`DESIGN.md`, and `ROADMAP.md`. Read them there; do not copy them into this repository. They are
+authoritative for product direction. If this repository's documentation disagrees with them, flag the
+conflict and correct the repository-local documentation; never silently follow stale text.
 
 Rules from those documents that apply to every change here:
 
