@@ -81,6 +81,12 @@ the public npm registry. `package.json` takes the Ekklesia packages as `^0.2.10`
 `@ekklesia/module-pack`, which is pinned exactly; `pnpm-lock.yaml` pins every package's exact version
 and integrity, so always install with `--frozen-lockfile` unless you mean to change a dependency.
 
+**Temporarily (#14),** npm has no `@ekklesia/*` release yet, so `pnpm install` cannot fetch them.
+Until Ekklesia's first release made on GitHub is there, `bash ci/install-from-core-source.sh` installs
+instead: it builds those packages from Ekklesia's public source at the commit `ci/platform-main.env`
+pins and installs them in place of 0.2.10, exactly as CI does, publishing nothing. It leaves
+`pnpm-lock.yaml` naming the built packages' integrity; `git checkout -- pnpm-lock.yaml` undoes that.
+
 `pnpm-workspace.yaml` holds this repository's own pnpm settings: it allows esbuild's install script,
 exempts exactly the Ekklesia package train in the lockfile from pnpm's minimum release age, and keeps
 one narrowly scoped advisory override. It does not make Signage part of any other workspace.
@@ -96,7 +102,8 @@ Signage's permissions and its `native-images` bucket are `internal`: church sche
 images, with nothing protected. Signage declares no scopes, implications, role templates, or account or
 audit requests, so every existing grant means exactly what it meant under manifest 9. CI proves the
 package against every Ekklesia its range claims: the minimum release by its tag (`ci/platform.env`) and
-Ekklesia `main` at a pinned commit (`ci/platform-main.env`).
+Ekklesia `main` at a pinned commit (`ci/platform-main.env`). Until Ekklesia's first release made on
+GitHub (#14), only the `main` leg runs: the 0.2.10 tag is not in Ekklesia's GitHub repository.
 It reaches PostgreSQL only through the ABI v1 executor the platform hands it, with its own Drizzle
 tables and the module-side adapter from `@ekklesia/module-database/drizzle`. Core receives SQL text,
 bound values, and plain schema metadata, never a Drizzle object.

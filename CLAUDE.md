@@ -89,7 +89,9 @@ decision gets a new ADR that supersedes the old one; never rewrite a historical 
 
 ## Verification
 
-`package.json` and `.github/workflows/ci.yml` are the source of truth. From a clean checkout:
+`package.json` and `.github/workflows/ci.yml` are the source of truth. From a clean checkout
+(temporarily, until `@ekklesia/*` are on npm, #14: `bash ci/install-from-core-source.sh` in place of
+the `pnpm install` line; README.md says what it does):
 
 ```bash
 pnpm install --frozen-lockfile
