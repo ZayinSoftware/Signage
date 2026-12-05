@@ -61,6 +61,10 @@ check 'grep -qF "rev-parse \"refs/remotes/pinned^{commit}\"" "$root/ci/fetch-pla
 package_job="$(awk '/^  package:$/ { inside = 1; print; next } inside && /^  [a-z][a-z-]*:$/ { exit } inside { print }' "$workflow")"
 check 'grep -q "pull_request:" "$workflow" && grep -q "push:" "$workflow"' \
   "normal CI still runs for pull requests and main pushes"
+check 'grep -Eq "^  merge_group:$" "$workflow" && grep -Eq "^      - checks_requested$" "$workflow"' \
+  "normal CI also runs when a merge queue asks for checks"
+check '! grep -Eq "github\.(event_name|event\.pull_request|head_ref|base_ref)" "$workflow"' \
+  "no CI job or step decides by event, so a merge group runs everything a pull request runs"
 check '! grep -q "workflow_dispatch:" "$workflow" && ! grep -q "tags:" "$workflow"' \
   "normal CI has no manual-publish or tag trigger"
 check '! grep -q "contents: write" "$workflow" && ! grep -q "github.token" "$workflow"' \
