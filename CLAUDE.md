@@ -18,13 +18,13 @@ playback rules, native images, and **its own management and display UI**. The pl
 that UI through the generic module loader and never rebuilds it; do not move Signage screens into the
 platform.
 
-## Product direction lives beside this repository
+## Product direction lives in the platform repository
 
-The current roadmap and product/interface design contract are `ROADMAP.md` and `DESIGN.md` in the
-parent development directory (`../ROADMAP.md` and `../DESIGN.md` in the standard
-`~/development/ekklesia/` layout). They are deliberately **not** committed here; do not copy them in.
-They are authoritative for product direction. If this repository's documentation disagrees with them,
-flag the conflict and correct the repository-local documentation; never silently follow stale text.
+The product documents are in the platform repository's
+[`docs/product/`](https://github.com/ZayinSoftware/Ekklesia/tree/main/docs/product): `PRINCIPLES.md`,
+`DESIGN.md`, and `ROADMAP.md`. Read them there; do not copy them into this repository. They are
+authoritative for product direction. If this repository's documentation disagrees with them, flag the
+conflict and correct the repository-local documentation; never silently follow stale text.
 
 Rules from those documents that apply to every change here:
 
@@ -98,13 +98,15 @@ decision gets a new ADR that supersedes the old one; never rewrite a historical 
 
 ## Verification
 
-`package.json` and `.github/workflows/ci.yml` are the source of truth. From a clean checkout:
+`package.json` and `.github/workflows/ci.yml` are the source of truth. From a clean checkout
+(temporarily, until `@ekklesia/*` are on npm, #14: `bash ci/install-from-core-source.sh` in place of
+the `pnpm install` line; README.md says what it does):
 
 ```bash
 pnpm install --frozen-lockfile
 pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm validate
 bash ci/check-cleanup.sh
-python3 -m unittest ci/test_release_assets.py ci/test_release.py
+python3 -m unittest ci/test_release_assets.py ci/test_release.py ci/test_integration.py
 ```
 
 The CI `integration` check installs the real Module Package into each pinned platform (the minimum
