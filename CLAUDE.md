@@ -89,13 +89,15 @@ decision gets a new ADR that supersedes the old one; never rewrite a historical 
 
 ## Verification
 
-`package.json` and `.github/workflows/ci.yml` are the source of truth. From a clean checkout:
+`package.json` and `.github/workflows/ci.yml` are the source of truth. From a clean checkout
+(temporarily, until `@ekklesia/*` are on npm, #14: `bash ci/install-from-core-source.sh` in place of
+the `pnpm install` line; README.md says what it does):
 
 ```bash
 pnpm install --frozen-lockfile
 pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm validate
 bash ci/check-cleanup.sh
-python3 -m unittest ci/test_release_assets.py ci/test_release.py
+python3 -m unittest ci/test_release_assets.py ci/test_release.py ci/test_integration.py
 ```
 
 The CI `integration` check installs the real Module Package into each pinned platform (the minimum

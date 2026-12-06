@@ -6,6 +6,12 @@ name: CI
 # Core source: one immutable commit through the pinned ref in ci/platform.env, used as the generic
 # deployment harness and image source, never as a workspace dependency.
 #
+# TEMPORARY (#14): npm has no @ekklesia/* release yet, so until Core's first release made on GitHub
+# is there, every install builds the train from Core's source at the commit ci/platform-main.env pins
+# and installs it in place of the 0.2.10 the lockfile names (ci/install-from-core-source.sh). Nothing
+# is published. Restore the plain `pnpm install --frozen-lockfile` steps, and the `minimum`
+# integration leg, in the change that moves Signage to that release.
+#
 # The same trust rules as the platform's own CI (docs/development/security.md there):
 #   * every action is pinned by a full commit SHA;
 #   * every checkout sets `persist-credentials: false`, and nothing in this workflow pushes;
@@ -54,13 +60,13 @@ jobs:
         with:
           node-version-file: .node-version
 
-      # pnpm at exactly the `packageManager` version, and @ekklesia/* from the public registry named in
-      # .npmrc: no token, and no Ekklesia checkout.
+      # pnpm at exactly the `packageManager` version, with no token. TEMPORARY (#14): @ekklesia/* are
+      # built from Core's GitHub source, not taken from npm (see the top of this file).
       - name: Install (frozen lockfile)
         run: |
           corepack enable
           corepack install
-          pnpm install --frozen-lockfile
+          bash ci/install-from-core-source.sh
 
       - name: Lint
         run: pnpm lint
@@ -68,7 +74,7 @@ jobs:
       - name: Check that CI cleans up every stack it starts
         run: |
           bash ci/check-cleanup.sh
-          python3 -m unittest ci/test_release_assets.py ci/test_release.py
+          python3 -m unittest ci/test_release_assets.py ci/test_release.py ci/test_integration.py
 
   typecheck:
     name: typecheck
@@ -87,13 +93,13 @@ jobs:
         with:
           node-version-file: .node-version
 
-      # pnpm at exactly the `packageManager` version, and @ekklesia/* from the public registry named in
-      # .npmrc: no token, and no Ekklesia checkout.
+      # pnpm at exactly the `packageManager` version, with no token. TEMPORARY (#14): @ekklesia/* are
+      # built from Core's GitHub source, not taken from npm (see the top of this file).
       - name: Install (frozen lockfile)
         run: |
           corepack enable
           corepack install
-          pnpm install --frozen-lockfile
+          bash ci/install-from-core-source.sh
 
       - name: Typecheck the server, browser, and browser-test projects
         run: pnpm typecheck
@@ -115,13 +121,13 @@ jobs:
         with:
           node-version-file: .node-version
 
-      # pnpm at exactly the `packageManager` version, and @ekklesia/* from the public registry named in
-      # .npmrc: no token, and no Ekklesia checkout.
+      # pnpm at exactly the `packageManager` version, with no token. TEMPORARY (#14): @ekklesia/* are
+      # built from Core's GitHub source, not taken from npm (see the top of this file).
       - name: Install (frozen lockfile)
         run: |
           corepack enable
           corepack install
-          pnpm install --frozen-lockfile
+          bash ci/install-from-core-source.sh
 
       - name: Unit, browser, and display contract tests
         run: pnpm test
@@ -151,13 +157,13 @@ jobs:
         with:
           node-version-file: .node-version
 
-      # pnpm at exactly the `packageManager` version, and @ekklesia/* from the public registry named in
-      # .npmrc: no token, and no Ekklesia checkout.
+      # pnpm at exactly the `packageManager` version, with no token. TEMPORARY (#14): @ekklesia/* are
+      # built from Core's GitHub source, not taken from npm (see the top of this file).
       - name: Install (frozen lockfile)
         run: |
           corepack enable
           corepack install
-          pnpm install --frozen-lockfile
+          bash ci/install-from-core-source.sh
 
       - name: Build the server and both browser artifacts
         run: pnpm build
@@ -185,11 +191,12 @@ jobs:
         with:
           node-version-file: .node-version
 
+      # TEMPORARY (#14): @ekklesia/* are built from Core's GitHub source (see the top of this file).
       - name: Install (frozen lockfile)
         run: |
           corepack enable
           corepack install
-          pnpm install --frozen-lockfile
+          bash ci/install-from-core-source.sh
 
       - name: Build the canonical Module Package pair
         id: canonical
@@ -223,7 +230,10 @@ jobs:
       fail-fast: false
       matrix:
         platform:
-          - minimum
+          # TEMPORARY (#14): the `minimum` leg (ci/platform.env, Core v0.2.10) is paused. That tag is
+          # not in Core's GitHub repository, and no commit there has 0.2.10's API, so the leg has
+          # nothing it can run. It returns with Core's first release made on GitHub, which becomes
+          # Signage's minimum then.
           - main
     env:
       DOCKER_BUILDKIT: "1"
@@ -243,11 +253,12 @@ jobs:
         with:
           node-version-file: .node-version
 
+      # TEMPORARY (#14): @ekklesia/* are built from Core's GitHub source (see the top of this file).
       - name: Install (frozen lockfile)
         run: |
           corepack enable
           corepack install
-          pnpm install --frozen-lockfile
+          bash ci/install-from-core-source.sh
 
       - name: Receive the canonical Module Package pair
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
