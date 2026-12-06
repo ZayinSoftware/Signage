@@ -22,8 +22,15 @@ name: CI
 # daemon to sweep for other jobs' stacks. This workflow never publishes or mutates a release: only
 # Release Signage (release.yml) does.
 
+# A merge queue, once `main` uses one, asks for checks on the commit it would put on `main` (current
+# `main`, the pull requests ahead of it, and this one), and merges only when every required check
+# passes there. Nothing here decides by event, so a merge group runs exactly what a pull request runs.
+# Until the queue is switched on, the `merge_group` trigger never fires.
 on:
   pull_request:
+  merge_group:
+    types:
+      - checks_requested
   push:
     branches:
       - main

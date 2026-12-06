@@ -1,0 +1,19 @@
+# Code owners. Once the `main` ruleset requires a code owner's approval, the maintainer's approval is
+# the one that counts, whoever opens a pull request (the automation account opens agent pull
+# requests).
+#
+# The last matching pattern wins. The lines after `*` name the maintainer again for this file and for
+# the release paths, so a later, broader `*` rule cannot take them away. A release file added later
+# joins this list in the pull request that adds it.
+
+* @jpeet1218
+
+/.github/CODEOWNERS @jpeet1218
+
+# Release paths (docs/releasing.md)
+/.github/workflows/release.yml @jpeet1218
+/.github/release-maintainers.txt @jpeet1218
+/ci/release.py @jpeet1218
+/ci/release_version.py @jpeet1218
+/ci/release-assets.py @jpeet1218
+/ci/package.sh @jpeet1218
