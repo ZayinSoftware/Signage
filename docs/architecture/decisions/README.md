@@ -26,3 +26,4 @@ artifacts, contributions, and request bodies — and are never restated here.
 - [0013: Displays are organised around playback groups, and Providers leaves the sidebar](0013-displays-are-groups-and-providers-leave-the-sidebar.md) — Accepted
 - [0014: Image folders are metadata: a name, a membership, and nothing in storage](0014-image-folders.md) — Accepted
 - [0015: No pop-up notices, a number box for a slide's length, a card that does not move, and a folder bar](0015-no-pop-up-notices-a-number-box-for-slide-length-and-a-folder-bar.md) — Accepted
+- [0016: Releases on GitHub, with Signage's own release App and a signed release authorization](0016-github-native-releases-with-a-signed-release-authorization.md) — Proposed (would supersede 0009 in part)
