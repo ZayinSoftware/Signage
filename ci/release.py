@@ -18,7 +18,10 @@ running it again with the same version.
             manifest: what the release is, which every later job checks against its SHA-256.
   record    The release App's token. Re-verifies everything, then prepares a DRAFT GitHub release and
             pushes `release/v<version>` and the tag `v<version>` at the release commit, and attaches
-            every asset and the release manifest, reading each back.
+            every asset and the release manifest, reading each back. Hands on the bytes it read back.
+  verify    Read-only (ADR 0017). Checks the bytes `record` read back from the draft against the sealed
+            release manifest, and checks again from public data what it can prove itself: the tag and
+            the branch, the release commit, and the package.
   finalize  The release App's token. Verifies the branch, the tag and the draft again, publishes the
             release as the release manifest classifies it, and reads it back anonymously until GitHub
             reports it published and immutable with every file's exact bytes.
@@ -71,6 +74,11 @@ STATE_FORMAT = 2
 RELEASE_MANIFEST = "ekklesia-release-manifest.json"
 RELEASE_MANIFEST_FORMAT = 1
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+# What `record` read back from the draft, handed to `verify`, which cannot see a draft (ADR 0017).
+RECORDED_DIRECTORY = "build/release-recorded"  # ignored by Git and by the linters
+RECORDED_FILE = "release-recorded.json"
+RECORDED_FILES = "files"
+RECORDED_FORMAT = 1
 RELEASE_AUTHOR = {
     "GIT_AUTHOR_NAME": "Signage release workflow",
     "GIT_AUTHOR_EMAIL": "release@signage.invalid",
@@ -870,7 +878,30 @@ def verified_against_main(env: Environment, state: dict, out: Path) -> dict[str,
     return refs
 
 
-def record(env: Environment, out: Path, actors: Actors, app_id: int | None, settle: Settle, sealed: str) -> dict:
+def read_back(env: Environment, release: dict, state: dict, target: Path) -> None:
+    """Every release file as the draft serves it, downloaded with the App's token and handed to
+    `verify` with the digest GitHub lists for it: a read-only credential cannot see a draft (ADR 0017)."""
+    if target.exists():
+        shutil.rmtree(target)
+    (target / RECORDED_FILES).mkdir(parents=True)
+    files = []
+    for asset in release_files(state):
+        found = [entry for entry in release.get("assets") or [] if entry.get("name") == asset["name"]]
+        if len(found) != 1:
+            raise Refused([f"{asset['name']} is not attached to the draft exactly once."])
+        data = github.asset_bytes(env.github, found[0]["id"])
+        if sha256_bytes(data) != asset["sha256"]:
+            raise Refused([f"{asset['name']} as the draft serves it is not the sealed file."])
+        (target / RECORDED_FILES / asset["name"]).write_bytes(data)
+        digest = found[0].get("digest")
+        files.append({"name": asset["name"], "sha256": sha256_bytes(data), "size": len(data),
+                      "listedDigest": digest if isinstance(digest, str) else None})
+    recorded = {"recordedFormat": RECORDED_FORMAT, "tag": state["tag"], "draftId": release["id"], "files": files}
+    (target / RECORDED_FILE).write_text(json.dumps(recorded, indent=2) + "\n", encoding="utf-8")
+
+
+def record(env: Environment, out: Path, actors: Actors, app_id: int | None, settle: Settle, sealed: str,
+           recorded: Path) -> dict:
     if not env.token:
         raise Refused(["Recording a release needs a credential."])
     # Everything again before the first write: who, what was handed on, main, and what exists.
@@ -905,8 +936,83 @@ def record(env: Environment, out: Path, actors: Actors, app_id: int | None, sett
     branch = ensure_ref(env, branch_ref, state["commit"], refs.get(branch_ref))
     tag = ensure_ref(env, tag_ref, state["commit"], refs.get(tag_ref))
     github.api(env.github, "PATCH", f"/releases/{draft['id']}", {"target_commitish": state["commit"]})
-    ensure_assets(env, draft["id"], state, out, renew_manifest=True)
+    ready = ensure_assets(env, draft["id"], state, out, renew_manifest=True)
+    read_back(env, ready, state, recorded)
     return {"branch": branch, "tag": tag, "draftId": draft["id"]}
+
+
+def read_back_problems(state: dict, recorded: Path) -> list[str]:
+    """The draft as `record` read it back holds exactly the files the sealed release manifest names,
+    each once, with the manifest's bytes and the digest GitHub lists for it, and nothing else."""
+    try:
+        handed = json.loads((recorded / RECORDED_FILE).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ["`record` handed on no read-back of the draft, so the draft's files are unproven."]
+    if not isinstance(handed, dict) or handed.get("recordedFormat") != RECORDED_FORMAT or handed.get("tag") != state["tag"]:
+        return [f"What `record` handed on is not a read-back of the draft of {state['tag']}."]
+    listed = [entry for entry in handed.get("files") or [] if isinstance(entry, dict)]
+    directory = recorded / RECORDED_FILES
+    on_disk = sorted(path.name for path in directory.iterdir()) if directory.is_dir() else []
+    wanted = release_files(state)
+    names = {asset["name"] for asset in wanted}
+    problems = []
+    extra = sorted(({str(entry.get("name")) for entry in listed} | set(on_disk)) - names)
+    if extra:
+        problems.append(f"The draft held files the release manifest does not name: {extra}.")
+    for asset in wanted:
+        entries = [entry for entry in listed if entry.get("name") == asset["name"]]
+        path = directory / asset["name"]
+        if len(entries) != 1 or not path.is_file():
+            problems.append(f"{asset['name']} was not read back from the draft exactly once.")
+            continue
+        if sha256_file(path) != asset["sha256"]:
+            problems.append(f"{asset['name']} as the draft served it has other bytes than the release manifest names.")
+        listed_digest = entries[0].get("listedDigest")
+        if listed_digest is not None and listed_digest != f"sha256:{asset['sha256']}":
+            problems.append(f"GitHub lists another digest for {asset['name']} on the draft than the release manifest names.")
+    return problems
+
+
+def verify(env: Environment, out: Path, recorded: Path, sealed: str) -> dict:
+    """`verify` (ADR 0017): read-only. The draft's files as `record` read them back are exactly the
+    sealed release manifest's, and what this job can prove for itself from public data holds: the tag
+    and the release branch are at the release commit, which is the manifest's base with only the version
+    edit, and the read-back package names the version and that commit and carries its manifest."""
+    state = read_state(env, out, sealed)
+    problems = read_back_problems(state, recorded)
+    if problems:
+        raise Refused(problems)
+    commit, tag, branch = state["commit"], state["tag"], state["branch"]
+    refs = remote_refs(env, "refs/heads/main", f"refs/heads/{branch}", f"refs/tags/{tag}")
+    for ref in (f"refs/heads/{branch}", f"refs/tags/{tag}"):
+        if refs.get(ref) != commit:
+            problems.append(f"{ref} is {refs[ref][:8] if refs.get(ref) else 'absent'}, not the release commit {commit[:8]}.")
+    if "refs/heads/main" not in refs:
+        problems.append("main could not be read.")
+    if problems:
+        raise Refused(problems)
+    git(env, "fetch", "--quiet", env.remote, f"refs/tags/{tag}:refs/tags/{tag}", "refs/heads/main", authenticated=True)
+    problems.extend(release_commit_problems(env, commit, state["version"], refs["refs/heads/main"]))
+    if git(env, "rev-parse", f"{commit}^") != state["base"]:
+        problems.append(f"The release commit's parent is not the base {state['base'][:8]} the release manifest names.")
+
+    # The package as the draft served it: the six files bound to one another, the package naming this
+    # version and this commit, and the manifest inside it exactly the commit's.
+    with tempfile.TemporaryDirectory() as scratch:
+        six = Path(scratch)
+        for asset in state["assets"]:
+            shutil.copyfile(recorded / RECORDED_FILES / asset["name"], six / asset["name"])
+        try:
+            package = release_assets.expected_paths(six, tag, commit)[0]
+            if packaged_manifest(package) != json.loads(git_show(env, commit, versions.MODULE_MANIFEST)):
+                problems.append(f"The manifest inside {package.name} is not the release commit's.")
+        except release_assets.Refused as error:
+            problems.append(str(error))
+        except (KeyError, tarfile.TarError, json.JSONDecodeError):
+            problems.append("The read-back package holds no readable signage/ekklesia.module.json.")
+    if problems:
+        raise Refused(problems)
+    return {"tag": tag, "commit": commit, "files": [asset["name"] for asset in release_files(state)]}
 
 
 def make_latest(version: str, prerelease: bool, current_tag: str | None) -> str:
@@ -1033,13 +1139,13 @@ def write_outputs(values: dict[str, str]) -> None:
                 handle.write(f"{key}={value}\n")
 
 
-COMMANDS = {"actors", "plan", "commit", "check", "seal", "record", "finalize"}
+COMMANDS = {"actors", "plan", "commit", "check", "seal", "record", "verify", "finalize"}
 
 
 def main(argv: list[str]) -> int:
     try:
         if not argv or argv[0] not in COMMANDS:
-            raise Refused(["usage: release.py <actors|plan|commit|check|seal ASSETS|record|finalize> (inputs come from the environment)"])
+            raise Refused(["usage: release.py <actors|plan|commit|check|seal ASSETS|record|verify|finalize> (inputs come from the environment)"])
         command = argv[0]
         if command == "actors":
             # Before any credential is used: a writer who re-runs a maintainer's run is refused here.
@@ -1050,6 +1156,8 @@ def main(argv: list[str]) -> int:
             return 0
         env = Environment.from_process()
         out = env.workdir / os.environ.get("RELEASE_PREPARED", OUTPUT_DIRECTORY)
+        recorded = env.workdir / os.environ.get("RELEASE_RECORDED", RECORDED_DIRECTORY)
+        sealed = os.environ.get("RELEASE_MANIFEST_SHA256", "").strip()
         if command == "plan":
             planned = plan(env)
             out.mkdir(parents=True, exist_ok=True)
@@ -1081,11 +1189,14 @@ def main(argv: list[str]) -> int:
             write_outputs({"release_manifest_sha256": state["releaseManifest"]["sha256"]})
         elif command == "record":
             result = record(env, out, Actors.from_process(), app_id_from_process(), Settle.from_process(5, 1000),
-                            os.environ.get("RELEASE_MANIFEST_SHA256", "").strip())
-            print(f"Recorded: the release branch {result['branch']}, the tag {result['tag']}; draft release #{result['draftId']} holds every verified asset.")
+                            sealed, recorded)
+            print(f"Recorded: the release branch {result['branch']}, the tag {result['tag']}; draft release #{result['draftId']} holds every verified asset, read back for `verify`.")
+        elif command == "verify":
+            verified = verify(env, out, recorded, sealed)
+            print(f"Verified {verified['tag']} at {verified['commit']}: the draft's {len(verified['files'])} files are the sealed release manifest's, "
+                  "and the tag, the branch, the release commit and the package hold.")
         else:
-            report = finalize(env, out, Actors.from_process(), Settle.from_process(12, 5000),
-                              os.environ.get("RELEASE_MANIFEST_SHA256", "").strip())
+            report = finalize(env, out, Actors.from_process(), Settle.from_process(12, 5000), sealed)
             (out / "release-report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
             print(f"Released {report['tag']} at {report['commit']}.\nRelease: {report['releaseUrl']}")
         return 0

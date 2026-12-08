@@ -50,6 +50,9 @@ It may be run on any branch; an actual release runs only on `main`.
 ```text
 prepare (read-only token)                                          release environment, App token
   plan ─▶ commit ─▶ check ─▶ gate ─▶ package ─▶ Ekklesia ─▶ source ─▶ seal ══▶ record ══▶ finalize
+                                                                                 ╲          ▲
+                                                                                  verify ───┘
+                                                                          (read-only token)
 ```
 
 | Phase | What it does |
@@ -62,7 +65,8 @@ prepare (read-only token)                                          release envir
 | Ekklesia | The exact package installed into the lowest Ekklesia its range admits (`ci/platform.env`) and driven in real browsers (`ci/integration.sh`) |
 | source | `ekklesia-corresponding-source acquire`, `build`, `verify` |
 | **seal** | The six files (`ci/release-assets.py verify`), the package naming this version and the release commit, and the manifest inside the package byte-for-byte the release commit's. Writes the [release manifest](#the-release-manifest) and `release-state.json`, and reports the release manifest's SHA-256 as the job's output |
-| **record** (job) | Checks who started this attempt and that the release manifest it received is the one `prepare` sealed (by SHA-256), then, with the release App's token: re-verifies the commit against `main` (which must not have moved since `prepare`, unless the version was already recorded), refuses if a ruleset would stop the App, prepares a **draft** release, pushes `release/v<version>` and tag `v<version>` at the release commit, and uploads every missing file and the release manifest, reading each back. Nothing is published |
+| **record** (job) | Checks who started this attempt and that the release manifest it received is the one `prepare` sealed (by SHA-256), then, with the release App's token: re-verifies the commit against `main` (which must not have moved since `prepare`, unless the version was already recorded), refuses if a ruleset would stop the App, prepares a **draft** release, pushes `release/v<version>` and tag `v<version>` at the release commit, and uploads every missing file and the release manifest, reading each back. Hands the bytes it read back to `verify`. Nothing is published |
+| **verify** (job) | Read-only: the job's own `contents: read` token, no environment and no App token ([ADR 0017](architecture/decisions/0017-verify-reads-the-draft-through-records-read-back.md)). A read-only token cannot see a draft, so it checks the draft's files as `record` read them back: exactly the files the sealed release manifest names, each once, byte for byte, with the digest GitHub lists. Then it checks again what it can prove for itself: the tag and `release/v<version>` are the release commit, which is the manifest's base with only the version edit; the read-back package names the version and that commit and carries its manifest; and Ekklesia's redistribution gate (`ekklesia-corresponding-source verify`), with the tools the tag locks, passes the read-back package, corresponding source and metadata |
 | **finalize** (job) | Checks who started this attempt and the release manifest's SHA-256, then, with the release App's token: verifies everything again, publishes the release as the release manifest classifies it (GitHub's latest release only moves forward, never to a pre-release), and reads it back **without** a credential until GitHub reports it published and immutable, with every file's exact bytes |
 
 The release files are, for version `X.Y.Z`:
@@ -139,7 +143,8 @@ reads what exists and finishes the release. The run's log says where it stopped.
 | **Record** or **Finalize**: "holds files this release did not build" | a draft with an extra file | Delete that file from the draft, run again |
 | **Record** or **Finalize**: "draft releases name v<version>" | several drafts for the tag | Delete all but one draft, run again |
 | **Record**: "holds the ekklesia-release-manifest.json of another release" | a draft that an earlier run made as another release | Run again as the release the draft describes: the message says whether it is a pre-release |
-| **Record** or **Finalize**: "was not handed on" or "is not the one `prepare` sealed" | nothing new | Run the workflow again; do not re-run only the later job with an artifact from another run |
+| **Record**, **Verify** or **Finalize**: "was not handed on" or "is not the one `prepare` sealed" | nothing new | Run the workflow again; do not re-run only the later job with an artifact from another run |
+| **Verify**: "as the draft served it has other bytes", "lists another digest", or "does not name" | a draft that differs from what was sealed | Look at the draft on GitHub: delete any file the release manifest does not name or that has other bytes, then run again |
 | **Finalize**: "is not immutable" | a published release | Turn on immutable releases ([Settings the release needs](#settings-the-release-needs)). The published release cannot be made immutable afterwards: tell the maintainer, who decides whether to release the next version |
 | **Record** or **Finalize**, or the run was cancelled or the runner died | perhaps the branch, the tag, a draft | Run again |
 | The version is "already released" | everything | Done: nothing to do |

@@ -2,8 +2,8 @@ name: Release Signage
 
 # PUBLISHING IS NOT ENABLED YET (Ekklesia ADR 0105 §3, Signage ADR 0016 decision 8). The first step of
 # `prepare` stops every run, dry runs included, until the maintainer enables publishing. The release
-# lands in reviewed slices: this one moves the calls to GitHub and gives the writes to Signage's own
-# release App; the release authorization (`verify`, `authorize`, and `finalize` keeping and verifying
+# lands in reviewed slices: the calls to GitHub and Signage's own release App, then the release
+# manifest and `verify`; the release authorization (`authorize`, and `finalize` keeping and verifying
 # it) and the maintainer's record of unfinished versions (`abandon`) follow.
 
 # One manually started workflow makes a whole Signage release (docs/releasing.md, ADR 0009, ADR 0010,
@@ -33,11 +33,15 @@ name: Release Signage
 #     credential that can is the release App's token, minted in `record` and `finalize`, which run in
 #     the `release` environment: it admits only main and waits for the maintainer's approval before
 #     each job starts (ADR 0016 decisions 1 and 2).
-#   * `record` prepares a DRAFT release holding every file, read back byte for byte, and pushes
-#     release/v<version> and the tag v<version> at the release commit. The repository's rulesets let
-#     only the App create those, and nobody move or delete them. `finalize` checks everything again and
-#     publishes the release, which GitHub makes immutable, then reads it back without a credential. A
-#     failed run is finished by running it again with the same version.
+#   * `record` prepares a DRAFT release holding every file and the release manifest, read back byte for
+#     byte, and pushes release/v<version> and the tag v<version> at the release commit. The repository's
+#     rulesets let only the App create those, and nobody move or delete them.
+#   * `verify` is read-only and cannot see a draft: it checks the files `record` read back against the
+#     sealed release manifest, and checks the tag, the branch, the release commit, the package and its
+#     corresponding source again for itself (ADR 0017).
+#   * `finalize` checks everything again and publishes the release as its release manifest classifies
+#     it, which GitHub makes immutable, then reads it back without a credential. A failed run is
+#     finished by running it again with the same version.
 #   * Runs never overlap, and a started release is never cancelled part way.
 #
 # Inputs, as the run form shows them:
@@ -304,6 +308,16 @@ jobs:
           RELEASE_MANIFEST_SHA256: ${{ needs.prepare.outputs.release_manifest_sha256 }}
         run: python3 ci/release.py record
 
+      # What `record` read back from the draft, for `verify`, whose read-only token cannot see a
+      # draft (ADR 0017).
+      - name: Hand the draft's files on
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-recorded
+          path: build/release-recorded/
+          if-no-files-found: error
+          retention-days: 90
+
       - name: Say how to finish a failed release
         if: failure()
         run: |
@@ -311,8 +325,81 @@ jobs:
           echo "Run Release Signage again with the same version: it verifies what exists and resumes."
           echo "See docs/releasing.md, 'When a release fails'."
 
-  finalize:
+  # Read-only, with no environment and no App token (ADR 0016 decision 3, ADR 0017): it checks the
+  # draft through what `record` read back, and checks again what it can prove for itself.
+  verify:
     needs: [prepare, record]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Receive the release the gate proved
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-prepared
+          path: build/release-prepared/
+
+      - name: Receive the draft's files as record read them back
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-recorded
+          path: build/release-recorded/
+
+      # The read-back files against the sealed release manifest, byte for byte; the tag and the
+      # branch; the release commit against main; and the read-back package.
+      - name: Verify the draft against the release manifest
+        env:
+          RELEASE_TOKEN: ${{ github.token }}
+          RELEASE_MANIFEST_SHA256: ${{ needs.prepare.outputs.release_manifest_sha256 }}
+        run: python3 ci/release.py verify
+
+      # Ekklesia's redistribution gate, run again on the read-back files, with the tools the release
+      # commit locks. Checked above: the tag is the release commit.
+      - name: Check out the release's tag
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: refs/tags/v${{ needs.prepare.outputs.version }}
+          path: build/release-tag
+          persist-credentials: false
+
+      - name: Set up Node.js at the release's version
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: build/release-tag/.node-version
+
+      - name: Install the release's tools (frozen lockfile)
+        working-directory: build/release-tag
+        run: |
+          corepack enable
+          corepack install
+          pnpm install --frozen-lockfile
+
+      - name: Verify the read-back corresponding source against the read-back package
+        working-directory: build/release-tag
+        run: |
+          files="$GITHUB_WORKSPACE/build/release-recorded/files"
+          package="$(find "$files" -maxdepth 1 -type f -name 'signage-*-linux-x64-glibc.tar.gz')"
+          pnpm exec ekklesia-corresponding-source verify \
+            --package "$package" \
+            --source "${package%.tar.gz}-corresponding-source.tar.gz" \
+            --metadata "${package%.tar.gz}.redistribution.json"
+
+      - name: Say how to finish a failed release
+        if: failure()
+        run: |
+          echo "The draft was not verified. Nothing is published."
+          echo "Read the refusal: if the draft holds other files than the release manifest names, delete them from the draft and run Release Signage again."
+          echo "See docs/releasing.md, 'When a release fails'."
+
+  finalize:
+    needs: [prepare, record, verify]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: release
