@@ -1,6 +1,6 @@
 # 0016: Releases on GitHub, with Signage's own release App and a signed release authorization
 
-- Status: Proposed
+- Status: Accepted (2026-12-08)
 - Date: 2026-12-07
 - Supersedes in part: [0009](0009-one-workflow-releases.md) (its Gitea calls, the shared release token,
   and decision 6's two jobs)

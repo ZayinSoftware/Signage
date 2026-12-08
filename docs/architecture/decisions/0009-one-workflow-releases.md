@@ -1,6 +1,6 @@
 # 0009: A release is one workflow, and the version lives only in the release commit
 
-- Status: Accepted
+- Status: Accepted (in part superseded by [0016](0016-github-native-releases-with-a-signed-release-authorization.md): its Gitea calls, the shared release token, and decision 6's two jobs)
 - Date: 2026-11-11
 - Related: Ekklesia [ADR 0070](https://github.com/ZayinSoftware/Ekklesia) (one-workflow releases),
   [ADR 0071](https://github.com/ZayinSoftware/Ekklesia) (a release proves the CI run of the commit it
