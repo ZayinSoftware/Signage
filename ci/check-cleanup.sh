@@ -115,6 +115,8 @@ check 'grep -q "name: release-prepared" <<<"$prepare_job" && grep -q "name: rele
   "record and finalize receive only what prepare proved, and finalize only after record"
 check 'grep -qF "if: needs.prepare.outputs.mode == '"'"'release'"'"' && github.ref == '"'"'refs/heads/main'"'"'" <<<"$record_job"' \
   "a dry run, or a run off main, never reaches the jobs that write"
+check 'grep -qF "release_manifest_sha256: \${{ steps.seal.outputs.release_manifest_sha256 }}" <<<"$prepare_job" && grep -qF "RELEASE_MANIFEST_SHA256: \${{ needs.prepare.outputs.release_manifest_sha256 }}" <<<"$record_job" && grep -qF "RELEASE_MANIFEST_SHA256: \${{ needs.prepare.outputs.release_manifest_sha256 }}" <<<"$finalize_job"' \
+  "record and finalize trust the artifact only at the release manifest digest prepare sealed"
 check 'grep -q "^permissions: {}$" "$release_workflow" && ! grep -Eq "^ +contents: write" "$release_workflow" && ! grep -q "secrets\." <<<"$prepare_job"' \
   "no job can write with its own token, and prepare has no secret"
 check 'grep -q "environment: release" <<<"$record_job" && grep -q "environment: release" <<<"$finalize_job" && ! grep -q "environment:" <<<"$prepare_job"' \

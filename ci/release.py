@@ -14,13 +14,14 @@ running it again with the same version.
             edit applied (`ci/release_version.py`). Nothing is pushed. Writes a bundle holding it.
   check     Run in a checkout of the release commit: every versioned file states the version.
   seal      Checks the release bundle the gate built from that commit (six files, the package naming
-            the version and that commit, its manifest exactly the commit's), and writes the state.
+            the version and that commit, its manifest exactly the commit's), and seals the release
+            manifest: what the release is, which every later job checks against its SHA-256.
   record    The release App's token. Re-verifies everything, then prepares a DRAFT GitHub release and
             pushes `release/v<version>` and the tag `v<version>` at the release commit, and attaches
-            every asset, reading each back.
+            every asset and the release manifest, reading each back.
   finalize  The release App's token. Verifies the branch, the tag and the draft again, publishes the
-            release, and reads it back anonymously until GitHub reports it published and immutable
-            with every asset's exact bytes.
+            release as the release manifest classifies it, and reads it back anonymously until GitHub
+            reports it published and immutable with every file's exact bytes.
 
 The release commit is never written to `main` (it is protected): it lives on `release/v<version>` and
 under the tag. `main` states `0.0.0-development` and nothing follows a release (ADR 0010): released
@@ -63,7 +64,13 @@ COMMIT_FILE = "commit.json"
 STATE_FILE = "release-state.json"
 BUNDLE_FILE = "release.bundle"
 ASSETS_DIRECTORY = "assets"
-STATE_FORMAT = 1
+STATE_FORMAT = 2
+# What the release is, in the format Ekklesia's verifier reads on every release it installs, a
+# module's as well as its own (`RELEASE_MANIFEST_NAME` and `parseReleaseManifest` in Ekklesia's
+# deploy/scripts/release-authorization.mjs; ADR 0016 decisions 4 and 6). The release carries it.
+RELEASE_MANIFEST = "ekklesia-release-manifest.json"
+RELEASE_MANIFEST_FORMAT = 1
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 RELEASE_AUTHOR = {
     "GIT_AUTHOR_NAME": "Signage release workflow",
     "GIT_AUTHOR_EMAIL": "release@signage.invalid",
@@ -431,8 +438,9 @@ def plan(env: Environment) -> dict:
     # 5. Has CI passed on what is released? Only checks the GitHub Actions app ran for ci.yml count
     #    (Ekklesia ADR 0108 §3).
     evidence, description = None, None
+    rules: list[dict] = []
     try:
-        required = github.required_checks(env.github)
+        rules, required = github.main_protection(env.github)
         evidence, description, ci_problems = github.ci_verdict(env.github, base, required,
                                                                lambda commit: tree_of(env, commit))
     except github.ServerError as error:
@@ -489,6 +497,7 @@ def plan(env: Environment) -> dict:
         "existingCommit": existing,
         "ciEvidence": description,
         "ciRecord": evidence,
+        "mainRules": rules,
         "notes": {"title": title, "body": body, "source": source},
         "prerelease": prerelease,
         "warnings": warnings,
@@ -567,6 +576,8 @@ def seal(env: Environment, planned: dict, committed: dict, assets: Path, out: Pa
     `release-assets.py`), the package naming this version and this commit, and the manifest inside it
     exactly the release commit's, so its version and its Ekklesia compatibility are what was released."""
     tag, commit = planned["tag"], committed["commit"]
+    if planned.get("ciRecord") is None and not planned["dryRun"]:
+        raise Refused(["The plan holds no CI evidence for the base commit, so no release manifest is made."])
     try:
         files = release_assets.expected_paths(assets, tag, commit)
     except release_assets.Refused as error:
@@ -588,6 +599,8 @@ def seal(env: Environment, planned: dict, committed: dict, assets: Path, out: Pa
         if path.parent.resolve() != target.resolve():
             shutil.copy2(path, target / path.name)
         recorded.append({"name": path.name, "sha256": sha256_file(path), "size": path.stat().st_size})
+    manifest = (json.dumps(release_manifest(env, planned, committed, recorded), indent=2, sort_keys=True) + "\n").encode()
+    (target / RELEASE_MANIFEST).write_bytes(manifest)
     state = {
         "stateFormat": STATE_FORMAT,
         "version": planned["version"],
@@ -599,22 +612,89 @@ def seal(env: Environment, planned: dict, committed: dict, assets: Path, out: Pa
         "notes": planned["notes"],
         "prerelease": planned["prerelease"],
         "assets": recorded,
+        "releaseManifest": {"name": RELEASE_MANIFEST, "sha256": sha256_bytes(manifest), "size": len(manifest)},
     }
     (out / STATE_FILE).write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
     return state
 
 
-def read_state(out: Path) -> dict:
+def release_manifest(env: Environment, planned: dict, committed: dict, assets: list[dict]) -> dict:
+    """What the release is (ADR 0016 decision 6; Ekklesia ADR 0108 §18, §19): its version and commits,
+    every other file it carries by SHA-256, whether it is a pre-release, and main's rules and the CI
+    evidence it was released on. The release authorization signs this file, and the published release
+    and every installer take the classification only from it. Signage publishes no npm package."""
+    return {
+        "releaseManifest": RELEASE_MANIFEST_FORMAT,
+        "repository": env.repository,
+        "version": planned["version"],
+        "tag": planned["tag"],
+        "branch": planned["branch"],
+        "prerelease": planned["prerelease"],
+        "commit": committed["commit"],
+        # main's commit the release was made from: the release commit's only parent.
+        "base": committed["parent"],
+        "workflowRun": planned["runId"],
+        "assets": assets,
+        "packages": [],
+        # null only in a rehearsal away from main, which never becomes a release.
+        "main": {"rules": planned.get("mainRules") or [], "ci": planned.get("ciRecord")},
+    }
+
+
+def release_files(state: dict) -> list[dict]:
+    """Every file the release carries: the six the gate built, and the release manifest."""
+    return [*state["assets"], state["releaseManifest"]]
+
+
+# A new run of a recorded release seals its own manifest, naming its own run and what it found about
+# main. It describes the same release when everything else agrees.
+RUN_FIELDS = ("workflowRun", "main")
+
+
+def describes(manifest: dict) -> dict:
+    return {key: value for key, value in manifest.items() if key not in RUN_FIELDS}
+
+
+def parse_manifest(data: bytes) -> dict | None:
+    try:
+        parsed = json.loads(data)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) and parsed.get("releaseManifest") == RELEASE_MANIFEST_FORMAT else None
+
+
+def sealed_manifest(out: Path) -> dict:
+    manifest = parse_manifest((out / ASSETS_DIRECTORY / RELEASE_MANIFEST).read_bytes())
+    if manifest is None:
+        raise Refused([f"{RELEASE_MANIFEST} in the artifact is not a release manifest."])
+    return manifest
+
+
+def read_state(env: Environment, out: Path, sealed_sha256: str) -> dict:
+    """What `prepare` handed on, trusted only once its release manifest is the one `prepare` sealed
+    (by the SHA-256 `prepare` reported), and every file is the one that manifest names."""
+    if not SHA256_HEX.fullmatch(sealed_sha256):
+        raise Refused([f"The SHA-256 of the {RELEASE_MANIFEST} that `prepare` sealed was not handed on, so nothing in the artifact is trusted."])
     state = json.loads((out / STATE_FILE).read_text(encoding="utf-8"))
     if state.get("stateFormat") != STATE_FORMAT:
         raise Refused([f"{STATE_FILE} is not a release state this tool reads."])
     problems = []
-    for asset in state["assets"]:
+    for asset in release_files(state):
         path = out / ASSETS_DIRECTORY / asset["name"]
         if not path.is_file() or sha256_file(path) != asset["sha256"]:
             problems.append(f"{asset['name']} in the artifact is not the file the gate sealed.")
     if problems:
         raise Refused(problems)
+    if state["releaseManifest"]["sha256"] != sealed_sha256:
+        raise Refused([f"{RELEASE_MANIFEST} in the artifact is not the one `prepare` sealed."])
+    manifest = sealed_manifest(out)
+    expected = {"repository": env.repository, "version": state["version"], "tag": state["tag"],
+                "branch": state["branch"], "prerelease": state["prerelease"], "commit": state["commit"],
+                "base": state["base"],
+                "assets": [{key: asset[key] for key in ("name", "sha256", "size")} for asset in state["assets"]]}
+    differs = sorted(key for key, value in expected.items() if manifest.get(key) != value)
+    if differs:
+        raise Refused([f"{RELEASE_MANIFEST} does not describe the release that was handed on: {', '.join(differs)}."])
     return state
 
 
@@ -651,20 +731,47 @@ def asset_sha256(env: Environment, asset: dict) -> str:
     return sha256_bytes(github.asset_bytes(env.github, asset["id"]))
 
 
-def ensure_assets(env: Environment, release_id: int, state: dict, out: Path) -> dict:
-    """Every sealed asset is on the release exactly once with exactly its bytes; missing ones are
-    uploaded to a draft, nothing is ever replaced or deleted, and anything else on the release is a
-    stop. Two runs uploading the same file at once is not a failure: GitHub keeps one, and its bytes
-    are what is checked."""
+def earlier_manifest(env: Environment, release: dict, state: dict, out: Path) -> dict | None:
+    """The release manifest an earlier run of this release left on the draft, when it is not this run's.
+    A new run seals its own, naming its own run; it replaces the earlier one only when both describe
+    the same release: the version, commits, classification and files. Any other is refused here, before
+    anything is written, and is never replaced."""
+    found = [asset for asset in release.get("assets") or [] if asset.get("name") == RELEASE_MANIFEST]
+    if len(found) != 1 or asset_sha256(env, found[0]) == state["releaseManifest"]["sha256"]:
+        return None
+    earlier = parse_manifest(github.asset_bytes(env.github, found[0]["id"]))
+    ours = sealed_manifest(out)
+    if earlier is None or describes(earlier) != describes(ours):
+        if earlier is not None and describes({**earlier, "prerelease": ours["prerelease"]}) == describes(ours):
+            reason = f"it is {'a pre-release' if earlier['prerelease'] else 'a full release'}, and this run's is not"
+        else:
+            reason = "its version, commits or files differ"
+        raise Refused([f"The draft of {state['tag']} holds the {RELEASE_MANIFEST} of another release of {state['tag']} "
+                       f"({reason}). It is never replaced: run the release again as the release it describes."])
+    return found[0]
+
+
+def ensure_assets(env: Environment, release_id: int, state: dict, out: Path, *, renew_manifest: bool = False) -> dict:
+    """Every sealed file is on the release exactly once with exactly its bytes; missing ones are
+    uploaded to a draft, and anything else on the release is a stop. Nothing is ever replaced or
+    deleted, except, with `renew_manifest` (`record`), an earlier run's release manifest of the same
+    release on a draft. Two runs uploading the same file at once is not a failure: GitHub keeps one,
+    and its bytes are what is checked."""
     release = github.release_by_id(env.github, release_id)
     if release is None:
         raise Refused(["The draft release disappeared."])
+    files = release_files(state)
     present = [asset.get("name") for asset in release.get("assets") or []]
-    wanted = {asset["name"] for asset in state["assets"]}
+    wanted = {asset["name"] for asset in files}
     extra = sorted(set(present) - wanted)
     if extra:
         raise Refused([f"The release holds files this release did not build: {extra}. Remove them from the draft on GitHub, then run again."])
-    for asset in state["assets"]:
+    earlier = earlier_manifest(env, release, state, out) if renew_manifest and release.get("draft") else None
+    if earlier is not None:
+        github.delete_asset(env.github, earlier["id"])
+        release = github.release_by_id(env.github, release_id) or release
+        present = [asset.get("name") for asset in release.get("assets") or []]
+    for asset in files:
         if asset["name"] in present:
             continue
         if not release.get("draft"):
@@ -677,7 +784,7 @@ def ensure_assets(env: Environment, release_id: int, state: dict, out: Path) -> 
                 raise
     after = github.release_by_id(env.github, release_id) or {}
     problems = []
-    for asset in state["assets"]:
+    for asset in files:
         found = [entry for entry in after.get("assets") or [] if entry.get("name") == asset["name"]]
         if len(found) != 1:
             problems.append(f"{asset['name']} is not attached to the release exactly once.")
@@ -763,25 +870,27 @@ def verified_against_main(env: Environment, state: dict, out: Path) -> dict[str,
     return refs
 
 
-def record(env: Environment, out: Path, actors: Actors, app_id: int | None, settle: Settle) -> dict:
+def record(env: Environment, out: Path, actors: Actors, app_id: int | None, settle: Settle, sealed: str) -> dict:
     if not env.token:
         raise Refused(["Recording a release needs a credential."])
     # Everything again before the first write: who, what was handed on, main, and what exists.
     problems = actor_problems(env, actors)
     if problems:
         raise Refused(problems)
-    state = read_state(out)
+    state = read_state(env, out, sealed)
     refs = verified_against_main(env, state, out)
     branch_ref, tag_ref = f"refs/heads/{state['branch']}", f"refs/tags/{state['tag']}"
     if refs.get(branch_ref) is None and refs.get("refs/heads/main") != state["base"]:
         problems.append(f"main has moved to {refs['refs/heads/main'][:8]} since {state['base'][:8]} was planned. Run the release again.")
-    published, _ = releases_for_tag(github.list_releases(env.github), state["tag"])
+    published, drafts = releases_for_tag(github.list_releases(env.github), state["tag"])
     _, state_problems = classify(state["version"], refs.get(tag_ref), refs.get(branch_ref), published)
     problems.extend(state_problems)
     if published is not None and not state_problems:
         problems.append(f"Release {state['tag']} is already published, so it is not this run's draft.")
     if problems:
         raise Refused(problems)
+    if len(drafts) == 1:
+        earlier_manifest(env, drafts[0], state, out)  # another release's manifest stops the run here
 
     # A ruleset that would stop the App is found before anything is written.
     needed = [ref for ref in (branch_ref, tag_ref) if refs.get(ref) is None]
@@ -796,7 +905,7 @@ def record(env: Environment, out: Path, actors: Actors, app_id: int | None, sett
     branch = ensure_ref(env, branch_ref, state["commit"], refs.get(branch_ref))
     tag = ensure_ref(env, tag_ref, state["commit"], refs.get(tag_ref))
     github.api(env.github, "PATCH", f"/releases/{draft['id']}", {"target_commitish": state["commit"]})
-    ensure_assets(env, draft["id"], state, out)
+    ensure_assets(env, draft["id"], state, out, renew_manifest=True)
     return {"branch": branch, "tag": tag, "draftId": draft["id"]}
 
 
@@ -810,23 +919,25 @@ def make_latest(version: str, prerelease: bool, current_tag: str | None) -> str:
     return "true" if versions.parse(version) > current else "false"  # type: ignore[operator]
 
 
-def published_problems(env: Environment, seen: dict | None, state: dict) -> list[str]:
+def published_problems(env: Environment, seen: dict | None, state: dict, prerelease: bool) -> list[str]:
     """What is wrong with the release as anyone reads it, or nothing: published and immutable, the
-    sealed classification, and exactly the sealed files, read back byte for byte without a credential."""
+    release manifest's classification, and exactly the sealed files, read back byte for byte without a
+    credential."""
     tag = state["tag"]
     if seen is None or seen.get("draft"):
         return [f"Release {tag} is not published."]
     problems = []
     if seen.get("immutable") is not True:
         problems.append(f"Release {tag} is not immutable.")
-    if bool(seen.get("prerelease")) != bool(state["prerelease"]):
-        problems.append(f"Release {tag}'s pre-release flag is not {state['prerelease']}.")
+    if bool(seen.get("prerelease")) != prerelease:
+        problems.append(f"Release {tag}'s pre-release flag is not {prerelease}, which its {RELEASE_MANIFEST} states.")
+    files = release_files(state)
     attached = seen.get("assets") or []
-    extra = sorted({asset.get("name") for asset in attached} - {asset["name"] for asset in state["assets"]})
+    extra = sorted({asset.get("name") for asset in attached} - {asset["name"] for asset in files})
     if extra:
         problems.append(f"Release {tag} holds files this release did not build: {extra}.")
     downloads = []
-    for asset in state["assets"]:
+    for asset in files:
         found = [entry for entry in attached if entry.get("name") == asset["name"]]
         if len(found) != 1 or found[0].get("digest") != f"sha256:{asset['sha256']}":
             problems.append(f"{asset['name']} on the published release is missing or not the verified file.")
@@ -845,13 +956,15 @@ def published_problems(env: Environment, seen: dict | None, state: dict) -> list
     return problems
 
 
-def finalize(env: Environment, out: Path, actors: Actors, settle: Settle) -> dict:
+def finalize(env: Environment, out: Path, actors: Actors, settle: Settle, sealed: str) -> dict:
     if not env.token:
         raise Refused(["Finalizing a release needs a credential."])
     problems = actor_problems(env, actors)
     if problems:
         raise Refused(problems)
-    state = read_state(out)
+    state = read_state(env, out, sealed)
+    # The classification is the release manifest's, never an input or a later edit of the draft.
+    prerelease = sealed_manifest(out)["prerelease"] is True
     refs = verified_against_main(env, state, out)
 
     # The branch and the tag, made by `record`, are exactly the release commit. Neither is moved.
@@ -874,9 +987,9 @@ def finalize(env: Environment, out: Path, actors: Actors, settle: Settle) -> dic
         latest = github.api(env.github, "GET", "/releases/latest", accept_404=True)
         github.api(env.github, "PATCH", f"/releases/{release['id']}", {
             "draft": False,
-            "make_latest": make_latest(state["version"], state["prerelease"],
+            "make_latest": make_latest(state["version"], prerelease,
                                        latest.get("tag_name") if isinstance(latest, dict) else None),
-            "prerelease": state["prerelease"],
+            "prerelease": prerelease,
         })
 
     # Read it back as anyone would, until GitHub reports it published and immutable.
@@ -888,7 +1001,7 @@ def finalize(env: Environment, out: Path, actors: Actors, settle: Settle) -> dic
             seen = found if isinstance(found, dict) else None
         except github.ServerError:
             seen = None
-        verdict = published_problems(env, seen, state)
+        verdict = published_problems(env, seen, state, prerelease)
         if not verdict or attempt == settle.attempts:
             break
         time.sleep(settle.interval)
@@ -900,8 +1013,9 @@ def finalize(env: Environment, out: Path, actors: Actors, settle: Settle) -> dic
         "tag": state["tag"],
         "commit": state["commit"],
         "branch": state["branch"],
-        "prerelease": state["prerelease"],
-        "assets": [asset["name"] for asset in state["assets"]],
+        "prerelease": prerelease,
+        "assets": [asset["name"] for asset in release_files(state)],
+        "releaseManifestSha256": state["releaseManifest"]["sha256"],
         "releaseUrl": f"{env.server}/{env.repository}/releases/tag/{state['tag']}",
     }
 
@@ -962,12 +1076,16 @@ def main(argv: list[str]) -> int:
             planned = json.loads((out / PLAN_FILE).read_text(encoding="utf-8"))
             committed = json.loads((out / COMMIT_FILE).read_text(encoding="utf-8"))
             state = seal(env, planned, committed, Path(argv[1]), out)
-            print(f"Sealed {state['tag']}: {len(state['assets'])} assets from {state['commit'][:12]}.")
+            print(f"Sealed {state['tag']}: {len(state['assets'])} assets from {state['commit'][:12]}, "
+                  f"described by {RELEASE_MANIFEST} (SHA-256 {state['releaseManifest']['sha256']}).")
+            write_outputs({"release_manifest_sha256": state["releaseManifest"]["sha256"]})
         elif command == "record":
-            result = record(env, out, Actors.from_process(), app_id_from_process(), Settle.from_process(5, 1000))
+            result = record(env, out, Actors.from_process(), app_id_from_process(), Settle.from_process(5, 1000),
+                            os.environ.get("RELEASE_MANIFEST_SHA256", "").strip())
             print(f"Recorded: the release branch {result['branch']}, the tag {result['tag']}; draft release #{result['draftId']} holds every verified asset.")
         else:
-            report = finalize(env, out, Actors.from_process(), Settle.from_process(12, 5000))
+            report = finalize(env, out, Actors.from_process(), Settle.from_process(12, 5000),
+                              os.environ.get("RELEASE_MANIFEST_SHA256", "").strip())
             (out / "release-report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
             print(f"Released {report['tag']} at {report['commit']}.\nRelease: {report['releaseUrl']}")
         return 0

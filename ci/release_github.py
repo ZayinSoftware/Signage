@@ -288,6 +288,11 @@ def upload_asset(github: GitHub, release_id: int, name: str, data: bytes) -> dic
     return answer
 
 
+def delete_asset(github: GitHub, asset_id: int) -> None:
+    """Deletes one asset of a draft. GitHub refuses it for an immutable release."""
+    api(github, "DELETE", f"/releases/assets/{asset_id}")
+
+
 # ---------------------------------------------------------------------------------------------------
 # main's protection, and CI evidence by identity (0108 §3)
 # ---------------------------------------------------------------------------------------------------
@@ -299,12 +304,27 @@ class RequiredCheck:
     integration_id: int | None
 
 
+RULE_FIELDS = ("type", "parameters", "ruleset_id", "ruleset_source_type", "ruleset_source")
+
+
+def main_protection(github: GitHub) -> tuple[list[dict], list[RequiredCheck]]:
+    """The active rules that cover `main`, as `rules/branches/main` states them (each with only the
+    fields Ekklesia's release manifest records), and the status checks they require."""
+    listed = api(github, "GET", "/rules/branches/main") or []
+    rules = [{key: rule[key] for key in RULE_FIELDS if key in rule}
+             for rule in (listed if isinstance(listed, list) else []) if isinstance(rule, dict)]
+    return rules, required_checks_of(rules)
+
+
 def required_checks(github: GitHub) -> list[RequiredCheck]:
     """The status checks the active rules covering `main` require."""
-    rules = api(github, "GET", "/rules/branches/main") or []
+    return main_protection(github)[1]
+
+
+def required_checks_of(rules: list[dict]) -> list[RequiredCheck]:
     found: dict[str, RequiredCheck] = {}
-    for rule in rules if isinstance(rules, list) else []:
-        if not isinstance(rule, dict) or rule.get("type") != "required_status_checks":
+    for rule in rules:
+        if rule.get("type") != "required_status_checks":
             continue
         parameters = _mapping(rule.get("parameters"))
         for check in parameters.get("required_status_checks") or []:

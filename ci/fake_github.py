@@ -294,6 +294,17 @@ class FakeGitHub:
             if not release["draft"]:
                 self.publish(release, fields)
             return 201, {}, self.release_view(release)
+        if parts[:2] == ["releases", "assets"] and len(parts) == 3 and method == "DELETE":
+            asset = self.assets.get(int(parts[2]))
+            if asset is None:
+                return 404, {}, {"message": "Not Found"}
+            owner = self.releases[asset["release"]]
+            if owner["immutable"]:
+                return 422, {}, {"message": "Validation Failed", "errors": [{"code": "immutable"}]}
+            with self.lock:
+                owner["assets"].remove(asset["id"])
+                del self.assets[asset["id"]]
+            return 204, {}, None
         if parts[0] == "releases" and len(parts) == 2 and method in ("PATCH", "DELETE"):
             release = self.releases.get(int(parts[1]))
             if release is None:
