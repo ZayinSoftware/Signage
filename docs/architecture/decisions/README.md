@@ -19,10 +19,11 @@ artifacts, contributions, and request bodies — and are never restated here.
 - [0006: Two permanent layers, real readiness, and an offline continuation that never becomes authority](0006-display-rendering-and-offline-continuation.md) — Accepted
 - [0007: A native image is content-addressed, archived once, and never baked](0007-native-images.md) — Accepted
 - [0008: Signage declares its Dashboard pages, and the host decides which one is showing](0008-dashboard-pages-are-declared-and-the-host-selects-them.md) — Accepted
-- [0009: A release is one workflow, and the version lives only in the release commit](0009-one-workflow-releases.md) — Accepted (superseded in part by 0010)
+- [0009: A release is one workflow, and the version lives only in the release commit](0009-one-workflow-releases.md) — Accepted (superseded in part by 0010 and 0016)
 - [0010: Released versions come from release tags and published releases; main states 0.0.0-development](0010-versions-come-from-releases-not-main.md) — Accepted
 - [0011: The landing entry is called Playback, and the management UI adapts to the room it has](0011-playback-landing-label-and-room-responsive-management-ui.md) — Accepted
 - [0012: A timeline is edited with two plain actions, and everything Signage draws sits under one typeface root](0012-two-plain-actions-and-one-typeface-root.md) — Accepted
 - [0013: Displays are organised around playback groups, and Providers leaves the sidebar](0013-displays-are-groups-and-providers-leave-the-sidebar.md) — Accepted
 - [0014: Image folders are metadata: a name, a membership, and nothing in storage](0014-image-folders.md) — Accepted
 - [0015: No pop-up notices, a number box for a slide's length, a card that does not move, and a folder bar](0015-no-pop-up-notices-a-number-box-for-slide-length-and-a-folder-bar.md) — Accepted
+- [0016: Releases on GitHub, with Signage's own release App and a signed release authorization](0016-github-native-releases-with-a-signed-release-authorization.md) — Accepted (supersedes 0009 in part)
