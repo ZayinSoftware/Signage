@@ -7,6 +7,8 @@
 - Related: Ekklesia [ADR 0108](https://github.com/ZayinSoftware/Ekklesia) (GitHub-native releases,
   §14 for Signage, §18 to §20 for the release authorization and recovery), Ekklesia
   [ADR 0115](https://github.com/ZayinSoftware/Ekklesia) (job credentials and the verifier pin),
+  Ekklesia [ADR 0116](https://github.com/ZayinSoftware/Ekklesia) (an `unavailable` record keeps the
+  authorized release manifest on `main`),
   Ekklesia [ADR 0105](https://github.com/ZayinSoftware/Ekklesia) (publishing disabled until it is
   ready), [0010](0010-versions-come-from-releases-not-main.md) (versions come from releases)
 
@@ -45,7 +47,7 @@ Signage differs from Ekklesia in two ways that matter here:
    | `record` | the App's token, `release` environment | Pushes `release/v<version>` and the tag, and prepares the complete draft release, reading every file back |
    | `verify` | read-only | Checks the draft's six files against the sealed manifest, byte for byte |
    | `authorize` | `contents: read`, `id-token: write`, `attestations: write`; `release` environment; no App token | Signs the release authorization once per version, and verifies it with the pinned verifier |
-   | `finalize` | the App's token, `release` environment | Keeps the authorization beyond Write's reach, then publishes the immutable release with the bundle, and reads it back anonymously |
+   | `finalize` | the App's token, `release` environment | Keeps the authorization beyond Write's reach, then publishes the immutable release with the bundle, reads it back anonymously, and verifies its authorization as an installer does |
    | `abandon` | the App's token only, `release` environment | Deletes the draft of a version the maintainer's record resolves |
 
    Only `authorize` holds `attestations: write`, and no job holds `contents: write` with its own token.
@@ -65,13 +67,34 @@ Signage differs from Ekklesia in two ways that matter here:
    cannot bypass. A new run of a kept version publishes the kept files, never its own.
 6. **The manifest carries the classification.** The release manifest records whether the release is a
    pre-release, and `finalize` publishes it as that.
-7. **One release at a time, with Signage's own record** (0108 §20 without its npm part). A version is
-   unresolved from the moment its tag or release branch exists until its release is published and
-   immutable, or `.github/unfinished-releases.txt` on `main` records it. Signage's record has two
-   resolutions: `abandoned`, for a version never authorized, and `unavailable`, for an authorized one
-   that can no longer be published, with its bundle at
-   `.github/release-authorizations/v<version>.sigstore.json`. There is no `withdrawn`, since nothing is
-   on npm. Another unresolved version stops every run.
+7. **One release at a time, with Signage's own record** (0108 §20 without its npm part, as Ekklesia
+   ADR 0116 amends it). A version is unresolved from the moment its tag or release branch exists until
+   one of these holds:
+   - **Finished.** Its release is published and immutable, and its release authorization verifies as
+     an installer verifies it, with the pinned verifier. A published release alone does not finish it.
+   - **Resolved by the maintainer.** `.github/unfinished-releases.txt` on `main` records it, in a
+     reviewed pull request with the maintainer's code-owner review.
+
+   Another unresolved version stops every run, and evidence that cannot be read refuses. Signage's
+   record has two resolutions, and no `withdrawn`, since nothing is on npm:
+   - **`abandoned`**, for a version never authorized. Every run checks that no authorization of the
+     version exists, in the kept copy or in GitHub's attestation store.
+   - **`unavailable`**, for an authorized version that can no longer be published. Its pull request
+     adds three files: the line `<version> unavailable <YYYY-MM-DD> sha256:<release manifest digest>
+     <reason>`; the bundle, as `.github/release-authorizations/v<version>.sigstore.json`; and the
+     release manifest it authorizes, byte for byte, as
+     `.github/release-authorizations/v<version>.manifest.json`. Any copy at the signed digest is the
+     authorized manifest, wherever the maintainer finds it (ADR 0116 §2).
+
+   Every run checks an `unavailable` record against `main` alone. The manifest must be there with the
+   line's digest. The bundle must verify with the pinned verifier over it. No published release may
+   name the tag. Nothing is read from a draft or a branch, so deleting the draft never reopens the
+   version. A manifest that is missing or has other bytes resolves nothing, and the run says which
+   file is wrong.
+
+   A version whose authorization was signed, but whose manifest survives nowhere, cannot be recorded.
+   It stays unresolved and stops every run until the maintainer decides it in a new ADR (ADR 0116
+   §4). No run abandons an authorized version, and none signs a second authorization for a version.
 8. **Publishing stays disabled until the maintainer enables it** (Ekklesia ADR 0105 §3). The first step
    of every job that starts a run keeps refusing it until then. The work lands in reviewed slices:
    this record; the GitHub calls and the release App; `verify`, `authorize` and `finalize`; the record
@@ -87,6 +110,11 @@ Signage differs from Ekklesia in two ways that matter here:
   definition in Ekklesia.
 - A change to the statement or the verifier is made once, in Ekklesia. Signage takes it by moving its
   platform pin, in a reviewed pull request.
+- An `unavailable` record's pull request carries the bundle and the manifest. Once merged, nothing
+  outside `main` can undo the recovery. Losing every copy of an authorized version's manifest stops
+  releases until a new ADR decides the case.
+- `.github/unfinished-releases.txt` and `.github/release-authorizations/` join the release paths in
+  `CODEOWNERS` in the slice that adds the record.
 - The maintainer creates the release App, its rulesets, the `release` environment and the
   `release-authorization/v*` rules before the first release. Nothing here configures them.
 
@@ -96,5 +124,8 @@ Signage differs from Ekklesia in two ways that matter here:
   gives each repository its own.
 - **Restate the statement and the verifier in Python.** Rejected: two definitions of what a release
   authorization is could disagree, and an installer trusts only Ekklesia's.
+- **An `unavailable` record that reads the manifest from the kept copy or a draft.** Rejected for the
+  reason Ekklesia ADR 0116 gives: when a run stopped between `authorize` and `finalize`, the draft is
+  the only copy, Write can delete it, and `abandon` deletes it.
 - **No `release` environment approval, as Ekklesia's npm approval does not apply.** Rejected by the
   maintainer (D11): without it, nothing attended stands between a run and an immutable release.
