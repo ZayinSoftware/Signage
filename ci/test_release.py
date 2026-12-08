@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""The release automation, end to end, offline: `ci/release.py` against a local bare Git repository
-standing in for Zayin/Signage and a fake Gitea API. No real server, credential, or tag is touched.
+"""The release automation, end to end, offline: `ci/release.py` against a fake GitHub
+(`ci/fake_github.py`) that serves the API, uploads, downloads and Git over HTTP, and enforces the
+repository's rulesets, with the release App as the only actor that may create release branches and
+tags. No real server, credential, or tag is touched.
 
 Every phase runs as the workflow runs it (`python3 ci/release.py <phase>`, inputs in the environment),
-from a clone of a repository holding Signage's real versioned files. The Module Package the gate would
+from a clone of a repository holding Signage's real versioned files: `prepare`'s phases with a
+read-only token, `record` and `finalize` with the release App's. The Module Package the gate would
 build is stood in for by a bundle with the same six files and the same bound metadata (the real
 package and its install into Ekklesia are proven by the workflow's own gate: docs/releasing.md).
 
@@ -14,31 +17,38 @@ from __future__ import annotations
 
 import gzip
 import hashlib
-import http.server
 import io
 import json
 import os
 import shutil
-import socketserver
 import subprocess
 import sys
 import tarfile
 import tempfile
-import threading
 import unittest
-import urllib.parse
+import unittest.mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
+import release_github  # noqa: E402
 import release_version as versions  # noqa: E402
+from fake_github import APP_ID, APP_TOKEN, READ_TOKEN, WRITE_TOKEN, FakeGitHub  # noqa: E402
 
 RELEASE = HERE / "release.py"
-TOKEN = "test-release-token-not-a-secret"
+TOKENS = (APP_TOKEN, READ_TOKEN, WRITE_TOKEN)
 MAINTAINER = "jpeet1218"
-CONTEXTS = [f"CI / {job} (pull_request)" for job in ("lint", "typecheck", "test", "build", "integration", "package")]
+CONTEXTS = ("lint", "typecheck", "test", "build", "package", "integration")
 SEEDED = (*versions.VERSION_FILES, ".github/release-maintainers.txt")
+# The jobs that hold the release App's token; `prepare`'s phases hold the read-only job token.
+APP_PHASES = {"record", "finalize"}
+ASSET_NAMES = sorted([
+    "signage-0.3.0-linux-x64-glibc.tar.gz", "signage-0.3.0-linux-x64-glibc.tar.gz.sha256",
+    "signage-0.3.0-linux-x64-glibc-corresponding-source.tar.gz",
+    "signage-0.3.0-linux-x64-glibc-corresponding-source.tar.gz.sha256",
+    "signage-0.3.0-linux-x64-glibc.redistribution.json", "signage-0.3.0-linux-x64-glibc.source-notice.txt",
+])
 
 
 def run(*args: str, cwd: Path, env: dict[str, str] | None = None, check: bool = True) -> subprocess.CompletedProcess:
@@ -60,139 +70,21 @@ IDENTITY = {
 
 
 # ---------------------------------------------------------------------------------------------------
-# A fake Gitea: releases, assets, branch protection, and commit statuses, all in memory.
-# ---------------------------------------------------------------------------------------------------
-
-
-class Gitea:
-    def __init__(self) -> None:
-        self.releases: dict[int, dict] = {}
-        self.blobs: dict[str, bytes] = {}
-        self.statuses: dict[str, dict[str, str]] = {}
-        self.writes: list[tuple[str, str]] = []
-        self.downloads: list[str | None] = []
-        self.authorizations: set[str | None] = set()
-        self.next_id = 1
-        self.base = ""
-
-    def release_view(self, release: dict) -> dict:
-        return {**release, "assets": [
-            {"id": index, "name": name, "browser_download_url": f"{self.base}/attachments/{release['id']}/{urllib.parse.quote(name)}"}
-            for index, name in enumerate(release["assetNames"], 1)
-        ]}
-
-    def add_release(self, **fields) -> dict:
-        release = {"id": self.next_id, "draft": True, "prerelease": True, "name": "", "body": "",
-                   "target_commitish": "main", "assetNames": [], **fields}
-        self.releases[release["id"]] = release
-        self.next_id += 1
-        return release
-
-    def put_asset(self, release: dict, name: str, data: bytes) -> None:
-        release["assetNames"].append(name)
-        self.blobs[f"{release['id']}/{name}"] = data
-
-    def drop_asset(self, release: dict, name: str) -> None:
-        release["assetNames"].remove(name)
-        del self.blobs[f"{release['id']}/{name}"]
-
-
-def handler_for(gitea: Gitea):
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, *_args) -> None:
-            pass
-
-        def answer(self, status: int, body: object = None) -> None:
-            data = b"" if body is None else json.dumps(body).encode()
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-
-        def route(self) -> tuple[str, dict[str, list[str]]]:
-            parts = urllib.parse.urlsplit(self.path)
-            return parts.path.removeprefix("/api/v1/repos/Zayin/Signage"), urllib.parse.parse_qs(parts.query)
-
-        def do_GET(self) -> None:  # noqa: N802
-            path, query = self.route()
-            if path.startswith("/attachments/"):
-                gitea.downloads.append(self.headers.get("Authorization"))
-                data = gitea.blobs.get(urllib.parse.unquote(path.removeprefix("/attachments/")))
-                if data is None:
-                    return self.answer(404)
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-                return
-            gitea.authorizations.add(self.headers.get("Authorization"))
-            if path == "/releases":
-                page, limit = int(query.get("page", ["1"])[0]), int(query.get("limit", ["30"])[0])
-                listed = sorted(gitea.releases.values(), key=lambda release: -release["id"])
-                return self.answer(200, [gitea.release_view(r) for r in listed[(page - 1) * limit: page * limit]])
-            if path.startswith("/releases/"):
-                release = gitea.releases.get(int(path.rsplit("/", 1)[1]))
-                return self.answer(200, gitea.release_view(release)) if release else self.answer(404)
-            if path == "/branches/main":
-                return self.answer(200, {"name": "main", "status_check_contexts": CONTEXTS})
-            if path.startswith("/commits/") and path.endswith("/status"):
-                sha = path.split("/")[2]
-                return self.answer(200, {"statuses": [
-                    {"context": context, "status": status} for context, status in gitea.statuses.get(sha, {}).items()
-                ]})
-            self.answer(404)
-
-        def body(self) -> bytes:
-            return self.rfile.read(int(self.headers.get("Content-Length") or 0))
-
-        def do_POST(self) -> None:  # noqa: N802
-            path, query = self.route()
-            gitea.authorizations.add(self.headers.get("Authorization"))
-            gitea.writes.append(("POST", path))
-            data = self.body()
-            if path == "/releases":
-                fields = json.loads(data)
-                release = gitea.add_release(**{key: fields[key] for key in ("tag_name", "name", "body", "draft", "prerelease", "target_commitish")})
-                return self.answer(201, gitea.release_view(release))
-            if path.startswith("/releases/") and path.endswith("/assets"):
-                release = gitea.releases[int(path.split("/")[2])]
-                boundary = self.headers["Content-Type"].split("boundary=", 1)[1].encode()
-                payload = data.split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n--" + boundary + b"--", 1)[0]
-                gitea.put_asset(release, query["name"][0], payload)
-                return self.answer(201, {"name": query["name"][0]})
-            self.answer(404)
-
-        def do_PATCH(self) -> None:  # noqa: N802
-            path, _ = self.route()
-            gitea.authorizations.add(self.headers.get("Authorization"))
-            gitea.writes.append(("PATCH", path))
-            release = gitea.releases.get(int(path.rsplit("/", 1)[1]))
-            if release is None:
-                return self.answer(404)
-            release.update(json.loads(self.body()))
-            self.answer(200, gitea.release_view(release))
-
-    return Handler
-
-
-# ---------------------------------------------------------------------------------------------------
-# A repository like Signage's, a clone to run the release in, and the gate's bundle.
+# A repository like Signage's on the fake GitHub, a clone to run the release in, and the gate's bundle.
 # ---------------------------------------------------------------------------------------------------
 
 
 class Fixture:
-    """A bare `origin` whose main holds Signage's real versioned files at `0.0.0-development` (ADR 0010),
-    with releases v0.1.5 and v0.2.0, each tagged on a release commit off main, as the workflow makes
-    them: released versions exist only in tags and releases, never on main."""
+    """GitHub's `Zayin/Signage`, whose main holds Signage's real versioned files at `0.0.0-development`
+    (ADR 0010), with releases v0.1.5 and v0.2.0, each tagged on a release commit off main, as the
+    workflow makes them: released versions exist only in tags and releases, never on main. The test's
+    own pushes go through the file system and stand in for merges through main's queue."""
 
-    def __init__(self, directory: Path, gitea: Gitea, server: str) -> None:
+    def __init__(self, directory: Path, fake: FakeGitHub) -> None:
         self.directory = directory
-        self.gitea = gitea
-        self.server = server
-        self.origin = directory / "origin.git"
+        self.fake = fake
+        self.origin = fake.bare
         self.seed = directory / "seed"
-        run("git", "init", "--quiet", "--bare", "--initial-branch=main", str(self.origin), cwd=directory)
         run("git", "init", "--quiet", "--initial-branch=main", str(self.seed), cwd=directory)
         for path in SEEDED:
             target = self.seed / path
@@ -203,9 +95,9 @@ class Fixture:
         git(self.seed, "add", "-A")
         git(self.seed, "commit", "--quiet", "-m", "feat: the 0.1.5 work")
         self.tag_release("0.1.5")
-        self.add_change("Merge pull request 'feat: the 0.2.0 work' (#20) from f into main", push=False)
+        self.merge("feat: the 0.2.0 work", 20, push=False)
         self.tag_release("0.2.0")
-        self.add_change("Merge pull request 'feat: adopt manifest 10' (#34) from feat/manifest-10 into main", push=False)
+        self.merge("feat: adopt manifest 10", 34, push=False)
         git(self.seed, "push", "--quiet", str(self.origin), "main", "--tags")
         self.passed(self.main())
 
@@ -221,10 +113,14 @@ class Fixture:
     def set_version(checkout: Path, version: str) -> None:
         versions.apply(checkout, version)
 
-    def add_change(self, subject: str, push: bool = True) -> str:
+    def merge(self, title: str, number: int, push: bool = True) -> str:
+        """A change, as GitHub's merge queue lands a pull request: its title in the body."""
+        return self.add_change(f"Merge pull request #{number} from ZayinSoftware/change-{number}\n\n{title}", push)
+
+    def add_change(self, message: str, push: bool = True) -> str:
         with (self.seed / "CHANGES.md").open("a", encoding="utf-8") as handle:
-            handle.write(f"{subject}\n")
-        git(self.seed, "commit", "--quiet", "-am", subject)
+            handle.write(f"{message.splitlines()[-1]}\n")
+        git(self.seed, "commit", "--quiet", "-am", message)
         if push:
             git(self.seed, "push", "--quiet", str(self.origin), "main")
         return git(self.seed, "rev-parse", "HEAD")
@@ -236,8 +132,8 @@ class Fixture:
         listed = git(self.origin, "for-each-ref", "--format=%(refname) %(objectname)")
         return dict(line.split(" ", 1) for line in listed.splitlines())
 
-    def passed(self, sha: str, status: str = "success") -> None:
-        self.gitea.statuses[sha] = {context.replace("(pull_request)", "(push)"): status for context in CONTEXTS}
+    def passed(self, sha: str, conclusion: str = "success", **run_fields) -> None:
+        self.fake.passed(sha, conclusion, **run_fields)
 
     def clone(self, name: str, at: str | None = None) -> Path:
         checkout = self.directory / name
@@ -248,23 +144,28 @@ class Fixture:
             git(checkout, "checkout", "--quiet", "--detach", at)
         return checkout
 
-    def environment(self, checkout: Path, **overrides: str) -> dict[str, str]:
+    def environment(self, checkout: Path, phase: str, **overrides: str) -> dict[str, str]:
         values = {
             **os.environ, **IDENTITY,
-            "GITHUB_SERVER_URL": self.server,
+            "GITHUB_SERVER_URL": self.fake.origin("web"),
+            "GITHUB_API_URL": self.fake.origin("api"),
+            "RELEASE_UPLOADS_URL": self.fake.origin("uploads"),
             "GITHUB_REPOSITORY": "Zayin/Signage",
             "GITHUB_REF": "refs/heads/main",
             "GITHUB_SHA": git(checkout, "rev-parse", "HEAD"),
             "GITHUB_RUN_ID": "4242",
             "GITHUB_OUTPUT": str(checkout / "github-output.txt"),
-            "RELEASE_GIT_REMOTE": str(self.origin),
-            "RELEASE_TOKEN": TOKEN,
+            "RELEASE_TOKEN": APP_TOKEN if phase in APP_PHASES else READ_TOKEN,
+            "RELEASE_APP_ID": str(APP_ID),
             "RELEASE_ACTOR": MAINTAINER,
+            "RELEASE_TRIGGERING_ACTOR": MAINTAINER,
             "RELEASE_VERSION": "0.3.0",
             "RELEASE_TITLE": "",
             "RELEASE_NOTES": "",
             "RELEASE_PRERELEASE": "true",
             "RELEASE_DRY_RUN": "false",
+            "RELEASE_SETTLE_ATTEMPTS": "2",
+            "RELEASE_SETTLE_INTERVAL_MS": "0",
         }
         values.update(overrides)
         return values
@@ -306,23 +207,17 @@ class ReleaseTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.gitea = Gitea()
-        server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), handler_for(self.gitea))
-        server.daemon_threads = True
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(lambda: (server.shutdown(), server.server_close()))
-        host, port = server.server_address
-        self.gitea.base = f"http://{host}:{port}/api/v1/repos/Zayin/Signage"
-        self.fixture = Fixture(Path(self.temporary.name), self.gitea, f"http://{host}:{port}")
+        self.fake = FakeGitHub(Path(self.temporary.name), contexts=CONTEXTS)
+        self.addCleanup(self.fake.close)
+        self.fixture = Fixture(Path(self.temporary.name), self.fake)
         self.outputs: list[str] = []
 
-    # The workflow, phase by phase. `prepare` runs in one checkout; `publish` in a fresh one, receiving
-    # only the artifact directory, as the two jobs do.
+    # The workflow, phase by phase. `prepare` runs in one checkout; `record` and `finalize` in a fresh
+    # one, receiving only the artifact directory, as the jobs do.
 
     def phase(self, checkout: Path, name: str, *args: str, ok: bool = True, **env: str) -> subprocess.CompletedProcess:
         result = run(sys.executable, str(RELEASE), name, *args, cwd=checkout,
-                     env=self.fixture.environment(checkout, **env), check=False)
+                     env=self.fixture.environment(checkout, name, **env), check=False)
         self.outputs.append(result.stdout + result.stderr)
         if ok and result.returncode != 0:
             self.fail(f"release.py {name} failed:\n{result.stdout}\n{result.stderr}")
@@ -343,9 +238,14 @@ class ReleaseTest(unittest.TestCase):
         shutil.rmtree(assets)
         return checkout, committed
 
-    def publish(self, prepared: Path, *, finalize: bool = True, **env: str) -> Path:
-        checkout = self.fixture.clone("publish")
+    def handed_on(self, prepared: Path, name: str = "publish") -> Path:
+        """A fresh checkout of main holding only what `prepare` handed on, as a later job has."""
+        checkout = self.fixture.clone(name)
         shutil.copytree(prepared / "build/release-prepared", checkout / "build/release-prepared")
+        return checkout
+
+    def publish(self, prepared: Path, *, finalize: bool = True, **env: str) -> Path:
+        checkout = self.handed_on(prepared)
         self.phase(checkout, "record", **env)
         if finalize:
             self.phase(checkout, "finalize", **env)
@@ -357,15 +257,19 @@ class ReleaseTest(unittest.TestCase):
         return committed
 
     def release_for(self, tag: str) -> dict:
-        return next(release for release in self.gitea.releases.values() if release.get("tag_name") == tag)
+        return self.fake.release_for(tag)
+
+    def api_writes(self) -> list[tuple[str, str, str]]:
+        return [write for write in self.fake.writes if write[1] != "PUSH"]
 
     def tearDown(self) -> None:
         for output in self.outputs:
-            self.assertNotIn(TOKEN, output, "the release credential reached the output")
+            for token in TOKENS:
+                self.assertNotIn(token, output, "a credential reached the output")
 
     # -----------------------------------------------------------------------------------------------
 
-    def test_releases_0_3_0_while_main_still_declares_0_2_0(self) -> None:
+    def test_releases_0_3_0_while_main_still_states_the_development_version(self) -> None:
         main = self.fixture.main()
         committed = self.release("0.3.0")
         commit = committed["commit"]
@@ -390,7 +294,7 @@ class ReleaseTest(unittest.TestCase):
         released = json.loads(git(origin, "show", f"{commit}:ekklesia.module.json"))
         before = json.loads(git(origin, "show", f"{main}:ekklesia.module.json"))
         self.assertEqual(released["compatibility"], before["compatibility"])
-        # The range main declares (today >=0.2.10 <0.3.0): a newer Signage never widens it by itself.
+        # The range main declares: a newer Signage never widens it by itself.
         self.assertEqual(released["compatibility"], json.loads((ROOT / "ekklesia.module.json").read_text())["compatibility"])
         self.assertEqual(released["manifestVersion"], 10)
         self.assertEqual({key: value for key, value in released.items() if key != "version"},
@@ -403,43 +307,54 @@ class ReleaseTest(unittest.TestCase):
         self.assertTrue(message.startswith("chore(release): 0.3.0\n\nVersion edit only: the release of "))
         self.assertIn(f"Started by {MAINTAINER}; workflow run 4242.", message)
 
-        # Branch, tag, and release, all at the release commit, with the six assets.
+        # Branch, tag, and release, all at the release commit, with the six assets. Published,
+        # immutable, a pre-release, and not GitHub's latest release.
         refs = self.fixture.refs()
         self.assertEqual(refs["refs/heads/release/v0.3.0"], commit)
         self.assertEqual(refs["refs/tags/v0.3.0"], commit)
         release = self.release_for("v0.3.0")
         self.assertFalse(release["draft"])
+        self.assertTrue(release["immutable"])
         self.assertTrue(release["prerelease"])
+        self.assertIsNone(self.fake.latest)
         self.assertEqual(release["target_commitish"], commit)
         self.assertEqual(release["name"], "Signage v0.3.0")
         self.assertIn("feat: adopt manifest 10 (#34)", release["body"])
-        self.assertEqual(sorted(release["assetNames"]), sorted([
-            "signage-0.3.0-linux-x64-glibc.tar.gz", "signage-0.3.0-linux-x64-glibc.tar.gz.sha256",
-            "signage-0.3.0-linux-x64-glibc-corresponding-source.tar.gz",
-            "signage-0.3.0-linux-x64-glibc-corresponding-source.tar.gz.sha256",
-            "signage-0.3.0-linux-x64-glibc.redistribution.json", "signage-0.3.0-linux-x64-glibc.source-notice.txt",
-        ]))
-        # Each asset was read back as anyone would: without a credential.
-        self.assertIn(None, self.gitea.downloads)
-        self.assertEqual(self.gitea.authorizations - {None}, {f"token {TOKEN}"})
+        self.assertNotIn("Merge pull request", release["body"])
+        self.assertEqual(sorted(self.fake.asset_names(release)), ASSET_NAMES)
+
+        # Only the release App wrote: the draft, the assets, both refs and the publication. Each
+        # published file was read back as anyone would, and storage never saw a credential.
+        self.assertEqual({who for who, _, _ in self.fake.writes}, {"app"})
+        self.assertEqual(len([write for write in self.fake.writes if write[1] == "PUSH"]), 2)
+        downloads = [request for request in self.fake.requests if request[0] == "downloads"]
+        self.assertGreaterEqual(len(downloads), len(ASSET_NAMES))
+        self.assertEqual({authorization for *_, authorization in downloads}, {None})
+        web_downloads = [request for request in self.fake.requests if request[0] == "web" and "/releases/download/" in request[2]]
+        self.assertEqual({authorization for *_, authorization in web_downloads}, {None})
+        # The API was sent a bearer token only, and only to the API and upload hosts.
+        api = {authorization for server, *_, authorization in self.fake.requests if server in ("api", "uploads")}
+        self.assertLessEqual(api, {f"Bearer {APP_TOKEN}", f"Bearer {READ_TOKEN}", None})
 
     def test_later_versions_follow_the_highest_release_not_main(self) -> None:
         self.release("0.3.0")
         # main still states 0.0.0-development; the next release follows 0.3.0, the highest release tag.
-        self.fixture.passed(self.fixture.add_change("fix: something after 0.3.0"))
+        self.fixture.passed(self.fixture.merge("fix: something after 0.3.0", 40))
         refused = self.phase(self.fixture.clone("refused"), "plan", ok=False, RELEASE_VERSION="0.2.1")
         self.assertIn("does not follow 0.3.0", refused.stderr)
         committed = self.release("0.3.1")
         self.assertEqual(self.fixture.refs()["refs/tags/v0.3.1"], committed["commit"])
         self.assertEqual(json.loads(git(self.fixture.origin, "show", "v0.3.1:package.json"))["version"], "0.3.1")
-        self.fixture.passed(self.fixture.add_change("feat: a minor"))
+        self.fixture.passed(self.fixture.merge("feat: a minor", 41))
         self.release("0.4.0")
-        self.fixture.passed(self.fixture.add_change("feat: a major"))
+        self.fixture.passed(self.fixture.merge("feat: a major", 42))
         self.release("1.0.0", RELEASE_PRERELEASE="false")
         self.assertFalse(self.release_for("v1.0.0")["prerelease"])
+        # A release, not a pre-release, becomes GitHub's latest release.
+        self.assertEqual(self.fake.latest, self.release_for("v1.0.0")["id"])
         # Generated notes cover only what came since the previous release.
         body = self.release_for("v1.0.0")["body"]
-        self.assertIn("feat: a major", body)
+        self.assertIn("feat: a major (#42)", body)
         self.assertNotIn("feat: a minor", body)
         self.assertEqual(json.loads(git(self.fixture.origin, "show", "main:package.json"))["version"], versions.DEVELOPMENT_VERSION)
 
@@ -450,8 +365,8 @@ class ReleaseTest(unittest.TestCase):
         self.assertTrue((prepared / "build/release-prepared/release-state.json").is_file())
         self.assertTrue((prepared / "build/release-prepared/release.bundle").is_file())
         self.assertEqual(self.fixture.refs(), before)
-        self.assertEqual(self.gitea.writes, [])
-        self.assertEqual(self.gitea.releases, {})
+        self.assertEqual(self.fake.writes, [])
+        self.assertEqual(self.fake.releases, {})
         # The release commit exists only in the run's own checkout and bundle.
         self.assertNotEqual(run("git", "cat-file", "-e", committed["commit"], cwd=self.fixture.origin, check=False).returncode, 0)
         # A dry run may be rehearsed on another branch, where an actual release is refused.
@@ -459,7 +374,7 @@ class ReleaseTest(unittest.TestCase):
         self.phase(feature, "plan", RELEASE_DRY_RUN="true", GITHUB_REF="refs/heads/feature")
         refused = self.phase(feature, "plan", ok=False, GITHUB_REF="refs/heads/feature")
         self.assertIn("runs only on main", refused.stderr)
-        self.assertEqual(self.gitea.writes, [])
+        self.assertEqual(self.fake.writes, [])
 
     def test_existing_versions_and_malformed_requests_are_refused(self) -> None:
         checkout = self.fixture.clone("refused")
@@ -476,46 +391,103 @@ class ReleaseTest(unittest.TestCase):
             with self.subTest(version=version):
                 refused = self.phase(checkout, "plan", ok=False, RELEASE_VERSION=version)
                 self.assertIn(reason, refused.stderr)
-        self.assertEqual(self.gitea.writes, [])
+        self.assertEqual(self.fake.writes, [])
 
     def test_a_tag_and_release_made_by_hand_are_refused_not_adopted(self) -> None:
-        # What happened to 0.3.0: a published release, and its tag at main, whose files state no release.
+        # A published release, and its tag at main, whose files state no release.
         main = self.fixture.main()
         git(self.fixture.origin, "tag", "v0.3.0", main)
-        self.gitea.add_release(tag_name="v0.3.0", name="Signage v0.3.0 — by hand", draft=False)
+        self.fake.add_release("v0.3.0", name="Signage v0.3.0 by hand", draft=False)
         before = self.fixture.refs()
         refused = self.phase(self.fixture.clone("refused"), "plan", ok=False)
         self.assertIn("Tag v0.3.0 already exists and no release/v0.3.0 branch records it", refused.stderr)
         self.assertIn("A tag or release made by hand", refused.stderr)
         self.assertEqual(self.fixture.refs(), before)
-        self.assertEqual(self.gitea.writes, [])
+        self.assertEqual(self.fake.writes, [])
 
         # The documented recovery: the maintainer removes both, keeping the notes as a draft. The
-        # workflow then releases 0.3.0 with those notes, at a commit that states 0.3.0.
-        del self.gitea.releases[self.release_for("v0.3.0")["id"]]
+        # workflow then releases 0.3.0 with those notes, at a commit that states 0.3.0. `prepare`
+        # cannot see the draft; `record` finds it with the App's token and keeps its notes.
+        del self.fake.releases[self.release_for("v0.3.0")["id"]]
         git(self.fixture.origin, "tag", "-d", "v0.3.0")
-        hand = self.gitea.add_release(tag_name="v0.3.0", name="Signage v0.3.0 — by hand", body="Notes written by hand.")
+        hand = self.fake.add_release("v0.3.0", name="Signage v0.3.0 by hand", body="Notes written by hand.")
         committed = self.release("0.3.0")
         self.assertEqual(self.fixture.refs()["refs/tags/v0.3.0"], committed["commit"])
         release = self.release_for("v0.3.0")
         self.assertEqual(release["id"], hand["id"])
         self.assertEqual(release["body"], "Notes written by hand.")
-        self.assertEqual(release["name"], "Signage v0.3.0 — by hand")
+        self.assertEqual(release["name"], "Signage v0.3.0 by hand")
+        self.assertEqual(len(self.fake.releases), 1)
 
-    def test_only_a_listed_maintainer_on_a_passed_main_tip_may_release(self) -> None:
+    def test_only_listed_maintainers_on_a_passed_main_tip_may_release(self) -> None:
         checkout = self.fixture.clone("refused")
         refused = self.phase(checkout, "plan", ok=False, RELEASE_ACTOR="someone-else")
-        self.assertIn("is not listed in .github/release-maintainers.txt", refused.stderr)
+        self.assertIn('"someone-else" is not listed in .github/release-maintainers.txt', refused.stderr)
+        # A writer who re-runs a maintainer's run is refused too.
+        refused = self.phase(checkout, "plan", ok=False, RELEASE_TRIGGERING_ACTOR="a-writer")
+        self.assertIn('triggered by "a-writer", who is not listed', refused.stderr)
+        refused = self.phase(checkout, "actors", ok=False, RELEASE_TRIGGERING_ACTOR="a-writer")
+        self.assertIn('triggered by "a-writer", who is not listed', refused.stderr)
+        refused = self.phase(checkout, "actors", ok=False, RELEASE_TRIGGERING_ACTOR="")
+        self.assertIn("triggered this attempt is unknown", refused.stderr)
+        self.phase(checkout, "actors")
 
-        self.fixture.passed(self.fixture.main(), status="failure")
+        self.fixture.passed(self.fixture.main(), "failure")
         refused = self.phase(checkout, "plan", ok=False)
         self.assertIn("CI has not passed", refused.stderr)
 
         # main moved after the run started: release main's current tip, never an older checkout.
-        self.fixture.passed(self.fixture.add_change("feat: landed meanwhile"))
+        self.fixture.passed(self.fixture.merge("feat: landed meanwhile", 50))
         refused = self.phase(checkout, "plan", ok=False)
         self.assertIn("Run the release again so it releases main's current tip", refused.stderr)
-        self.assertEqual(self.gitea.writes, [])
+        self.assertEqual(self.fake.writes, [])
+
+    def test_a_writer_re_running_record_or_finalize_is_refused_before_anything_is_written(self) -> None:
+        prepared, _ = self.prepare("0.3.0")
+        publish = self.handed_on(prepared)
+        for phase in ("record", "finalize"):
+            refused = self.phase(publish, phase, ok=False, RELEASE_TRIGGERING_ACTOR="a-writer")
+            self.assertIn('triggered by "a-writer", who is not listed', refused.stderr)
+        self.assertEqual(self.fake.writes, [])
+        self.assertNotIn("refs/heads/release/v0.3.0", self.fixture.refs())
+
+    def test_ci_counts_only_the_github_actions_runs_of_ci_yml(self) -> None:
+        main = self.fixture.merge("feat: checked elsewhere", 60)
+        checkout = self.fixture.clone("refused")
+        cases = {
+            "another app's checks of the same names": {"app": 99},
+            "another workflow's run": {"path": ".github/workflows/other.yml"},
+            "a pull request run, not main's push run": {"event": "pull_request", "branch": "change-60"},
+            "a run still in progress": {"status": "in_progress"},
+        }
+        for case, fields in cases.items():
+            with self.subTest(case=case):
+                self.fixture.passed(main, **fields)
+                refused = self.phase(checkout, "plan", ok=False)
+                self.assertIn(f"CI has not passed on {main[:8]}", refused.stderr)
+        self.fixture.passed(main)
+        planned = self.phase(checkout, "plan")
+        self.assertIn(f"CI passed: main's push run on {main[:8]}.", planned.stdout)
+        record = json.loads((checkout / "build/release-prepared/release-plan.json").read_text())["ciRecord"]
+        self.assertEqual(record["kind"], "push")
+        self.assertEqual(sorted(check["name"] for check in record["checks"]), sorted(CONTEXTS))
+        self.assertEqual(self.fake.writes, [])
+
+    def test_a_merged_pull_requests_own_run_counts_for_identical_files(self) -> None:
+        # The merge commit's files are exactly the pull request's head's, which CI ran.
+        head = self.fixture.main()
+        git(self.fixture.seed, "commit", "--quiet", "--allow-empty", "-m", "Merge pull request #61 from ZayinSoftware/x\n\nfeat: same files")
+        git(self.fixture.seed, "push", "--quiet", str(self.fixture.origin), "main")
+        merged = self.fixture.main()
+        self.fake.pulls[merged] = [{"number": 61, "merged_at": "2026-12-08T00:00:00Z", "merge_commit_sha": merged,
+                                    "base": {"ref": "main"}, "head": {"sha": head}}]
+        self.fixture.passed(head, event="pull_request", branch="x")
+        planned = self.phase(self.fixture.clone("prepare"), "plan")
+        self.assertIn(f"pull request #61's own run on {head[:8]}", planned.stdout)
+        # A failed push run on the same files is never overridden.
+        self.fixture.passed(merged, "failure")
+        refused = self.phase(self.fixture.clone("refused"), "plan", ok=False)
+        self.assertIn("CI has not passed", refused.stderr)
 
     def test_the_version_check_runs_against_the_release_commit(self) -> None:
         # The consistency check is the release commit's: main's own development checkout fails it.
@@ -558,78 +530,88 @@ class ReleaseTest(unittest.TestCase):
                 build(out)
                 self.phase(checkout, "seal", str(out), ok=False)
                 self.assertFalse((checkout / "build/release-prepared/release-state.json").exists())
-        # With nothing sealed, the publish job has nothing to record.
-        publish = self.fixture.clone("publish")
-        shutil.copytree(checkout / "build/release-prepared", publish / "build/release-prepared")
+        # With nothing sealed, the later jobs have nothing to record.
+        publish = self.handed_on(checkout)
         self.phase(publish, "record", ok=False)
         self.phase(publish, "finalize", ok=False)
-        self.assertEqual(self.gitea.writes, [])
+        self.assertEqual(self.fake.writes, [])
         self.assertNotIn("refs/heads/release/v0.3.0", self.fixture.refs())
 
     def test_an_artifact_changed_after_the_gate_is_refused(self) -> None:
         prepared, _ = self.prepare("0.3.0")
         asset = next((prepared / "build/release-prepared/assets").glob("*.tar.gz"))
         asset.write_bytes(asset.read_bytes() + b"tampered")
-        publish = self.fixture.clone("publish")
-        shutil.copytree(prepared / "build/release-prepared", publish / "build/release-prepared")
-        refused = self.phase(publish, "record", ok=False)
+        refused = self.phase(self.handed_on(prepared), "record", ok=False)
         self.assertIn("is not the file the gate sealed", refused.stderr)
-        self.assertEqual(self.gitea.writes, [])
+        self.assertEqual(self.fake.writes, [])
 
     def test_an_interrupted_release_finishes_when_run_again(self) -> None:
-        # Interrupted after `record`: the branch and a draft with half its assets exist, no tag.
+        # Interrupted after `record`: the branch, the tag and a draft with half its assets exist.
         prepared, first = self.prepare("0.3.0")
         self.publish(prepared, finalize=False)
         draft = self.release_for("v0.3.0")
         self.assertTrue(draft["draft"])
-        for name in list(draft["assetNames"])[3:]:
-            self.gitea.drop_asset(draft, name)
-        self.assertNotIn("refs/tags/v0.3.0", self.fixture.refs())
+        self.assertEqual(self.fixture.refs()["refs/tags/v0.3.0"], first["commit"])
+        for name in self.fake.asset_names(draft)[3:]:
+            self.fake.drop_asset(draft, name)
 
         # main moved on meanwhile; the rerun still finishes the recorded commit, not a new one.
-        self.fixture.passed(self.fixture.add_change("feat: landed meanwhile"))
-        uploads = len([write for write in self.gitea.writes if write[1].endswith("/assets")])
+        self.fixture.passed(self.fixture.merge("feat: landed meanwhile", 70))
+        uploads = len([write for write in self.fake.writes if write[2].endswith(tuple(ASSET_NAMES)) or "/assets?name=" in write[2]])
         second, committed = self.prepare("0.3.0")
         self.assertEqual(json.loads((second / "build/release-prepared/release-plan.json").read_text())["mode"], "resume")
         self.assertEqual(committed["commit"], first["commit"])
         self.assertFalse(committed["created"])
         self.publish(second)
-        self.assertEqual(len([write for write in self.gitea.writes if write[1].endswith("/assets")]) - uploads, 3)
+        self.assertEqual(len([write for write in self.fake.writes if "/assets?name=" in write[2]]) - uploads, 3)
         self.assertEqual(self.fixture.refs()["refs/tags/v0.3.0"], first["commit"])
         self.assertFalse(self.release_for("v0.3.0")["draft"])
-        self.assertEqual(len(self.gitea.releases), 1)
+        self.assertEqual(len(self.fake.releases), 1)
 
         # Once released, it is never released again.
         refused = self.phase(self.fixture.clone("again"), "plan", ok=False)
         self.assertIn("already released", refused.stderr)
 
-    def test_interrupted_after_tagging_finishes_publishing(self) -> None:
+    def test_interrupted_between_the_branch_and_the_tag_finishes(self) -> None:
         prepared, committed = self.prepare("0.3.0")
         self.publish(prepared, finalize=False)
-        git(self.fixture.origin, "tag", "v0.3.0", committed["commit"])  # the tag pushed, then the run died
+        self.fake.git("update-ref", "-d", "refs/tags/v0.3.0")  # the branch pushed, then the run died
         again, resumed = self.prepare("0.3.0")
         self.assertEqual(resumed["commit"], committed["commit"])
+        # `finalize` alone never makes a missing tag: only `record` does.
+        refused = self.phase(self.handed_on(again), "finalize", ok=False)
+        self.assertIn("refs/tags/v0.3.0 does not exist", refused.stderr)
         self.publish(again)
+        self.assertEqual(self.fixture.refs()["refs/tags/v0.3.0"], committed["commit"])
         self.assertFalse(self.release_for("v0.3.0")["draft"])
 
     def test_an_asset_with_other_bytes_is_never_replaced(self) -> None:
         prepared, _ = self.prepare("0.3.0")
         self.publish(prepared, finalize=False)
         draft = self.release_for("v0.3.0")
-        name = draft["assetNames"][0]
-        self.gitea.drop_asset(draft, name)
-        self.gitea.put_asset(draft, name, b"other bytes")
+        name = self.fake.asset_names(draft)[0]
+        self.fake.drop_asset(draft, name)
+        self.fake.put_asset(draft, name, b"other bytes")
         again, _ = self.prepare("0.3.0")
-        publish = self.fixture.clone("publish")
-        shutil.copytree(again / "build/release-prepared", publish / "build/release-prepared")
+        publish = self.handed_on(again)
         refused = self.phase(publish, "record", ok=False)
         self.assertIn("It is not replaced", refused.stderr)
-        self.assertEqual(self.gitea.blobs[f"{draft['id']}/{name}"], b"other bytes")
-        self.assertNotIn("refs/tags/v0.3.0", self.fixture.refs())
+        refused = self.phase(publish, "finalize", ok=False)
+        self.assertIn("It is not replaced", refused.stderr)
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
         # The documented recovery: delete that file from the draft, and run again.
-        self.gitea.drop_asset(draft, name)
-        self.publish(publish.parent / "prepare")
+        self.fake.drop_asset(draft, name)
+        self.publish(again)
         self.assertFalse(self.release_for("v0.3.0")["draft"])
+
+    def test_a_file_nobody_built_on_the_draft_stops_the_release(self) -> None:
+        prepared, _ = self.prepare("0.3.0")
+        self.publish(prepared, finalize=False)
+        draft = self.release_for("v0.3.0")
+        self.fake.put_asset(draft, "extra.txt", b"not built here")
+        refused = self.phase(self.handed_on(prepared), "finalize", ok=False)
+        self.assertIn("files this release did not build: ['extra.txt']", refused.stderr)
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
 
     def test_a_release_branch_that_is_not_a_release_commit_is_refused(self) -> None:
         # Someone else's commit on release/v0.3.0: its tree is not main plus the version edit.
@@ -643,27 +625,82 @@ class ReleaseTest(unittest.TestCase):
         git(seed, "push", "--quiet", str(self.fixture.origin), "other:refs/heads/release/v0.3.0")
         refused = self.phase(self.fixture.clone("refused"), "plan", ok=False)
         self.assertIn("is not exactly its parent with the version edit applied", refused.stderr)
-        self.assertEqual(self.gitea.writes, [])
+        self.assertEqual(self.fake.writes, [])
 
     def test_a_release_published_by_hand_meanwhile_is_never_written_to(self) -> None:
         prepared, _ = self.prepare("0.3.0")
-        self.gitea.add_release(tag_name="v0.3.0", name="by hand", draft=False)
-        publish = self.fixture.clone("publish")
-        shutil.copytree(prepared / "build/release-prepared", publish / "build/release-prepared")
-        refused = self.phase(publish, "record", ok=False)
-        self.assertIn("is already published", refused.stderr)
-        self.assertEqual([write for write in self.gitea.writes if write[0] != "GET"], [])
-        # The pushed branch alone is reversible; a later plan names the release made by hand.
-        refused = self.phase(self.fixture.clone("again"), "plan", ok=False)
-        self.assertIn("published by hand", refused.stderr)
+        self.fake.add_release("v0.3.0", name="by hand", draft=False)
+        refused = self.phase(self.handed_on(prepared), "record", ok=False)
+        self.assertIn("A published release for v0.3.0 already exists", refused.stderr)
+        self.assertEqual(self.fake.writes, [])
+        self.assertNotIn("refs/heads/release/v0.3.0", self.fixture.refs())
+
+    def test_a_main_that_moved_since_prepare_is_released_again_not_recorded(self) -> None:
+        prepared, _ = self.prepare("0.3.0")
+        self.fixture.passed(self.fixture.merge("feat: landed while the run waited for approval", 80))
+        refused = self.phase(self.handed_on(prepared), "record", ok=False)
+        self.assertIn("main has moved to", refused.stderr)
+        self.assertEqual(self.fake.writes, [])
 
     def test_the_release_needs_a_credential_to_write(self) -> None:
         prepared, _ = self.prepare("0.3.0")
-        publish = self.fixture.clone("publish")
-        shutil.copytree(prepared / "build/release-prepared", publish / "build/release-prepared")
-        refused = self.phase(publish, "record", ok=False, RELEASE_TOKEN="")
+        refused = self.phase(self.handed_on(prepared), "record", ok=False, RELEASE_TOKEN="")
         self.assertIn("needs a credential", refused.stderr)
 
+    # ---- the release App and the rulesets (ADR 0016 decision 1) ------------------------------------
+
+    def test_only_the_release_app_creates_release_branches_and_tags(self) -> None:
+        prepared, committed = self.prepare("0.3.0")
+        publish = self.handed_on(prepared)
+        # A token with Write that is not the App's: the pre-flight refuses before anything is written.
+        refused = self.phase(publish, "record", ok=False, RELEASE_TOKEN=WRITE_TOKEN)
+        self.assertIn('Ruleset "Release branches: created by the release App" restricts creating refs/heads/release/v0.3.0', refused.stderr)
+        self.assertIn("this credential cannot bypass it", refused.stderr)
+        self.assertEqual(self.fake.writes, [])
+        # And GitHub itself refuses such a push, whatever a run believed.
+        pushed = run("git", "-c", f"http.extraheader=Authorization: Basic {_basic(WRITE_TOKEN)}", "push", "--quiet",
+                     f"{self.fake.origin('web')}/Zayin/Signage.git", f"{self.fixture.main()}:refs/tags/v0.3.0",
+                     cwd=publish, check=False)
+        self.assertNotEqual(pushed.returncode, 0)
+        self.assertIn("GH013", pushed.stderr)
+        self.assertNotIn("refs/tags/v0.3.0", self.fixture.refs())
+        # With the App's token it records and publishes.
+        self.publish(prepared)
+        self.assertEqual(self.fixture.refs()["refs/tags/v0.3.0"], committed["commit"])
+        # Nobody, the App included, moves a release tag.
+        moved = run("git", "-c", f"http.extraheader=Authorization: Basic {_basic(APP_TOKEN)}", "push", "--quiet", "--force",
+                    f"{self.fake.origin('web')}/Zayin/Signage.git", f"{self.fixture.main()}:refs/tags/v0.3.0",
+                    cwd=publish, check=False)
+        self.assertNotEqual(moved.returncode, 0)
+        self.assertEqual(self.fixture.refs()["refs/tags/v0.3.0"], committed["commit"])
+
+    def test_a_ruleset_the_app_cannot_bypass_stops_record_before_any_write(self) -> None:
+        tags = next(ruleset for ruleset in self.fake.rulesets if ruleset["name"].startswith("Release tags: created"))
+        tags["bypass_actors"] = []
+        # `prepare`'s read-only credential cannot see the bypass list: a warning, which `record` settles.
+        checkout = self.fixture.clone("prepare")
+        planned = self.phase(checkout, "plan")
+        self.assertIn("warning: Ruleset", planned.stdout)
+        prepared, _ = self.prepare("0.3.0")
+        refused = self.phase(self.handed_on(prepared), "record", ok=False)
+        self.assertIn('restricts creating refs/tags/v0.3.0, and this credential cannot bypass it', refused.stderr)
+        self.assertEqual(self.fake.writes, [])
+
+    def test_a_release_that_does_not_become_immutable_is_not_finished(self) -> None:
+        self.fake.immutable_releases = False
+        prepared, _ = self.prepare("0.3.0")
+        publish = self.publish(prepared, finalize=False)
+        refused = self.phase(publish, "finalize", ok=False)
+        self.assertIn("Release v0.3.0 is not immutable.", refused.stderr)
+        self.assertFalse((publish / "build/release-prepared/release-report.json").exists())
+
+    def test_two_drafts_for_the_version_are_refused(self) -> None:
+        prepared, _ = self.prepare("0.3.0")
+        self.fake.add_release("v0.3.0", body="one")
+        self.fake.add_release("v0.3.0", body="two")
+        refused = self.phase(self.handed_on(prepared), "record", ok=False)
+        self.assertIn("2 draft releases name v0.3.0", refused.stderr)
+        self.assertNotIn("refs/heads/release/v0.3.0", self.fixture.refs())
 
     # ---- versions come from releases, not main (ADR 0010) -------------------------------------------
 
@@ -678,25 +715,142 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(self.fixture.main(), main)
         self.assertEqual(json.loads(git(self.fixture.origin, "show", "main:package.json"))["version"],
                          versions.DEVELOPMENT_VERSION)
-        self.assertFalse(any("/pulls" in path for _, path in self.gitea.writes))
+        self.assertFalse(any("/pulls" in path for _, _, path in self.fake.writes))
         branches = sorted(ref for ref in self.fixture.refs() if ref.startswith("refs/heads/"))
         self.assertEqual(branches, ["refs/heads/main", "refs/heads/release/v0.3.0", "refs/heads/release/v0.3.1",
                                     "refs/heads/release/v0.4.0"])
 
     def test_a_main_that_states_a_release_version_is_refused(self) -> None:
         versions.apply(self.fixture.seed, "0.3.0")
-        git(self.fixture.seed, "commit", "--quiet", "-am", "Merge pull request 'Set 0.3.0' (#50) from x into main")
+        git(self.fixture.seed, "commit", "--quiet", "-am", "Merge pull request #50 from x/y\n\nSet 0.3.0")
         git(self.fixture.seed, "push", "--quiet", str(self.fixture.origin), "main")
         self.fixture.passed(self.fixture.main())
         refused = self.phase(self.fixture.clone("refused"), "plan", ok=False)
         self.assertIn("main states '0.3.0' in package.json, not 0.0.0-development", refused.stderr)
-        self.assertEqual(self.gitea.writes, [])
+        self.assertEqual(self.fake.writes, [])
 
     def test_the_latest_release_is_read_from_published_releases_as_well_as_tags(self) -> None:
         # A published release the tags of this clone do not show is still a released version.
-        self.gitea.add_release(tag_name="v0.3.0", name="Signage v0.3.0", draft=False)
+        self.fake.add_release("v0.3.0", name="Signage v0.3.0", draft=False)
         refused = self.phase(self.fixture.clone("refused"), "plan", ok=False, RELEASE_VERSION="0.2.1")
         self.assertIn("does not follow 0.3.0", refused.stderr)
+
+
+def _basic(token: str) -> str:
+    import base64
+    return base64.b64encode(f"x-access-token:{token}".encode()).decode()
+
+
+# ---------------------------------------------------------------------------------------------------
+# The GitHub client's own rules (Ekklesia's release-github.ts, which it mirrors)
+# ---------------------------------------------------------------------------------------------------
+
+
+class GitHubClientTest(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.fake = FakeGitHub(Path(temporary.name), contexts=CONTEXTS)
+        self.addCleanup(self.fake.close)
+        self.client = release_github.GitHub("Zayin/Signage", self.fake.origin("api"), self.fake.origin("uploads"),
+                                            self.fake.origin("web"), APP_TOKEN)
+
+    def test_the_credential_goes_only_to_the_api_and_upload_hosts(self) -> None:
+        release = self.fake.add_release("v0.3.0")
+        uploaded = release_github.upload_asset(self.client, release["id"], "a.txt", b"bytes")
+        self.assertEqual(release_github.asset_bytes(self.client, uploaded["id"]), b"bytes")
+        seen = {server: {auth for name, _, _, auth in self.fake.requests if name == server} for server in ("api", "uploads", "downloads")}
+        self.assertEqual(seen["api"], {f"Bearer {APP_TOKEN}"})
+        self.assertEqual(seen["uploads"], {f"Bearer {APP_TOKEN}"})
+        self.assertEqual(seen["downloads"], {None})
+        # Once a read leaves its origin it carries no credential for the rest of the way, even to
+        # another of GitHub's own hosts.
+        self.fake.intercept = lambda server, method, path: (302, {"Location": f"{self.fake.origin('uploads')}/moved"}, b"") \
+            if server == "api" and path.endswith("/releases") else None
+        with self.assertRaises(release_github.ServerError):
+            release_github.list_releases(self.client)
+        self.assertEqual([auth for _, _, path, auth in self.fake.requests if path == "/moved"], [None])
+
+    def test_a_write_never_follows_a_redirect(self) -> None:
+        self.fake.intercept = lambda server, method, path: (307, {"Location": f"{self.fake.origin('api')}/elsewhere"}, b"") \
+            if method == "POST" else None
+        with self.assertRaises(release_github.ServerError) as raised:
+            release_github.api(self.client, "POST", "/releases", {"tag_name": "v0.3.0"})
+        self.assertIn("a write never follows a redirect", str(raised.exception))
+        self.assertFalse(any(path == "/elsewhere" for *_, path, _ in self.fake.requests))
+
+    def test_a_read_follows_only_approved_redirects(self) -> None:
+        cases = {
+            "another host": ("https://elsewhere.invalid/x", "not an approved download origin"),
+            "a download origin over HTTP": ("http://objects.githubusercontent.com/x", "not an approved download origin"),
+        }
+        for case, (location, reason) in cases.items():
+            with self.subTest(case=case):
+                self.fake.intercept = lambda server, method, path, location=location: (302, {"Location": location}, b"")
+                with self.assertRaises(release_github.ServerError) as raised:
+                    release_github.api(self.client, "GET", "/releases")
+                self.assertIn(reason, str(raised.exception))
+        self.assertIsNone(release_github.redirect_problem("https://api.github.com/x", "https://objects.githubusercontent.com/y"))
+        self.assertIsNotNone(release_github.redirect_problem("https://api.github.com/x", "http://127.0.0.1:1/y"))
+        self.fake.intercept = lambda server, method, path: (302, {"Location": f"{self.fake.origin('api')}{path}"}, b"")
+        with self.assertRaises(release_github.ServerError) as raised:
+            release_github.api(self.client, "GET", "/releases")
+        self.assertIn("redirected too often", str(raised.exception))
+
+    def test_errors_name_the_request_never_the_credential_or_the_body(self) -> None:
+        self.fake.intercept = lambda server, method, path: (500, {}, f"secret {APP_TOKEN}".encode())
+        with self.assertRaises(release_github.ServerError) as raised:
+            release_github.api(self.client, "GET", "/releases")
+        self.assertEqual(str(raised.exception), "GET /repos/Zayin/Signage/releases failed with HTTP 500.")
+        self.assertNotIn(APP_TOKEN, repr(self.client))
+
+    def test_listings_follow_every_page_and_stop_at_the_limit(self) -> None:
+        self.fake.page_size = 2
+        for index in range(5):
+            self.fake.add_release(f"v0.0.{index}", draft=False)
+        self.assertEqual(len(release_github.list_releases(self.client)), 5)
+        self.fake.page_size = 1
+        with unittest.mock.patch.object(release_github, "MAX_PAGES", 3):
+            with self.assertRaises(release_github.ServerError) as raised:
+                release_github.list_releases(self.client)
+        self.assertIn("more pages than can be read", str(raised.exception))
+
+    def test_ruleset_patterns_follow_github(self) -> None:
+        match = release_github.ref_pattern_matches
+        self.assertTrue(match("refs/heads/release/v*", "refs/heads/release/v0.3.0"))
+        self.assertFalse(match("refs/heads/release/v*", "refs/heads/release/v0.3.0/x"))
+        self.assertTrue(match("refs/heads/release/**", "refs/heads/release/v0.3.0/x"))
+        self.assertTrue(match("refs/tags/v?.?.?", "refs/tags/v0.3.0"))
+        self.assertFalse(match("refs/tags/v?.?.?", "refs/tags/v0.30.0"))
+        self.assertTrue(match("~ALL", "refs/tags/anything"))
+        self.assertTrue(match("~DEFAULT_BRANCH", "refs/heads/main"))
+        self.assertFalse(match("~DEFAULT_BRANCH", "refs/heads/release/v0.3.0"))
+        self.assertFalse(match("refs/tags/v1.0", "refs/tags/v1x0"))
+
+    def test_the_rulesets_say_whether_the_app_may_create_release_refs(self) -> None:
+        refs = ["refs/heads/release/v0.3.0", "refs/tags/v0.3.0"]
+        self.assertEqual(release_github.ruleset_verdict(self.client, refs, self_app=True, app_id=APP_ID), ([], []))
+        writer = release_github.GitHub(*self.client_fields(), WRITE_TOKEN)
+        problems, _ = release_github.ruleset_verdict(writer, refs, self_app=True, app_id=APP_ID)
+        self.assertEqual(len(problems), 2)
+        reader = release_github.GitHub(*self.client_fields(), READ_TOKEN)
+        problems, warnings = release_github.ruleset_verdict(reader, refs, self_app=False, app_id=APP_ID)
+        self.assertEqual((problems, len(warnings)), ([], 2))
+        # A ruleset that is only evaluated, or whose required checks spare a new ref, stops nothing.
+        for ruleset in self.fake.rulesets:
+            if ruleset["name"].startswith("Release tags: created"):
+                ruleset["enforcement"] = "evaluate"
+            if ruleset["name"].startswith("Release branches: created"):
+                ruleset["rules"] = [{"type": "required_status_checks", "parameters": {"do_not_enforce_on_create": True}}]
+        self.assertEqual(release_github.ruleset_verdict(writer, refs, self_app=True, app_id=APP_ID), ([], []))
+
+    def client_fields(self) -> tuple[str, str, str, str]:
+        return ("Zayin/Signage", self.fake.origin("api"), self.fake.origin("uploads"), self.fake.origin("web"))
+
+    def test_an_anonymous_download_must_start_on_this_github(self) -> None:
+        with self.assertRaises(release_github.ServerError) as raised:
+            release_github.anonymous_bytes(self.client, "https://elsewhere.invalid/file")
+        self.assertIn("is not a download from this GitHub", str(raised.exception))
 
 
 class VersionTest(unittest.TestCase):

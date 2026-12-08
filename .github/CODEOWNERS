@@ -14,6 +14,7 @@
 /.github/workflows/release.yml @jpeet1218
 /.github/release-maintainers.txt @jpeet1218
 /ci/release.py @jpeet1218
+/ci/release_github.py @jpeet1218
 /ci/release_version.py @jpeet1218
 /ci/release-assets.py @jpeet1218
 /ci/package.sh @jpeet1218

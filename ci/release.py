@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
 """One Signage release, as a handful of idempotent phases the `Release Signage` workflow runs in order.
 
-Modelled on Ekklesia's `scripts/release.ts` (platform ADR 0070), for Signage's own repository, version,
-and artifacts. Every phase decides what to do from what already exists, never from what a previous run
-intended, so a failed or interrupted release is finished by running it again with the same version.
+Modelled on Ekklesia's `scripts/release.ts` (platform ADR 0070, ADR 0108), for Signage's own
+repository, version, and artifacts (ADR 0016). Every phase decides what to do from what already
+exists, never from what a previous run intended, so a failed or interrupted release is finished by
+running it again with the same version.
 
+  actors    Who started the run and who triggered this attempt must both be listed maintainers. Every
+            job that is handed a credential checks this first.
   plan      Read-only. Authorizes the caller, validates the version, reads every tag, release, branch,
-            and CI status it depends on, and decides `fresh` or `resume`.
+            CI check and ruleset it depends on, and decides `fresh` or `resume`.
   commit    Builds (or, on resume, re-verifies) the release commit: main's tip with only the version
             edit applied (`ci/release_version.py`). Nothing is pushed. Writes a bundle holding it.
   check     Run in a checkout of the release commit: every versioned file states the version.
   seal      Checks the release bundle the gate built from that commit (six files, the package naming
             the version and that commit, its manifest exactly the commit's), and writes the state.
-  record    Privileged. Re-verifies the commit, pushes it as `release/v<version>`, and prepares a DRAFT
-            Gitea release holding every asset. Everything here is reversible.
-  finalize  Privileged. Tags the verified commit, publishes the release, and verifies the branch, the
-            tag, the release, and every asset (read back anonymously). Success only when all hold.
+  record    The release App's token. Re-verifies everything, then prepares a DRAFT GitHub release and
+            pushes `release/v<version>` and the tag `v<version>` at the release commit, and attaches
+            every asset, reading each back.
+  finalize  The release App's token. Verifies the branch, the tag and the draft again, publishes the
+            release, and reads it back anonymously until GitHub reports it published and immutable
+            with every asset's exact bytes.
 
 The release commit is never written to `main` (it is protected): it lives on `release/v<version>` and
 under the tag. `main` states `0.0.0-development` and nothing follows a release (ADR 0010): released
@@ -36,14 +41,12 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import urllib.error
-import urllib.parse
-import urllib.request
-import uuid
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import release_github as github  # noqa: E402
 import release_version as versions  # noqa: E402
 
 _assets_spec = importlib.util.spec_from_file_location(
@@ -67,6 +70,9 @@ RELEASE_AUTHOR = {
     "GIT_COMMITTER_NAME": "Signage release workflow",
     "GIT_COMMITTER_EMAIL": "release@signage.invalid",
 }
+GITHUB_SERVER = "https://github.com"
+GITHUB_API = "https://api.github.com"
+GITHUB_UPLOADS = "https://uploads.github.com"
 
 
 class Refused(Exception):
@@ -81,20 +87,62 @@ class Refused(Exception):
 class Environment:
     server: str
     repository: str
-    token: str | None
+    api_url: str
+    uploads_url: str
+    token: str | None = field(repr=False)
     workdir: Path
-    # Where Git talks to instead of `<server>/<repository>.git`: the offline tests' bare repository.
-    remote: str
+
+    @property
+    def remote(self) -> str:
+        return f"{self.server}/{self.repository}.git"
+
+    @property
+    def github(self) -> github.GitHub:
+        return github.GitHub(self.repository, self.api_url, self.uploads_url, self.server, self.token)
 
     @staticmethod
     def from_process() -> "Environment":
         server = os.environ.get("GITHUB_SERVER_URL", "").strip().rstrip("/")
         repository = os.environ.get("GITHUB_REPOSITORY", "").strip()
-        if not server or not repository:
-            raise Refused(["GITHUB_SERVER_URL and GITHUB_REPOSITORY must be set."])
+        api_url = (os.environ.get("GITHUB_API_URL", "").strip().rstrip("/")
+                   or (GITHUB_API if server == GITHUB_SERVER else ""))
+        uploads_url = (os.environ.get("RELEASE_UPLOADS_URL", "").strip().rstrip("/")
+                       or (GITHUB_UPLOADS if api_url == GITHUB_API else ""))
+        if not server or not api_url or not uploads_url or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+            raise Refused(["GITHUB_SERVER_URL, GITHUB_REPOSITORY and GITHUB_API_URL (or github.com) must be set."])
         token = os.environ.get("RELEASE_TOKEN", "").strip() or None
-        remote = os.environ.get("RELEASE_GIT_REMOTE", "").strip() or f"{server}/{repository}.git"
-        return Environment(server, repository, token, Path.cwd(), remote)
+        return Environment(server, repository, api_url, uploads_url, token, Path.cwd())
+
+
+@dataclass(frozen=True)
+class Actors:
+    actor: str
+    triggering: str
+
+    @staticmethod
+    def from_process() -> "Actors":
+        return Actors(os.environ.get("RELEASE_ACTOR", "").strip(),
+                      os.environ.get("RELEASE_TRIGGERING_ACTOR", "").strip())
+
+
+@dataclass(frozen=True)
+class Settle:
+    """How often, and how far apart, to read GitHub again before a result counts."""
+    attempts: int
+    interval: float
+
+    @staticmethod
+    def from_process(attempts: int, interval_ms: int) -> "Settle":
+        def number(name: str, fallback: int, least: int) -> int:
+            value = os.environ.get(name, "").strip()
+            return max(least, int(value)) if value.isdigit() else fallback
+        return Settle(number("RELEASE_SETTLE_ATTEMPTS", attempts, 1),
+                      number("RELEASE_SETTLE_INTERVAL_MS", interval_ms, 0) / 1000)
+
+
+def app_id_from_process() -> int | None:
+    value = os.environ.get("RELEASE_APP_ID", "").strip()
+    return int(value) if re.fullmatch(r"[1-9][0-9]{0,15}", value) else None
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -104,16 +152,19 @@ class Environment:
 
 def git(env: Environment, *args: str, authenticated: bool = False, extra: dict[str, str] | None = None,
         cwd: Path | None = None, stdin: str | None = None) -> str:
+    """`git`, with the credential in the environment and never in an argument or a file."""
     environment = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(extra or {})}
+    # Git never follows a redirect: a push, and the credential with it, goes only to the URL named.
+    config = [("http.followRedirects", "false")]
     header = None
     if authenticated and env.token:
-        # actions/checkout's own scheme: HTTP basic with the token as the password.
+        # actions/checkout's own scheme: HTTP basic with the token as the password, for this host only.
         header = base64.b64encode(f"x-access-token:{env.token}".encode()).decode()
-        environment.update({
-            "GIT_CONFIG_COUNT": "1",
-            "GIT_CONFIG_KEY_0": f"http.{env.server}/.extraheader",
-            "GIT_CONFIG_VALUE_0": f"Authorization: Basic {header}",
-        })
+        config.append((f"http.{env.server}/.extraheader", f"Authorization: Basic {header}"))
+    environment["GIT_CONFIG_COUNT"] = str(len(config))
+    for index, (key, value) in enumerate(config):
+        environment[f"GIT_CONFIG_KEY_{index}"] = key
+        environment[f"GIT_CONFIG_VALUE_{index}"] = value
     result = subprocess.run(["git", *args], cwd=cwd or env.workdir, env=environment, input=stdin,
                             capture_output=True, text=True)
     if result.returncode != 0:
@@ -139,54 +190,12 @@ def remote_refs(env: Environment, *patterns: str) -> dict[str, str]:
     return refs
 
 
-def request(env: Environment, method: str, url: str, *, body: bytes | None = None,
-            headers: dict[str, str] | None = None, anonymous: bool = False,
-            accept_404: bool = False) -> bytes | None:
-    request_headers = {"Accept": "application/json", "User-Agent": "signage-release", **(headers or {})}
-    if env.token and not anonymous:
-        request_headers["Authorization"] = f"token {env.token}"
-    try:
-        with urllib.request.urlopen(urllib.request.Request(url, data=body, method=method,
-                                                           headers=request_headers), timeout=120) as response:
-            return response.read()
-    except urllib.error.HTTPError as error:
-        if accept_404 and error.code == 404:
-            return None
-        raise RuntimeError(f"{method} {urllib.parse.urlsplit(url).path} answered HTTP {error.code}.") from None
-    except urllib.error.URLError:
-        raise RuntimeError(f"{method} {urllib.parse.urlsplit(url).path} could not reach the server.") from None
-
-
-def api(env: Environment, method: str, route: str, payload: object | None = None, *,
-        accept_404: bool = False) -> object | None:
-    body = json.dumps(payload).encode() if payload is not None else None
-    data = request(env, method, f"{env.server}/api/v1/repos/{env.repository}{route}", body=body,
-                   headers={"Content-Type": "application/json"} if body is not None else None,
-                   accept_404=accept_404)
-    return json.loads(data) if data else None
-
-
-def find_release(env: Environment, tag: str) -> dict | None:
-    """The release for `tag`, published or draft (drafts are listed only to a writer)."""
-    for page in range(1, 6):
-        listed = api(env, "GET", f"/releases?limit=50&page={page}") or []
-        for release in listed:  # type: ignore[union-attr]
-            if isinstance(release, dict) and release.get("tag_name") == tag:
-                return release
-        if len(listed) < 50:  # type: ignore[arg-type]
-            return None
-    return None
-
-
-def published_releases(env: Environment) -> list[dict]:
-    """Every published (not draft) release, newest first."""
-    releases: list[dict] = []
-    for page in range(1, 21):
-        listed = api(env, "GET", f"/releases?limit=50&page={page}") or []
-        releases.extend(entry for entry in listed if isinstance(entry, dict) and not entry.get("draft"))  # type: ignore[union-attr]
-        if len(listed) < 50:  # type: ignore[arg-type]
-            break
-    return releases
+def releases_for_tag(releases: list[dict], tag: str) -> tuple[dict | None, list[dict]]:
+    """What GitHub holds for one tag: its published release, and every draft naming it (drafts are
+    listed only to a credential that can write)."""
+    named = [release for release in releases if release.get("tag_name") == tag]
+    return (next((release for release in named if not release.get("draft")), None),
+            [release for release in named if release.get("draft")])
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -197,39 +206,20 @@ def sha256_file(path: Path) -> str:
     return release_assets.sha256(path)
 
 
-def ci_verdict(env: Environment, sha: str) -> tuple[str | None, list[str]]:
-    """Has CI passed on `sha`? Its own push run says so, or, for a merge whose files are exactly the
-    merged pull request's, that pull request's run (platform ADR 0071). A failed run is never
-    overridden."""
-    branch = api(env, "GET", "/branches/main") or {}
-    pull = list(branch.get("status_check_contexts") or [])  # type: ignore[union-attr]
-    if not pull:
-        return None, ["main has no required status checks to read, so the release cannot tell whether CI passed."]
-    push = [context.replace("(pull_request)", "(push)") for context in pull]
-
-    def statuses(commit: str) -> dict[str, str]:
-        data = api(env, "GET", f"/commits/{commit}/status") or {}
-        return {entry["context"]: entry["status"] for entry in data.get("statuses") or []}  # type: ignore[union-attr]
-
-    own = statuses(sha)
-    missing = [context for context in push if own.get(context) != "success"]
-    problems = [f'CI has not passed on {sha[:8]}: "{context}" is {own.get(context, "missing")}.' for context in missing]
-    if not missing:
-        return f"the push run on {sha[:8]}", []
-    if any(own.get(context) in ("failure", "error") for context in push):
-        return None, problems
-    tree = git(env, "rev-parse", f"{sha}^{{tree}}")
-    parents = git(env, "rev-list", "--parents", "-n", "1", sha).split()[1:]
-    for candidate in [sha, *parents[1:]]:
-        try:
-            if git(env, "rev-parse", f"{candidate}^{{tree}}") != tree:
-                continue
-        except RuntimeError:
-            continue
-        theirs = statuses(candidate)
-        if all(theirs.get(context) == "success" for context in pull):
-            return f"the pull request's own run on {candidate[:8]}, whose files are exactly {sha[:8]}'s", []
-    return None, problems
+def actor_problems(env: Environment, actors: Actors) -> list[str]:
+    """Who may release (Ekklesia ADR 0108 §2): the user who started the run and the user who triggered
+    this attempt must both be listed, so a writer who re-runs a maintainer's job is refused."""
+    path = env.workdir / MAINTAINERS_FILE
+    listed = maintainers(path.read_text(encoding="utf-8") if path.is_file() else "")
+    problems = []
+    if actors.actor not in listed:
+        problems.append(f'"{actors.actor}" is not listed in {MAINTAINERS_FILE}. Only a listed maintainer may run a release.')
+    if not actors.triggering:
+        problems.append("The user who triggered this attempt is unknown, so it cannot be authorized.")
+    elif actors.triggering != actors.actor and actors.triggering not in listed:
+        problems.append(f'This attempt was triggered by "{actors.triggering}", who is not listed in {MAINTAINERS_FILE}. '
+                        "Only a listed maintainer may run or re-run a release.")
+    return problems
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -318,10 +308,11 @@ def maintainers(text: str) -> list[str]:
 
 
 def classify(version: str, tag_commit: str | None, branch_commit: str | None,
-             release: dict | None) -> tuple[str, list[str]]:
+             published: dict | None) -> tuple[str, list[str]]:
     """A version is only ever `fresh` (nothing of it exists) or a `resume` of a release this automation
     began (its `release/v<version>` branch exists, and everything else agrees with it). Anything else is
-    a version someone else used: refused, never overwritten."""
+    a version someone else used: refused, never overwritten. `published` is the tag's published
+    release, if any."""
     if branch_commit is None:
         problems = []
         if tag_commit is not None:
@@ -330,7 +321,7 @@ def classify(version: str, tag_commit: str | None, branch_commit: str | None,
                 "did not make it. A tag is never moved or reused: see docs/releasing.md, "
                 "\"A tag or release made by hand\"."
             )
-        if release is not None and not release.get("draft"):
+        if published is not None:
             problems.append(
                 f"A published release for v{version} already exists with no release/v{version} branch. "
                 "See docs/releasing.md, \"A tag or release made by hand\"."
@@ -338,31 +329,46 @@ def classify(version: str, tag_commit: str | None, branch_commit: str | None,
         return "fresh", problems
     if tag_commit is not None and tag_commit != branch_commit:
         return "resume", [f"Tag v{version} is at {tag_commit[:8]} but release/v{version} is at {branch_commit[:8]}. Neither is ever moved."]
-    if tag_commit is not None and release is not None and not release.get("draft"):
+    if tag_commit is not None and published is not None:
         return "resume", [f"Version {version} is already released: tag v{version} and its published release exist."]
-    if release is not None and not release.get("draft"):
+    if published is not None:
         return "resume", [f"A release for v{version} was published by hand before its tag existed. See docs/releasing.md, \"A tag or release made by hand\"."]
     return "resume", []
 
 
 def generated_notes(env: Environment, title: str, since: str | None, base: str) -> str:
-    log = git(env, "log", "--first-parent", "--format=%s", *([f"{since}..{base}"] if since else [base]))
+    log = git(env, "log", "--first-parent", "--format=%s%x1f%b%x1e", *([f"{since}..{base}"] if since else [base]))
     items = []
-    for subject in log.splitlines():
+    for entry in log.split("\x1e"):
+        subject, _, body = entry.strip().partition("\x1f")
+        subject = subject.strip()
+        # GitHub's merge commit names the pull request; its title is the first line of the body.
+        merge = re.fullmatch(r"Merge pull request (#\d+) from \S+", subject)
+        if merge:
+            heading = body.strip().split("\n", 1)[0].strip()
+            subject = f"{heading} ({merge.group(1)})" if heading else f"Pull request {merge.group(1)}"
         if not subject or subject.startswith("chore(release)") or subject.startswith("chore: release"):
             continue
-        merge = re.match(r"^Merge pull request '(.+)' \((#\d+)\) from ", subject)
-        items.append(f"- {merge.group(1)} ({merge.group(2)})" if merge else f"- {subject}")
+        items.append(f"- {subject}")
     return "\n".join([
         f"# {title}", "", "## Changes", "",
         *(items or ["- No merged changes were found since the previous release."]),
-        "", "_These notes were generated from merged pull requests. Edit this release in Gitea to refine them._", "",
+        "", "_These notes were generated from merged pull requests. Edit this release on GitHub to refine them._", "",
     ])
+
+
+def tree_of(env: Environment, commit: str) -> str | None:
+    """A commit's tree: from this checkout, or through the API for a commit it does not hold (a merged
+    pull request's head)."""
+    try:
+        return git(env, "rev-parse", f"{commit}^{{tree}}")
+    except RuntimeError:
+        return github.api_tree_of(env.github, commit)
 
 
 def plan(env: Environment) -> dict:
     version = os.environ.get("RELEASE_VERSION", "").strip()
-    actor = os.environ.get("RELEASE_ACTOR", "")
+    actors = Actors.from_process()
     ref = os.environ.get("GITHUB_REF", "")
     dry_run = os.environ.get("RELEASE_DRY_RUN", "").strip().lower() in ("true", "1", "yes")
     prerelease = os.environ.get("RELEASE_PRERELEASE", "true").strip().lower() not in ("false", "0", "no")
@@ -371,28 +377,23 @@ def plan(env: Environment) -> dict:
     problems: list[str] = []
     warnings: list[str] = []
 
-    # 1. Who, and from where. Only a listed maintainer; only main (a dry run may be rehearsed anywhere).
-    listed = maintainers((env.workdir / MAINTAINERS_FILE).read_text(encoding="utf-8")
-                         if (env.workdir / MAINTAINERS_FILE).is_file() else "")
-    if actor not in listed:
-        problems.append(f'"{actor}" is not listed in {MAINTAINERS_FILE}. Only a listed maintainer may run a release.')
+    # 1. Who, and from where. Only listed maintainers; only main (a dry run may be rehearsed anywhere).
+    problems.extend(actor_problems(env, actors))
     if ref != "refs/heads/main" and not dry_run:
         problems.append(f"A release runs only on main, not {ref}. A dry run may be rehearsed anywhere.")
     if versions.parse(version) is None:
         raise Refused(problems + [f'"{version}" is not a release version. Use MAJOR.MINOR.PATCH, such as 0.3.0: no "v", no suffix.'])
 
-    # 2. Facts, read once.
+    # 2. Facts, read once. Releases that cannot be read stop the run: whether the version exists
+    #    cannot be told without them. This job's read-only credential sees no drafts.
     refs = remote_refs(env, "refs/tags/v*", f"refs/heads/{branch}", "refs/heads/main")
     tags = [name.removeprefix("refs/tags/v") for name in refs if name.startswith("refs/tags/v")]
     tag_commit = refs.get(f"refs/tags/{tag}")
     branch_commit = refs.get(f"refs/heads/{branch}")
     main_tip = refs.get("refs/heads/main")
-    try:
-        release = find_release(env, tag)
-    except RuntimeError:
-        release = None
-        warnings.append("Releases could not be read with this credential; notes may not come from a draft.")
-    mode, state_problems = classify(version, tag_commit, branch_commit, release)
+    releases = github.list_releases(env.github)
+    published, drafts = releases_for_tag(releases, tag)
+    mode, state_problems = classify(version, tag_commit, branch_commit, published)
     problems.extend(state_problems)
 
     # 3. What is released: main's tip, or on resume the recorded commit's parent.
@@ -414,13 +415,10 @@ def plan(env: Environment) -> dict:
     #    releases only, never from main's files (ADR 0010). On resume, the version's own traces are not
     #    "existing".
     known = [value for value in tags if value != version]
-    try:
-        known.extend(value for value in (entry.get("tag_name", "").removeprefix("v")
-                                         for entry in published_releases(env)) if value != version)
-    except RuntimeError:
-        warnings.append("Published releases could not be read; the next version is decided from the tags alone.")
-    if release is not None and mode == "fresh" and not release.get("draft"):
-        known.append(release.get("tag_name", "").removeprefix("v"))
+    known.extend(value for value in (entry.get("tag_name", "").removeprefix("v")
+                                     for entry in releases if not entry.get("draft")) if value != version)
+    if published is not None and mode == "fresh":
+        known.append(version)
     try:
         main_version = json.loads(git_show(env, base, versions.PACKAGE_JSON)).get("version")
     except (KeyError, json.JSONDecodeError):
@@ -430,29 +428,44 @@ def plan(env: Environment) -> dict:
                         "Released versions are never written to main (ADR 0010); only the release commit states one.")
     problems.extend(versions.requested_version_problems(version, known))
 
-    # 5. Has CI passed on what is released?
+    # 5. Has CI passed on what is released? Only checks the GitHub Actions app ran for ci.yml count
+    #    (Ekklesia ADR 0108 §3).
+    evidence, description = None, None
     try:
-        evidence, ci_problems = ci_verdict(env, base)
-    except RuntimeError as error:
-        evidence, ci_problems = None, [f"CI status could not be read: {error}"]
+        required = github.required_checks(env.github)
+        evidence, description, ci_problems = github.ci_verdict(env.github, base, required,
+                                                               lambda commit: tree_of(env, commit))
+    except github.ServerError as error:
+        ci_problems = [f"CI evidence could not be read: {error}"]
     if ref == "refs/heads/main" or mode == "resume":
         problems.extend(ci_problems)
     else:
         warnings.extend(f"(dry run on {ref}) {problem}" for problem in ci_problems)
 
+    # 6. Would a ruleset stop the release App creating the branch or the tag? Only `record` can prove
+    #    it; here it is checked as far as this credential can read (0108 §4).
+    needed = ([f"refs/heads/{branch}"] if branch_commit is None else []) + ([f"refs/tags/{tag}"] if tag_commit is None else [])
+    if needed:
+        rule_problems, rule_warnings = github.ruleset_verdict(env.github, needed, self_app=False,
+                                                              app_id=app_id_from_process())
+        problems.extend(rule_problems)
+        warnings.extend(rule_warnings)
+
     if problems:
         raise Refused(problems)
 
-    # 6. Notes: the inputs, then a draft prepared in Gitea for the tag, then generated.
-    title = os.environ.get("RELEASE_TITLE", "").strip() or (release or {}).get("name", "").strip() or f"Signage {tag}"
+    # 7. Notes: the inputs, then a draft prepared on GitHub for the tag (when this credential can see
+    #    drafts; `record` looks again with the App's), then generated.
+    draft = drafts[0] if drafts else None
+    title = os.environ.get("RELEASE_TITLE", "").strip() or (draft or {}).get("name", "").strip() or f"Signage {tag}"
     body = os.environ.get("RELEASE_NOTES", "").replace("\\n", "\n").strip()
     source = "inputs"
-    if not body and release is not None and release.get("draft") and (release.get("body") or "").strip():
-        body, source = release["body"].strip(), "draft"
+    if not body and draft is not None and (draft.get("body") or "").strip():
+        body, source = draft["body"].strip(), "draft"
     if not body:
-        published = sorted((value for value in known if value in tags and versions.parse(value)),
-                           key=versions.parse)  # type: ignore[arg-type]
-        since = f"refs/tags/v{published[-1]}" if published else None
+        published_versions = sorted((value for value in known if value in tags and versions.parse(value)),
+                                    key=versions.parse)  # type: ignore[arg-type]
+        since = f"refs/tags/v{published_versions[-1]}" if published_versions else None
         if since:
             try:
                 git(env, "rev-parse", "--verify", "--quiet", f"{since}^{{commit}}")
@@ -470,11 +483,12 @@ def plan(env: Environment) -> dict:
         "branch": branch,
         "mode": mode,
         "dryRun": dry_run,
-        "actor": actor,
+        "actor": actors.actor,
         "runId": os.environ.get("GITHUB_RUN_ID", "local"),
         "base": base,
         "existingCommit": existing,
-        "ciEvidence": evidence,
+        "ciEvidence": description,
+        "ciRecord": evidence,
         "notes": {"title": title, "body": body, "source": source},
         "prerelease": prerelease,
         "warnings": warnings,
@@ -495,7 +509,7 @@ def make_commit(env: Environment, planned: dict, out: Path) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     if planned["mode"] == "resume" and planned["existingCommit"]:
         # Recorded by an earlier run: `plan` fetched it and proved it against main. It is never rebuilt
-        # (a new commit would differ in its timestamp), and the publish job fetches it from its branch.
+        # (a new commit would differ in its timestamp), and `record` and `finalize` fetch it from its branch.
         commit = planned["existingCommit"]
         problems = release_commit_problems(env, commit, version, base)
         if problems:
@@ -512,7 +526,7 @@ def make_commit(env: Environment, planned: dict, out: Path) -> dict:
     problems = release_commit_problems(env, commit, version, base)
     if problems:
         raise Refused(problems)
-    # A commit made here exists only in this job's checkout: the publish job receives it as a bundle.
+    # A commit made here exists only in this job's checkout: `record` receives it as a bundle.
     ref = bundle_ref(version)
     git(env, "update-ref", ref, commit)
     try:
@@ -629,47 +643,113 @@ def obtain_commit(env: Environment, state: dict, out: Path, branch_on_server: st
         raise Refused(["What was fetched is not the release commit that was verified."])
 
 
-def upload(env: Environment, release_id: int, path: Path) -> None:
-    boundary = uuid.uuid4().hex
-    body = (
-        f"--{boundary}\r\n"
-        f'Content-Disposition: form-data; name="attachment"; filename="{path.name}"\r\n'
-        "Content-Type: application/octet-stream\r\n\r\n"
-    ).encode() + path.read_bytes() + f"\r\n--{boundary}--\r\n".encode()
-    request(env, "POST",
-            f"{env.server}/api/v1/repos/{env.repository}/releases/{release_id}/assets?name={urllib.parse.quote(path.name)}",
-            body=body, headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+def asset_sha256(env: Environment, asset: dict) -> str:
+    """An asset's SHA-256: GitHub's own digest when it states one, otherwise the bytes themselves."""
+    digest = asset.get("digest")
+    if isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        return digest.removeprefix("sha256:")
+    return sha256_bytes(github.asset_bytes(env.github, asset["id"]))
 
 
-def ensure_assets(env: Environment, release_id: int, state: dict, out: Path) -> None:
-    """Every sealed asset is on the release with exactly its bytes; missing ones are uploaded, nothing is
-    ever replaced or deleted, and anything else on the release is a stop."""
-    release = api(env, "GET", f"/releases/{release_id}") or {}
-    present = {asset["name"]: asset for asset in release.get("assets") or []}  # type: ignore[union-attr]
+def ensure_assets(env: Environment, release_id: int, state: dict, out: Path) -> dict:
+    """Every sealed asset is on the release exactly once with exactly its bytes; missing ones are
+    uploaded to a draft, nothing is ever replaced or deleted, and anything else on the release is a
+    stop. Two runs uploading the same file at once is not a failure: GitHub keeps one, and its bytes
+    are what is checked."""
+    release = github.release_by_id(env.github, release_id)
+    if release is None:
+        raise Refused(["The draft release disappeared."])
+    present = [asset.get("name") for asset in release.get("assets") or []]
     wanted = {asset["name"] for asset in state["assets"]}
     extra = sorted(set(present) - wanted)
     if extra:
-        raise Refused([f"The release holds files this release did not build: {extra}. Remove them from the draft in Gitea, then run again."])
+        raise Refused([f"The release holds files this release did not build: {extra}. Remove them from the draft on GitHub, then run again."])
     for asset in state["assets"]:
-        if asset["name"] not in present:
-            upload(env, release_id, out / ASSETS_DIRECTORY / asset["name"])
-    after = api(env, "GET", f"/releases/{release_id}") or {}
-    attached = {asset["name"]: asset for asset in after.get("assets") or []}  # type: ignore[union-attr]
+        if asset["name"] in present:
+            continue
+        if not release.get("draft"):
+            raise Refused([f"{asset['name']} is missing from the published release, which can no longer change."])
+        try:
+            github.upload_asset(env.github, release_id, asset["name"],
+                                (out / ASSETS_DIRECTORY / asset["name"]).read_bytes())
+        except github.ServerError as error:
+            if error.code != "already_exists":
+                raise
+    after = github.release_by_id(env.github, release_id) or {}
     problems = []
     for asset in state["assets"]:
-        found = attached.get(asset["name"])
-        if found is None:
-            problems.append(f"{asset['name']} is not attached to the release.")
+        found = [entry for entry in after.get("assets") or [] if entry.get("name") == asset["name"]]
+        if len(found) != 1:
+            problems.append(f"{asset['name']} is not attached to the release exactly once.")
             continue
-        remote = sha256_bytes(request(env, "GET", found["browser_download_url"]) or b"")
+        remote = asset_sha256(env, found[0])
         if remote != asset["sha256"]:
-            problems.append(f"{asset['name']} on the release has other bytes than the artifact ({remote[:12]} vs {asset['sha256'][:12]}). It is not replaced: delete it from the draft in Gitea, then run again.")
+            problems.append(f"{asset['name']} on the release has other bytes than the artifact ({remote[:12]} vs {asset['sha256'][:12]}). It is not replaced: delete it from the draft on GitHub, then run again.")
     if problems:
         raise Refused(problems)
+    return after
+
+
+def ensure_ref(env: Environment, ref: str, commit: str, on_server: str | None) -> str:
+    """Pushes `ref` at the release commit unless it is there already; anything else is a stop."""
+    if on_server is not None:
+        if on_server != commit:
+            raise Refused([f"{ref} is at {on_server[:8]}, not the release commit {commit[:8]}. It is not moved."])
+        return "found"
+    try:
+        git(env, "push", "--quiet", env.remote, f"{commit}:{ref}", authenticated=True)
+    except RuntimeError:
+        # Pushed already by an attempt GitHub had not finished answering: as good as this one's.
+        if remote_refs(env, ref).get(ref) != commit:
+            raise
+    after = remote_refs(env, ref).get(ref)
+    if after != commit:
+        raise Refused([f"{ref} is {after[:8] if after else 'absent'} after the push, not the release commit {commit[:8]}."])
+    return "created"
+
+
+def current_drafts(env: Environment, tag: str, settle: Settle) -> list[dict]:
+    """The version's drafts as GitHub lists them now. GitHub's list can lag a write, so more than one
+    is read again a few times before it is refused as drafts a person made."""
+    _, drafts = releases_for_tag(github.list_releases(env.github), tag)
+    for _ in range(1, settle.attempts):
+        if len(drafts) <= 1:
+            break
+        time.sleep(settle.interval)
+        _, drafts = releases_for_tag(github.list_releases(env.github), tag)
+    return drafts
+
+
+def ensure_draft(env: Environment, state: dict, settle: Settle) -> dict:
+    """The draft for this release: the one that exists, or a new one. If another appeared at the same
+    time, the oldest is kept and this run deletes only the empty draft it made itself."""
+    existing = current_drafts(env, state["tag"], settle)
+    fields = {"name": state["notes"]["title"], "body": state["notes"]["body"], "prerelease": state["prerelease"]}
+    if len(existing) == 1:
+        draft = existing[0]
+        # Notes a maintainer wrote in the draft win over generated ones: `prepare` cannot read drafts
+        # (its token is read-only), so this is where they are found. Typed inputs win over both.
+        keep = state["notes"]["source"] != "inputs" and (draft.get("body") or "").strip() != ""
+        updated = github.api(env.github, "PATCH", f"/releases/{draft['id']}",
+                             {"prerelease": state["prerelease"]} if keep else fields)
+        return updated if isinstance(updated, dict) else draft
+    if len(existing) > 1:
+        raise Refused([f"{len(existing)} draft releases name {state['tag']}. Delete all but one on GitHub, then run again."])
+    # The parent is on main already; the tag, pushed next, is what the release publishes.
+    created = github.api(env.github, "POST", "/releases",
+                         {**fields, "draft": True, "tag_name": state["tag"], "target_commitish": state["base"]})
+    if not isinstance(created, dict) or not isinstance(created.get("id"), int):
+        raise Refused(["The draft release could not be created."])
+    _, drafts = releases_for_tag(github.list_releases(env.github), state["tag"])
+    oldest = min(drafts, key=lambda draft: draft.get("id", 0), default=None)
+    if oldest is not None and oldest.get("id") != created["id"]:
+        github.api(env.github, "DELETE", f"/releases/{created['id']}")
+        return oldest
+    return created
 
 
 def verified_against_main(env: Environment, state: dict, out: Path) -> dict[str, str]:
-    refs = remote_refs(env, "refs/heads/main", f"refs/heads/{state['branch']}", f"refs/tags/{state['tag']}")
+    refs = remote_refs(env, "refs/heads/main", "refs/heads/release/v*", "refs/tags/v*")
     if "refs/heads/main" not in refs:
         raise Refused(["main could not be read."])
     git(env, "fetch", "--quiet", env.remote, "refs/heads/main", authenticated=True)
@@ -683,78 +763,135 @@ def verified_against_main(env: Environment, state: dict, out: Path) -> dict[str,
     return refs
 
 
-def record(env: Environment, out: Path) -> dict:
+def record(env: Environment, out: Path, actors: Actors, app_id: int | None, settle: Settle) -> dict:
     if not env.token:
         raise Refused(["Recording a release needs a credential."])
+    # Everything again before the first write: who, what was handed on, main, and what exists.
+    problems = actor_problems(env, actors)
+    if problems:
+        raise Refused(problems)
     state = read_state(out)
     refs = verified_against_main(env, state, out)
-    on_server = refs.get(f"refs/heads/{state['branch']}")
-    pushed = False
-    if on_server is None:
-        git(env, "push", "--quiet", env.remote, f"{state['commit']}:refs/heads/{state['branch']}", authenticated=True)
-        pushed = True
-        after = remote_refs(env, f"refs/heads/{state['branch']}").get(f"refs/heads/{state['branch']}")
-        if after != state["commit"]:
-            raise Refused([f"{state['branch']} is {after or 'absent'} after the push, not the release commit."])
-    elif on_server != state["commit"]:
-        raise Refused([f"{state['branch']} is at {on_server[:8]}, not the release commit {state['commit'][:8]}. It is not moved."])
+    branch_ref, tag_ref = f"refs/heads/{state['branch']}", f"refs/tags/{state['tag']}"
+    if refs.get(branch_ref) is None and refs.get("refs/heads/main") != state["base"]:
+        problems.append(f"main has moved to {refs['refs/heads/main'][:8]} since {state['base'][:8]} was planned. Run the release again.")
+    published, _ = releases_for_tag(github.list_releases(env.github), state["tag"])
+    _, state_problems = classify(state["version"], refs.get(tag_ref), refs.get(branch_ref), published)
+    problems.extend(state_problems)
+    if published is not None and not state_problems:
+        problems.append(f"Release {state['tag']} is already published, so it is not this run's draft.")
+    if problems:
+        raise Refused(problems)
 
-    release = find_release(env, state["tag"])
-    if release is not None and not release.get("draft"):
-        raise Refused([f"Release {state['tag']} is already published, so it is not this run's draft. See docs/releasing.md, \"A tag or release made by hand\"."])
-    fields = {"name": state["notes"]["title"], "body": state["notes"]["body"],
-              "prerelease": state["prerelease"], "target_commitish": state["commit"]}
-    if release is None:
-        release = api(env, "POST", "/releases", {**fields, "tag_name": state["tag"], "draft": True})
-    elif release.get("draft"):
-        release = api(env, "PATCH", f"/releases/{release['id']}", fields)
-    if not isinstance(release, dict) or not isinstance(release.get("id"), int):
-        raise Refused(["The draft release could not be prepared."])
-    ensure_assets(env, release["id"], state, out)
-    return {"pushed": pushed, "draftId": release["id"]}
+    # A ruleset that would stop the App is found before anything is written.
+    needed = [ref for ref in (branch_ref, tag_ref) if refs.get(ref) is None]
+    if needed:
+        rule_problems, _ = github.ruleset_verdict(env.github, needed, self_app=True, app_id=app_id)
+        if rule_problems:
+            raise Refused(rule_problems)
+
+    # The draft first, then the branch and the tag. A branch whose draft is gone means someone deleted
+    # the draft, which decides nothing: resuming makes it again.
+    draft = ensure_draft(env, state, settle)
+    branch = ensure_ref(env, branch_ref, state["commit"], refs.get(branch_ref))
+    tag = ensure_ref(env, tag_ref, state["commit"], refs.get(tag_ref))
+    github.api(env.github, "PATCH", f"/releases/{draft['id']}", {"target_commitish": state["commit"]})
+    ensure_assets(env, draft["id"], state, out)
+    return {"branch": branch, "tag": tag, "draftId": draft["id"]}
 
 
-def finalize(env: Environment, out: Path) -> dict:
+def make_latest(version: str, prerelease: bool, current_tag: str | None) -> str:
+    """GitHub's latest release moves forward only, never to a pre-release."""
+    if prerelease:
+        return "false"
+    current = versions.parse(current_tag[1:]) if current_tag and current_tag.startswith("v") else None
+    if current is None:
+        return "true"
+    return "true" if versions.parse(version) > current else "false"  # type: ignore[operator]
+
+
+def published_problems(env: Environment, seen: dict | None, state: dict) -> list[str]:
+    """What is wrong with the release as anyone reads it, or nothing: published and immutable, the
+    sealed classification, and exactly the sealed files, read back byte for byte without a credential."""
+    tag = state["tag"]
+    if seen is None or seen.get("draft"):
+        return [f"Release {tag} is not published."]
+    problems = []
+    if seen.get("immutable") is not True:
+        problems.append(f"Release {tag} is not immutable.")
+    if bool(seen.get("prerelease")) != bool(state["prerelease"]):
+        problems.append(f"Release {tag}'s pre-release flag is not {state['prerelease']}.")
+    attached = seen.get("assets") or []
+    extra = sorted({asset.get("name") for asset in attached} - {asset["name"] for asset in state["assets"]})
+    if extra:
+        problems.append(f"Release {tag} holds files this release did not build: {extra}.")
+    downloads = []
+    for asset in state["assets"]:
+        found = [entry for entry in attached if entry.get("name") == asset["name"]]
+        if len(found) != 1 or found[0].get("digest") != f"sha256:{asset['sha256']}":
+            problems.append(f"{asset['name']} on the published release is missing or not the verified file.")
+        else:
+            downloads.append((asset, str(found[0].get("browser_download_url"))))
+    if problems:
+        return problems  # nothing is downloaded until GitHub reports everything else settled
+    for asset, url in downloads:
+        try:
+            public = sha256_bytes(github.anonymous_bytes(env.github, url))
+        except github.ServerError as error:
+            problems.append(f"{asset['name']} could not be downloaded as anyone would: {error}")
+            continue
+        if public != asset["sha256"]:
+            problems.append(f"{asset['name']} as published has other bytes than the artifact.")
+    return problems
+
+
+def finalize(env: Environment, out: Path, actors: Actors, settle: Settle) -> dict:
     if not env.token:
         raise Refused(["Finalizing a release needs a credential."])
+    problems = actor_problems(env, actors)
+    if problems:
+        raise Refused(problems)
     state = read_state(out)
     refs = verified_against_main(env, state, out)
-    if refs.get(f"refs/heads/{state['branch']}") != state["commit"]:
-        raise Refused([f"{state['branch']} is not the release commit: run the release again, so `record` makes it."])
-    release = find_release(env, state["tag"])
+
+    # The branch and the tag, made by `record`, are exactly the release commit. Neither is moved.
+    for ref in (f"refs/heads/{state['branch']}", f"refs/tags/{state['tag']}"):
+        at = refs.get(ref)
+        if at != state["commit"]:
+            raise Refused([f"{ref} does not exist: the release was never recorded. Run the release again." if at is None
+                           else f"{ref} is at {at[:8]}, not the release commit {state['commit'][:8]}. It is never moved."])
+
+    published, drafts = releases_for_tag(github.list_releases(env.github), state["tag"])
+    if published is None and len(drafts) > 1:
+        raise Refused([f"{len(drafts)} draft releases name {state['tag']}. Delete all but one on GitHub, then run again."])
+    release = published or (drafts[0] if drafts else None)
     if release is None:
         raise Refused([f"There is no release prepared for {state['tag']}: run the release again, so `record` prepares it."])
-    ensure_assets(env, release["id"], state, out)
+    ready = ensure_assets(env, release["id"], state, out)
 
-    existing = refs.get(f"refs/tags/{state['tag']}")
-    if existing is not None and existing != state["commit"]:
-        raise Refused([f"Tag {state['tag']} is at {existing[:8]}, not the release commit {state['commit'][:8]}. It is never moved."])
-    if existing is None:
-        git(env, "push", "--quiet", env.remote, f"{state['commit']}:refs/tags/{state['tag']}", authenticated=True)
-    if release.get("draft"):
-        api(env, "PATCH", f"/releases/{release['id']}", {"draft": False})
+    # Publish it, moving GitHub's latest release forward only.
+    if ready.get("draft"):
+        latest = github.api(env.github, "GET", "/releases/latest", accept_404=True)
+        github.api(env.github, "PATCH", f"/releases/{release['id']}", {
+            "draft": False,
+            "make_latest": make_latest(state["version"], state["prerelease"],
+                                       latest.get("tag_name") if isinstance(latest, dict) else None),
+            "prerelease": state["prerelease"],
+        })
 
-    verdict = []
-    final = find_release(env, state["tag"])
-    if final is None or final.get("draft"):
-        verdict.append(f"Release {state['tag']} is not published.")
-    elif bool(final.get("prerelease")) != bool(state["prerelease"]):
-        verdict.append(f"Release {state['tag']}'s pre-release flag is not {state['prerelease']}.")
-    after = remote_refs(env, f"refs/tags/{state['tag']}", f"refs/heads/{state['branch']}")
-    if after.get(f"refs/tags/{state['tag']}") != state["commit"]:
-        verdict.append(f"Tag {state['tag']} does not point at the release commit.")
-    if after.get(f"refs/heads/{state['branch']}") != state["commit"]:
-        verdict.append(f"{state['branch']} does not point at the release commit.")
-    attached = {asset["name"]: asset for asset in (final or {}).get("assets") or []}
-    for asset in state["assets"]:
-        found = attached.get(asset["name"])
-        if found is None:
-            verdict.append(f"{asset['name']} is missing from the published release.")
-            continue
-        # Read back as anyone would: anonymously.
-        public = sha256_bytes(request(env, "GET", found["browser_download_url"], anonymous=True) or b"")
-        if public != asset["sha256"]:
-            verdict.append(f"{asset['name']} as published has other bytes than the artifact.")
+    # Read it back as anyone would, until GitHub reports it published and immutable.
+    verdict: list[str] = []
+    seen: dict | None = None
+    for attempt in range(1, settle.attempts + 1):
+        try:
+            found = github.api(env.github.anonymous(), "GET", f"/releases/tags/{state['tag']}", accept_404=True)
+            seen = found if isinstance(found, dict) else None
+        except github.ServerError:
+            seen = None
+        verdict = published_problems(env, seen, state)
+        if not verdict or attempt == settle.attempts:
+            break
+        time.sleep(settle.interval)
     if verdict:
         raise Refused(verdict)
     return {
@@ -763,6 +900,7 @@ def finalize(env: Environment, out: Path) -> dict:
         "tag": state["tag"],
         "commit": state["commit"],
         "branch": state["branch"],
+        "prerelease": state["prerelease"],
         "assets": [asset["name"] for asset in state["assets"]],
         "releaseUrl": f"{env.server}/{env.repository}/releases/tag/{state['tag']}",
     }
@@ -781,13 +919,23 @@ def write_outputs(values: dict[str, str]) -> None:
                 handle.write(f"{key}={value}\n")
 
 
+COMMANDS = {"actors", "plan", "commit", "check", "seal", "record", "finalize"}
+
+
 def main(argv: list[str]) -> int:
     try:
-        if not argv or argv[0] not in {"plan", "commit", "check", "seal", "record", "finalize"}:
-            raise Refused(["usage: release.py <plan|commit|check|seal ASSETS|record|finalize> (inputs come from the environment)"])
+        if not argv or argv[0] not in COMMANDS:
+            raise Refused(["usage: release.py <actors|plan|commit|check|seal ASSETS|record|finalize> (inputs come from the environment)"])
+        command = argv[0]
+        if command == "actors":
+            # Before any credential is used: a writer who re-runs a maintainer's run is refused here.
+            problems = actor_problems(Environment("", "", "", "", None, Path.cwd()), Actors.from_process())
+            if problems:
+                raise Refused(problems)
+            print("Who started this run and who triggered this attempt are listed maintainers.")
+            return 0
         env = Environment.from_process()
         out = env.workdir / os.environ.get("RELEASE_PREPARED", OUTPUT_DIRECTORY)
-        command = argv[0]
         if command == "plan":
             planned = plan(env)
             out.mkdir(parents=True, exist_ok=True)
@@ -816,10 +964,10 @@ def main(argv: list[str]) -> int:
             state = seal(env, planned, committed, Path(argv[1]), out)
             print(f"Sealed {state['tag']}: {len(state['assets'])} assets from {state['commit'][:12]}.")
         elif command == "record":
-            result = record(env, out)
-            print(f"Recorded: {'pushed' if result['pushed'] else 'found'} the release branch; draft release #{result['draftId']} holds every verified asset.")
+            result = record(env, out, Actors.from_process(), app_id_from_process(), Settle.from_process(5, 1000))
+            print(f"Recorded: the release branch {result['branch']}, the tag {result['tag']}; draft release #{result['draftId']} holds every verified asset.")
         else:
-            report = finalize(env, out)
+            report = finalize(env, out, Actors.from_process(), Settle.from_process(12, 5000))
             (out / "release-report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
             print(f"Released {report['tag']} at {report['commit']}.\nRelease: {report['releaseUrl']}")
         return 0
