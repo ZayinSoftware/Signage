@@ -103,6 +103,8 @@ jobs:
       mode: ${{ steps.plan.outputs.mode }}
       version: ${{ steps.plan.outputs.version }}
       commit: ${{ steps.commit.outputs.commit }}
+      # The release manifest `seal` wrote: every later job trusts what it was handed only at this digest.
+      release_manifest_sha256: ${{ steps.seal.outputs.release_manifest_sha256 }}
     env:
       DOCKER_BUILDKIT: "1"
       # Names this job's stacks, so its cleanup removes exactly these (the platform's ci-project.sh).
@@ -224,8 +226,10 @@ jobs:
             --package "$package" --source "$source" --metadata "$metadata"
 
       # The six files, the package naming this version and commit, and its manifest exactly the
-      # release commit's (so its Ekklesia range is what was reviewed), handed on to `record` and `finalize`.
+      # release commit's (so its Ekklesia range is what was reviewed), and the release manifest that
+      # describes them, handed on to `record` and `finalize`.
       - name: Seal what was proven
+        id: seal
         env:
           EXPECTED_PACKAGE_SHA256: ${{ steps.canonical.outputs.sha256 }}
         run: python3 ci/release.py seal build/release-assets
@@ -297,6 +301,7 @@ jobs:
           RELEASE_APP_ID: ${{ vars.SIGNAGE_RELEASE_APP_ID }}
           RELEASE_ACTOR: ${{ github.actor }}
           RELEASE_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          RELEASE_MANIFEST_SHA256: ${{ needs.prepare.outputs.release_manifest_sha256 }}
         run: python3 ci/release.py record
 
       - name: Say how to finish a failed release
@@ -340,13 +345,15 @@ jobs:
           private-key: ${{ secrets.SIGNAGE_RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
 
-      # Verifies the branch, the tag and the draft again, publishes the release, and reports success
-      # only when anyone can read it published and immutable, with every file's exact bytes.
+      # Verifies the branch, the tag and the draft again, publishes the release as its release manifest
+      # classifies it, and reports success only when anyone can read it published and immutable, with
+      # every file's exact bytes.
       - name: Publish the release and verify it
         env:
           RELEASE_TOKEN: ${{ steps.app.outputs.token }}
           RELEASE_ACTOR: ${{ github.actor }}
           RELEASE_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          RELEASE_MANIFEST_SHA256: ${{ needs.prepare.outputs.release_manifest_sha256 }}
         run: python3 ci/release.py finalize
 
       - name: Keep the release report

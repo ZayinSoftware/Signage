@@ -43,6 +43,7 @@ CONTEXTS = ("lint", "typecheck", "test", "build", "package", "integration")
 SEEDED = (*versions.VERSION_FILES, ".github/release-maintainers.txt")
 # The jobs that hold the release App's token; `prepare`'s phases hold the read-only job token.
 APP_PHASES = {"record", "finalize"}
+RELEASE_MANIFEST = "ekklesia-release-manifest.json"
 ASSET_NAMES = sorted([
     "signage-0.3.0-linux-x64-glibc.tar.gz", "signage-0.3.0-linux-x64-glibc.tar.gz.sha256",
     "signage-0.3.0-linux-x64-glibc-corresponding-source.tar.gz",
@@ -211,11 +212,16 @@ class ReleaseTest(unittest.TestCase):
         self.addCleanup(self.fake.close)
         self.fixture = Fixture(Path(self.temporary.name), self.fake)
         self.outputs: list[str] = []
+        # What `prepare` reported for each later job's checkout: the sealed release manifest's SHA-256,
+        # which the workflow hands to `record` and `finalize` as a job output.
+        self.sealed: dict[Path, str] = {}
 
     # The workflow, phase by phase. `prepare` runs in one checkout; `record` and `finalize` in a fresh
     # one, receiving only the artifact directory, as the jobs do.
 
     def phase(self, checkout: Path, name: str, *args: str, ok: bool = True, **env: str) -> subprocess.CompletedProcess:
+        if name in APP_PHASES:
+            env = {"RELEASE_MANIFEST_SHA256": self.sealed.get(checkout, ""), **env}
         result = run(sys.executable, str(RELEASE), name, *args, cwd=checkout,
                      env=self.fixture.environment(checkout, name, **env), check=False)
         self.outputs.append(result.stdout + result.stderr)
@@ -242,7 +248,21 @@ class ReleaseTest(unittest.TestCase):
         """A fresh checkout of main holding only what `prepare` handed on, as a later job has."""
         checkout = self.fixture.clone(name)
         shutil.copytree(prepared / "build/release-prepared", checkout / "build/release-prepared")
+        self.sealed[checkout] = self.output(prepared, "release_manifest_sha256")
         return checkout
+
+    @staticmethod
+    def output(checkout: Path, key: str) -> str:
+        """The last value a phase reported for `key`, as the workflow's step outputs keep it."""
+        path = checkout / "github-output.txt"
+        lines = path.read_text().splitlines() if path.is_file() else []
+        values = [line.split("=", 1)[1] for line in lines if line.startswith(f"{key}=")]
+        return values[-1] if values else ""
+
+    def published_file(self, tag: str, name: str) -> bytes:
+        release = self.release_for(tag)
+        return next(self.fake.assets[identifier]["data"] for identifier in release["assets"]
+                    if self.fake.assets[identifier]["name"] == name)
 
     def publish(self, prepared: Path, *, finalize: bool = True, **env: str) -> Path:
         checkout = self.handed_on(prepared)
@@ -321,7 +341,7 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(release["name"], "Signage v0.3.0")
         self.assertIn("feat: adopt manifest 10 (#34)", release["body"])
         self.assertNotIn("Merge pull request", release["body"])
-        self.assertEqual(sorted(self.fake.asset_names(release)), ASSET_NAMES)
+        self.assertEqual(sorted(self.fake.asset_names(release)), sorted([*ASSET_NAMES, RELEASE_MANIFEST]))
 
         # Only the release App wrote: the draft, the assets, both refs and the publication. Each
         # published file was read back as anyone would, and storage never saw a credential.
@@ -563,7 +583,8 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(committed["commit"], first["commit"])
         self.assertFalse(committed["created"])
         self.publish(second)
-        self.assertEqual(len([write for write in self.fake.writes if "/assets?name=" in write[2]]) - uploads, 3)
+        # Three of the six files and the release manifest were missing; nothing present was uploaded again.
+        self.assertEqual(len([write for write in self.fake.writes if "/assets?name=" in write[2]]) - uploads, 4)
         self.assertEqual(self.fixture.refs()["refs/tags/v0.3.0"], first["commit"])
         self.assertFalse(self.release_for("v0.3.0")["draft"])
         self.assertEqual(len(self.fake.releases), 1)
@@ -670,6 +691,151 @@ class ReleaseTest(unittest.TestCase):
         refused = self.phase(self.handed_on(prepared), "record", ok=False)
         self.assertIn("main has moved to", refused.stderr)
         self.assertEqual(self.fake.writes, [])
+
+    # The release manifest (ADR 0016 decision 6), which installers read and the authorization signs.
+
+    def test_the_release_manifest_states_what_was_released(self) -> None:
+        main = self.fixture.main()
+        prepared, committed = self.prepare("0.3.0")
+        sealed = (prepared / "build/release-prepared/assets" / RELEASE_MANIFEST).read_bytes()
+        self.assertEqual(self.output(prepared, "release_manifest_sha256"), hashlib.sha256(sealed).hexdigest())
+        self.publish(prepared)
+
+        # The release carries exactly the sealed bytes, as Ekklesia's verifier will download them.
+        self.assertEqual(self.published_file("v0.3.0", RELEASE_MANIFEST), sealed)
+        manifest = json.loads(sealed)
+        published = {name: hashlib.sha256(self.published_file("v0.3.0", name)).hexdigest() for name in ASSET_NAMES}
+        # Every field Ekklesia's `parseReleaseManifest` requires, and what each must say.
+        self.assertEqual({key: manifest[key] for key in (
+            "releaseManifest", "repository", "version", "tag", "branch", "prerelease", "commit", "base",
+            "workflowRun", "packages")}, {
+            "releaseManifest": 1, "repository": "Zayin/Signage", "version": "0.3.0", "tag": "v0.3.0",
+            "branch": "release/v0.3.0", "prerelease": True, "commit": committed["commit"], "base": main,
+            "workflowRun": "4242", "packages": []})
+        self.assertEqual({asset["name"]: asset["sha256"] for asset in manifest["assets"]}, published)
+        self.assertEqual(sorted(asset["name"] for asset in manifest["assets"]), ASSET_NAMES)
+        # What was found about main: its rules, and the CI run that passed on the base commit.
+        self.assertEqual([rule["type"] for rule in manifest["main"]["rules"]], ["required_status_checks"])
+        self.assertEqual(sorted(check["context"] for check in manifest["main"]["rules"][0]["parameters"]["required_status_checks"]),
+                         sorted(CONTEXTS))
+        self.assertEqual((manifest["main"]["ci"]["kind"], manifest["main"]["ci"]["commit"]), ("push", main))
+
+    def test_the_published_classification_is_the_release_manifests(self) -> None:
+        prepared, _ = self.prepare("0.3.0")
+        self.publish(prepared, finalize=False)
+        # Someone marks the draft a full release on GitHub. The manifest says pre-release, so it is one.
+        self.release_for("v0.3.0")["prerelease"] = False
+        self.phase(self.handed_on(prepared), "finalize")
+        release = self.release_for("v0.3.0")
+        self.assertTrue(release["prerelease"])
+        self.assertIsNone(self.fake.latest)
+
+    def test_a_new_run_renews_an_earlier_runs_manifest_only_for_the_same_release(self) -> None:
+        first, _ = self.prepare("0.3.0")
+        self.publish(first, finalize=False)
+        earlier = self.published_file("v0.3.0", RELEASE_MANIFEST)
+
+        # Run again as a full release: another release of v0.3.0, refused before anything is written.
+        writes = len(self.fake.writes)
+        other, _ = self.prepare("0.3.0", RELEASE_PRERELEASE="false", GITHUB_RUN_ID="4300")
+        refused = self.phase(self.handed_on(other), "record", ok=False, GITHUB_RUN_ID="4300")
+        self.assertIn(f"holds the {RELEASE_MANIFEST} of another release of v0.3.0 (it is a pre-release, and this run's is not)",
+                      refused.stderr)
+        self.assertEqual(len(self.fake.writes), writes)
+        self.assertEqual(self.published_file("v0.3.0", RELEASE_MANIFEST), earlier)
+        self.assertTrue(self.release_for("v0.3.0")["prerelease"])
+
+        # Run again as the same release: its own manifest, naming its own run, replaces the earlier one.
+        again, _ = self.prepare("0.3.0", GITHUB_RUN_ID="4343")
+        self.publish(again, GITHUB_RUN_ID="4343")
+        release = self.release_for("v0.3.0")
+        self.assertFalse(release["draft"])
+        self.assertEqual(self.fake.asset_names(release).count(RELEASE_MANIFEST), 1)
+        renewed = json.loads(self.published_file("v0.3.0", RELEASE_MANIFEST))
+        self.assertEqual(renewed["workflowRun"], "4343")
+        self.assertEqual({key: value for key, value in renewed.items() if key not in ("workflowRun", "main")},
+                         {key: value for key, value in json.loads(earlier).items() if key not in ("workflowRun", "main")})
+        # Only the manifest was replaced; the six files were never uploaded again.
+        deleted = [write for write in self.fake.writes if write[1] == "DELETE"]
+        self.assertEqual(len(deleted), 1)
+        self.assertIn("/releases/assets/", deleted[0][2])
+
+    def test_record_and_finalize_trust_only_the_manifest_prepare_sealed(self) -> None:
+        prepared, _ = self.prepare("0.3.0")
+        sealed = self.output(prepared, "release_manifest_sha256")
+        cases = {}
+
+        def missing(checkout: Path) -> dict[str, str]:
+            return {"RELEASE_MANIFEST_SHA256": ""}
+        cases["no SHA-256 handed on"] = (missing, "was not handed on")
+
+        def rewritten(checkout: Path) -> dict[str, str]:
+            # A consistent artifact, manifest and state alike, that `prepare` did not seal.
+            out = checkout / "build/release-prepared"
+            path = out / "assets" / RELEASE_MANIFEST
+            manifest = json.loads(path.read_bytes())
+            data = (json.dumps({**manifest, "prerelease": False}, indent=2, sort_keys=True) + "\n").encode()
+            path.write_bytes(data)
+            state = json.loads((out / "release-state.json").read_text())
+            state["prerelease"] = False
+            state["releaseManifest"]["sha256"] = hashlib.sha256(data).hexdigest()
+            state["releaseManifest"]["size"] = len(data)
+            (out / "release-state.json").write_text(json.dumps(state))
+            return {}
+        cases["a manifest prepare did not seal"] = (rewritten, "is not the one `prepare` sealed")
+
+        def substituted(checkout: Path) -> dict[str, str]:
+            # The sealed bytes under another name, which the state names, and other bytes under the
+            # manifest's own name: the bytes checked must be the bytes read.
+            out = checkout / "build/release-prepared"
+            path = out / "assets" / RELEASE_MANIFEST
+            (out / "assets" / "sealed-copy.json").write_bytes(path.read_bytes())
+            manifest = json.loads(path.read_bytes())
+            path.write_bytes((json.dumps({**manifest, "workflowRun": "9999"}, indent=2, sort_keys=True) + "\n").encode())
+            state = json.loads((out / "release-state.json").read_text())
+            state["releaseManifest"]["name"] = "sealed-copy.json"
+            (out / "release-state.json").write_text(json.dumps(state))
+            return {}
+        cases["the sealed manifest under another name"] = (substituted, f"names another release manifest than {RELEASE_MANIFEST}")
+
+        def altered(checkout: Path) -> dict[str, str]:
+            # Other bytes under the manifest's name, the state unchanged.
+            path = checkout / "build/release-prepared/assets" / RELEASE_MANIFEST
+            manifest = json.loads(path.read_bytes())
+            path.write_bytes((json.dumps({**manifest, "workflowRun": "9999"}, indent=2, sort_keys=True) + "\n").encode())
+            return {}
+        cases["an altered manifest"] = (altered, f"{RELEASE_MANIFEST} in the artifact is not the file the gate sealed")
+
+        def contradicted(checkout: Path) -> dict[str, str]:
+            out = checkout / "build/release-prepared"
+            state = json.loads((out / "release-state.json").read_text())
+            state["prerelease"] = False
+            (out / "release-state.json").write_text(json.dumps(state))
+            return {}
+        cases["a state the manifest does not describe"] = (contradicted, "does not describe the release that was handed on: prerelease")
+
+        for case, (change, reason) in cases.items():
+            for phase in ("record", "finalize"):
+                with self.subTest(case=case, phase=phase):
+                    checkout = self.handed_on(prepared, f"{phase}-{len(self.outputs)}")
+                    self.assertEqual(self.sealed[checkout], sealed)
+                    refused = self.phase(checkout, phase, ok=False, **change(checkout))
+                    self.assertIn(reason, refused.stderr)
+        self.assertEqual(self.fake.writes, [])
+
+    def test_a_plan_without_ci_evidence_seals_no_release_manifest(self) -> None:
+        checkout = self.fixture.clone("prepare")
+        self.phase(checkout, "plan")
+        self.phase(checkout, "commit")
+        plan_file = checkout / "build/release-prepared/release-plan.json"
+        planned = json.loads(plan_file.read_text())
+        plan_file.write_text(json.dumps({**planned, "ciRecord": None}))
+        committed = json.loads((checkout / "build/release-prepared/commit.json").read_text())
+        git(checkout, "checkout", "--quiet", "--detach", committed["commit"])
+        assets = gate_bundle(checkout, checkout.parent / "gate-assets", "0.3.0", committed["commit"])
+        refused = self.phase(checkout, "seal", str(assets), ok=False)
+        self.assertIn("no CI evidence for the base commit, so no release manifest is made", refused.stderr)
+        self.assertFalse((checkout / "build/release-prepared/release-state.json").exists())
 
     def test_the_release_needs_a_credential_to_write(self) -> None:
         prepared, _ = self.prepare("0.3.0")
