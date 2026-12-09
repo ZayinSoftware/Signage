@@ -168,10 +168,12 @@ A version is **unresolved** from the moment its tag or `release/v<version>` bran
 these holds ([ADR 0016](architecture/decisions/0016-github-native-releases-with-a-signed-release-authorization.md)
 decision 7):
 
-- **Finished.** Its release is published and immutable, and holds its release manifest, its
-  authorization, and exactly the files that manifest names, with the SHA-256 it gives each. The
-  authorization, downloaded as anyone downloads it, verifies over that manifest with Ekklesia's pinned
-  verifier, as an installer verifies it. A published release alone does not finish a version.
+- **Finished.** It is installable under Ekklesia's checks. Its release is published and immutable, and
+  holds its release manifest, its authorization, and exactly the files that manifest names, with the
+  SHA-256 it gives each. The authorization, downloaded as anyone downloads it, verifies over that
+  manifest with Ekklesia's pinned verifier, as an installer verifies it. As the installer also checks,
+  its tag and its release branch both name the release commit that manifest names, whose only parent
+  is the manifest's base, in `main`'s history. A published release alone does not finish a version.
 - **Resolved by the maintainer.** `.github/unfinished-releases.txt` on `main` lists it. Only a reviewed
   pull request with the maintainer's code-owner review changes that file.
 
@@ -179,7 +181,10 @@ Another unresolved version stops every run. Finish it by running the release aga
 (or, once its run has signed, by re-running that run's failed jobs), or resolve it in the record.
 `plan` checks this, and `record` checks it again against `main` as it is then, before it writes
 anything. Evidence that cannot be read is a refusal. A version the record lists is **spent**: no run
-records, authorizes, keeps or publishes it, and the next release takes the next version.
+records, authorizes, keeps or publishes it, and the next release takes the next version. `authorize`
+and `finalize` read the record on `main` again before anything else, and a record they cannot read,
+or one with a line that is not one of the two forms below, stops them: whether the version is spent
+cannot be told from it. A `main` with no record at all lists nothing.
 
 The record has two resolutions, one line each. A `#` starts a comment, so a reason never holds one:
 
@@ -246,10 +251,11 @@ reads what exists and finishes the release. The run's log says where it stopped.
 | --- | --- | --- |
 | Refused (the message says why), or any `prepare` step | nothing | Fix the cause and run again. No version is spent |
 | **Plan** or **Record**: "v<version> is still unresolved" | another version's tag or release branch, and perhaps its draft | Finish that version: run the release again with it, or re-run the failed jobs of the run that authorized it. If it can never be finished, resolve it in `.github/unfinished-releases.txt` ([One release at a time](#one-release-at-a-time)) |
-| **Plan** or **Record**: "v<version>'s published release does not finish it" | a published release that is not immutable, holds other files, or whose authorization does not verify | Tell the maintainer. No run can finish it, and it stops every run until the maintainer looks at it, removes it if nobody may rely on it, and records the version ([One release at a time](#one-release-at-a-time)) |
+| **Plan** or **Record**: "v<version>'s published release does not finish it" | a published release that is not immutable, holds other files, whose authorization does not verify, or whose tag or release branch is missing or names another commit | Tell the maintainer. No run can finish it, and it stops every run until the maintainer looks at it, removes it if nobody may rely on it, and records the version ([One release at a time](#one-release-at-a-time)) |
 | **Plan** or **Record**: "... records <version> as abandoned, but it has a release authorization" | an authorized version recorded as abandoned | Correct the record: finish the version, or record it `unavailable` with its bundle and release manifest |
 | **Plan** or **Record**: "... records <version> as unavailable, but main has no ...", "is not the release manifest it names", or "does not verify" | a record whose files on `main` are missing or wrong | Add or correct the named file on `main` in a reviewed pull request |
 | **Plan**: "Version <version> was abandoned" or "is recorded unavailable"; **Authorize** or **Finalize**: "the version is spent" | the spent version's traces | Nothing more is released as that version: release the next one |
+| **Authorize** or **Finalize**: "... is not a record this run can read" | the version's tag, branch and draft | Correct `.github/unfinished-releases.txt` on `main` in a reviewed pull request, then re-run the failed jobs |
 | **Record**: "Ruleset ... restricts creating ..." | nothing | Make the release App a bypass actor of that ruleset ([Settings the release needs](#settings-the-release-needs)), run again |
 | **Record**: "main has moved" | nothing | Run again: a new run releases `main`'s current tip |
 | **Record** or **Finalize**: "has other bytes than the artifact" | a draft release with a stray file | Delete the named file from the **draft** on GitHub, run again |
@@ -366,8 +372,9 @@ Ekklesia's own code, taken from the Core commit `ci/platform-main.env` pins (rel
 reused by a rerun, kept on a parentless `release-authorization/v<version>` commit only while the
 rulesets an administrator verified protect it, and published, a new run of a kept version publishing
 the kept files, and every refusal on the way. One release at a time is tested the same way: the
-earlier releases are finished only while their authorizations verify, an unfinished version stops the
-next one until main's record resolves it, an authorized version is never accepted as abandoned, an
+earlier releases are finished only while their authorizations verify and their tags and release
+branches name the commit they authorize, an unfinished version stops the next one until main's record
+resolves it, a record `main` breaks after `record` stops `authorize` and `finalize`, an authorized version is never accepted as abandoned, an
 `unavailable` record holds only with its bundle and manifest on main, and a version the record lists
 is never authorized or published. `SIGNAGE_TEST_GH_ARCHIVE` may name an already acquired verifier archive. It
 also tests the GitHub client's own rules

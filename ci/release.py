@@ -495,17 +495,34 @@ def recorded_manifest_path(version: str) -> str:
 
 
 def file_at(env: Environment, commit: str, path: str) -> bytes | None:
-    """A file's exact bytes as `commit` holds it, or None when it holds none."""
+    """A file's exact bytes as `commit` holds it, or None only when `commit` has nothing at `path`. What
+    cannot be read is a refusal, never "no file": a commit that cannot be read, or something at `path`
+    that is not a regular file."""
+    try:
+        listed = git_bytes(env, "ls-tree", "-z", commit, "--", path)
+    except RuntimeError:
+        raise Refused([f"{path} could not be read from commit {commit[:8]}."]) from None
+    if not listed:
+        return None
+    mode, kind = listed.split(b" ", 2)[:2]
+    if kind != b"blob" or mode not in (b"100644", b"100755"):
+        raise Refused([f"{path} on commit {commit[:8]} is not a regular file."])
     try:
         return git_bytes(env, "show", f"{commit}:{path}")
     except RuntimeError:
-        return None
+        raise Refused([f"{path} could not be read from commit {commit[:8]}."]) from None
 
 
 def record_at(env: Environment, commit: str) -> tuple[list[Resolved], list[str]]:
-    """The maintainer's record as `commit` holds it. A commit without one lists nothing, which only leaves
-    more versions unresolved: it can never let a release through."""
-    return unfinished_releases((file_at(env, commit, UNFINISHED_RELEASES_FILE) or b"").decode("utf-8", "replace"))
+    """The maintainer's record as `commit` holds it, and what is wrong with it. A commit with no record
+    at all lists nothing, which only leaves more versions unresolved. A record that cannot be read is a
+    refusal, and one that is not UTF-8 text is a problem, never an empty record."""
+    data = file_at(env, commit, UNFINISHED_RELEASES_FILE)
+    try:
+        text = (data or b"").decode("utf-8")
+    except UnicodeDecodeError:
+        return [], [f"{UNFINISHED_RELEASES_FILE} is not UTF-8 text."]
+    return unfinished_releases(text)
 
 
 def main_commit(env: Environment) -> str:
@@ -515,8 +532,14 @@ def main_commit(env: Environment) -> str:
 
 
 def spent_problems(env: Environment, version: str) -> list[str]:
-    """A version main's record resolves is spent: no run authorizes, keeps or publishes it."""
-    found = recorded_as(record_at(env, main_commit(env))[0], version)
+    """A version main's record resolves is spent: no run authorizes, keeps or publishes it. A record on
+    main that does not hold stops the run too: whether the version is spent cannot be told from it."""
+    records, problems = record_at(env, main_commit(env))
+    if problems:
+        return [f"{UNFINISHED_RELEASES_FILE} on main is not a record this run can read, so whether {version} is spent "
+                "cannot be told: nothing is authorized or published until a reviewed pull request corrects it. "
+                f"{ONE_RELEASE_AT_A_TIME}", *problems]
+    found = recorded_as(records, version)
     return [] if found is None else [
         f"{UNFINISHED_RELEASES_FILE} on main records {version} as {found.resolution}: the version is spent, and no run "
         f"authorizes or publishes it (ADR 0016 decision 7). {ONE_RELEASE_AT_A_TIME}"]
@@ -551,12 +574,14 @@ def verified_over(env: Environment, code: Code, version: str, bundle: bytes, man
     return []
 
 
-def finished_problems(env: Environment, code: Code, release: dict) -> list[str]:
-    """Why a published release does not finish its version, or nothing (ADR 0016 decision 7). It is
-    immutable; it holds its release manifest, its authorization bundle and exactly the files that
-    manifest names, each with the SHA-256 the manifest gives it; and the bundle, read as anyone reads
-    it, verifies over that manifest with Ekklesia's pinned verifier. A published release alone does not
-    finish a version."""
+def finished_problems(env: Environment, code: Code, release: dict, refs: dict[str, str]) -> list[str]:
+    """Why a published release does not finish its version, or nothing (ADR 0016 decision 7): finished
+    is installable under Ekklesia's checks. It is immutable; it holds its release manifest, its
+    authorization bundle and exactly the files that manifest names, each with the SHA-256 the manifest
+    gives it; the bundle, read as anyone reads it, verifies over that manifest with Ekklesia's pinned
+    verifier; and, as Ekklesia's installer checks them, the tag and the release branch (`refs`, as the
+    server lists them) both name the commit the manifest names, whose only parent is its base, in
+    main's history. A published release alone does not finish a version."""
     tag = str(release.get("tag_name"))
     if release.get("immutable") is not True:
         return ["it is not immutable"]
@@ -582,7 +607,32 @@ def finished_problems(env: Environment, code: Code, release: dict) -> list[str]:
         name = str(asset.get("name"))
         if name in sealed and asset_sha256(env, asset) != sealed[name]:
             return [f"its {name} is not the file its {RELEASE_MANIFEST} names"]
-    return verified_over(env, code, tag.removeprefix("v"), bundle_bytes, manifest_bytes)
+    problems = verified_over(env, code, tag.removeprefix("v"), bundle_bytes, manifest_bytes)
+    return problems or installed_problems(env, tag, str(manifest.get("commit")), str(manifest.get("base")), refs)
+
+
+def installed_problems(env: Environment, tag: str, commit: str, base: str, refs: dict[str, str]) -> list[str]:
+    """What Ekklesia's installer refuses of a release whose authorization verified, from Git as the server
+    holds it: its tag and its release branch must both name the verified release commit, whose only
+    parent is the verified base, which is in main's history."""
+    for ref in (f"refs/tags/{tag}", f"refs/heads/release/{tag}"):
+        at = refs.get(ref)
+        if at is None:
+            return [f"{ref} does not exist, and an installer needs it at the release commit {commit[:8]} its "
+                    "authorization names"]
+        if at != commit:
+            return [f"{ref} is at {at[:8]}, not the release commit {commit[:8]} its authorization names"]
+    main_tip = refs.get("refs/heads/main")
+    try:
+        git(env, "fetch", "--quiet", "--no-tags", env.remote, f"refs/tags/{tag}", "refs/heads/main", authenticated=True)
+        parents = git(env, "rev-list", "--parents", "-n", "1", commit).split()
+    except RuntimeError:
+        return [f"the history of its release commit {commit[:8]} could not be read"]
+    if parents != [commit, base]:
+        return [f"its release commit {commit[:8]} does not have the base {base[:8]} its authorization names as its only parent"]
+    if main_tip is None or not is_ancestor(env, base, main_tip):
+        return [f"its base {base[:8]} is not in main's history"]
+    return []
 
 
 def stored_bundle(entry: object) -> bytes | None:
@@ -686,7 +736,7 @@ def one_release_at_a_time(env: Environment, version: str, refs: dict[str, str], 
         if other == version or recorded_as(records, other) is not None:
             continue
         published, _ = releases_for_tag(releases, f"v{other}")
-        why = ["it has no published release"] if published is None else finished_problems(env, code, published)
+        why = ["it has no published release"] if published is None else finished_problems(env, code, published, refs)
         if why:
             unresolved.append(other)
             if published is not None:

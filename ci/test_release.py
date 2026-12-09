@@ -215,8 +215,8 @@ IDENTITY = {
 
 class Fixture:
     """GitHub's `ZayinSoftware/Signage`, whose main holds Signage's real versioned files at `0.0.0-development`
-    (ADR 0010), with releases v0.1.5 and v0.2.0, each tagged on a release commit off main and published
-    with its authorization, as the workflow finishes them: released versions exist only in tags and
+    (ADR 0010), with releases v0.1.5 and v0.2.0, each with its tag and release branch on a release commit
+    off main and published with its authorization, as the workflow finishes them: released versions exist only in tags and
     releases, never on main. The test's own pushes go through the file system and stand in for merges
     through main's queue."""
 
@@ -241,17 +241,20 @@ class Fixture:
         self.merge("feat: the 0.2.0 work", 20, push=False)
         self.tag_release("0.2.0")
         self.merge("feat: adopt manifest 10", 34, push=False)
-        git(self.seed, "push", "--quiet", str(self.origin), "main", "--tags")
+        git(self.seed, "push", "--quiet", str(self.origin), "main")
+        for version in ("0.1.5", "0.2.0"):
+            self.push_release(version)
         self.passed(self.main())
         for version, run_id in (("0.1.5", "1015"), ("0.2.0", "1020")):
             self.finished(version, run_id)
 
-    def finished(self, version: str, run_id: str, **fields: object) -> dict:
+    def finished(self, version: str, run_id: str, base: str | None = None, **fields: object) -> dict:
         """The published release `finalize` leaves for a version tagged here: immutable, with the six
-        files, its release manifest, and the authorization signed for them by the run that made it."""
+        files, its release manifest, and the authorization signed for them by the run that made it, at
+        `base` (the release commit's parent unless another is named)."""
         tag = f"v{version}"
         commit = git(self.seed, "rev-parse", f"{tag}^{{commit}}")
-        base = git(self.seed, "rev-parse", f"{commit}^")
+        base = base or git(self.seed, "rev-parse", f"{commit}^")
         with tempfile.TemporaryDirectory() as scratch:
             built = gate_bundle(self.seed, Path(scratch) / "assets", version, commit)
             files = {path.name: path.read_bytes() for path in sorted(built.iterdir())}
@@ -290,13 +293,19 @@ class Fixture:
         """main's record of unfinished versions, with these lines."""
         return self.commit_files({UNFINISHED: ("".join(f"{line}\n" for line in lines)).encode()})
 
-    def tag_release(self, version: str) -> None:
-        """A release commit off main's tip (the version edit, nothing else), tagged, as the workflow makes it."""
-        git(self.seed, "checkout", "--quiet", "--detach")
+    def tag_release(self, version: str, at: str = "main") -> None:
+        """A release commit off main's tip, or off `at` (the version edit, nothing else), tagged, as the
+        workflow makes it."""
+        git(self.seed, "checkout", "--quiet", "--detach", at)
         self.set_version(self.seed, version)
         git(self.seed, "commit", "--quiet", "-am", f"chore(release): {version}")
         git(self.seed, "tag", f"v{version}")
         git(self.seed, "checkout", "--quiet", "main")
+
+    def push_release(self, version: str) -> None:
+        """The version's tag, and its release branch at the same commit, on the server, as `record` makes them."""
+        git(self.seed, "push", "--quiet", str(self.origin), f"refs/tags/v{version}",
+            f"refs/tags/v{version}:refs/heads/release/v{version}")
 
     @staticmethod
     def set_version(checkout: Path, version: str) -> None:
@@ -691,8 +700,8 @@ class ReleaseTest(unittest.TestCase):
     def test_existing_versions_and_malformed_requests_are_refused(self) -> None:
         checkout = self.fixture.clone("refused")
         cases = {
-            "0.2.0": "already exists",
-            "0.1.5": "already exists",
+            "0.2.0": "Version 0.2.0 is already released: tag v0.2.0 and its published release exist.",
+            "0.1.5": "Version 0.1.5 is already released: tag v0.1.5 and its published release exist.",
             "v0.3.0": "is not a release version",
             "0.3": "is not a release version",
             "0.3.0-rc.1": "is not a release version",
@@ -1759,15 +1768,17 @@ class ReleaseTest(unittest.TestCase):
             self.assertEqual(git(self.fixture.origin, "rev-parse", f"{committed['commit']}^"), main)
             self.assertEqual(json.loads(git(self.fixture.origin, "show", f"v{version}:package.json"))["version"], version)
         # main is exactly where it was, still states the development version, and nothing followed:
-        # no pull request, no branch but each version's release branch and kept authorization.
+        # no pull request, no branch but each version's release branch and kept authorization (the earlier
+        # releases' branches were there before).
         self.assertEqual(self.fixture.main(), main)
         self.assertEqual(json.loads(git(self.fixture.origin, "show", "main:package.json"))["version"],
                          versions.DEVELOPMENT_VERSION)
         self.assertFalse(any("/pulls" in path for _, _, path in self.fake.writes))
         branches = sorted(ref for ref in self.fixture.refs() if ref.startswith("refs/heads/"))
-        self.assertEqual(branches, sorted(["refs/heads/main", *(f"refs/heads/{kind}/v{version}"
-                                                                for kind in ("release", "release-authorization")
-                                                                for version in ("0.3.0", "0.3.1", "0.4.0"))]))
+        self.assertEqual(branches, sorted(["refs/heads/main", "refs/heads/release/v0.1.5", "refs/heads/release/v0.2.0",
+                                           *(f"refs/heads/{kind}/v{version}"
+                                             for kind in ("release", "release-authorization")
+                                             for version in ("0.3.0", "0.3.1", "0.4.0"))]))
 
     def test_a_main_that_states_a_release_version_is_refused(self) -> None:
         versions.apply(self.fixture.seed, "0.3.0")
@@ -1856,6 +1867,77 @@ class ReleaseTest(unittest.TestCase):
         replace(notice, original)
         # As finalize left it, it finishes v0.2.0 again.
         self.phase(self.fixture.clone("plan-restored"), "plan")
+
+    def test_a_published_release_finishes_its_version_only_where_an_installer_takes_it(self) -> None:
+        # Finished is installable under Ekklesia's checks: the tag and the release branch both name the
+        # commit the authorization names, whose only parent is its base, in main's history.
+        commit, other = self.fixture.refs()["refs/tags/v0.2.0"], self.fixture.refs()["refs/tags/v0.1.5"]
+
+        def refused_because(tag: str, reason: str) -> None:
+            said = self.plan_refused("0.3.0")
+            self.assertIn(f"{tag} is still unresolved", said)
+            self.assertIn(f"{tag}'s published release does not finish it: {reason}", said)
+
+        for ref in ("refs/tags/v0.2.0", "refs/heads/release/v0.2.0"):
+            self.fake.git("update-ref", "-d", ref)
+            refused_because("v0.2.0", f"{ref} does not exist, and an installer needs it at the release commit "
+                                      f"{commit[:8]} its authorization names")
+            self.fake.git("update-ref", ref, other)
+            refused_because("v0.2.0", f"{ref} is at {other[:8]}, not the release commit {commit[:8]} its "
+                                      "authorization names")
+            self.fake.git("update-ref", ref, commit)
+
+        # Signed for a base that is in main's history, but not the release commit's parent.
+        root = git(self.fixture.seed, "rev-list", "--max-parents=0", "main")
+        self.fixture.tag_release("0.2.5")
+        self.fixture.push_release("0.2.5")
+        self.fixture.finished("0.2.5", "1025", base=root)
+        released = self.fixture.refs()["refs/tags/v0.2.5"]
+        refused_because("v0.2.5", f"its release commit {released[:8]} does not have the base {root[:8]} its "
+                                  "authorization names as its only parent")
+        for ref in ("refs/tags/v0.2.5", "refs/heads/release/v0.2.5"):
+            self.fake.git("update-ref", "-d", ref)
+
+        # A release commit off a commit main never took.
+        seed = self.fixture.seed
+        git(seed, "checkout", "--quiet", "--detach", "main")
+        git(seed, "commit", "--quiet", "--allow-empty", "-m", "feat: never merged")
+        side = git(seed, "rev-parse", "HEAD")
+        git(seed, "checkout", "--quiet", "main")
+        self.fixture.tag_release("0.2.6", at=side)
+        self.fixture.push_release("0.2.6")
+        self.fixture.finished("0.2.6", "1026")
+        refused_because("v0.2.6", f"its base {side[:8]} is not in main's history")
+        for ref in ("refs/tags/v0.2.6", "refs/heads/release/v0.2.6"):
+            self.fake.git("update-ref", "-d", ref)
+        # As finalize left them, the earlier releases finish their versions again.
+        self.phase(self.fixture.clone("plan-restored"), "plan")
+
+    def test_a_record_main_breaks_after_record_stops_authorize_and_finalize(self) -> None:
+        # `authorize` and `finalize` read main's record again. One they cannot read never reads as one
+        # that does not list this version.
+        prepared, _ = self.prepare("0.3.0")
+        publish = self.publish(prepared, finalize=False)
+        self.verify(prepared, publish)
+        unreadable = f"{UNFINISHED} on main is not a record this run can read, so whether 0.3.0 is spent cannot be told"
+        line = "0.3.0 abandoned 2026-13-40 started by mistake"
+        self.fixture.record(line)
+        said = self.authorize(prepared, publish, ok=False).stderr
+        self.assertIn(unreadable, said)
+        self.assertIn(f'{UNFINISHED} has "{line}", which is not "<version> abandoned <YYYY-MM-DD> <reason>".', said)
+        self.assertIn(unreadable, self.phase(publish, "finalize", ok=False).stderr)
+        self.fixture.commit_files({UNFINISHED: b"0.3.0 abandoned 2026-12-09 started by mistake \xff\n"})
+        said = self.authorize(prepared, publish, ok=False).stderr
+        self.assertIn(unreadable, said)
+        self.assertIn(f"{UNFINISHED} is not UTF-8 text.", said)
+        self.fixture.commit_files({UNFINISHED: None, f"{UNFINISHED}/0.3.0": b"0.3.0 abandoned 2026-12-09 started by mistake\n"})
+        said = self.phase(publish, "finalize", ok=False).stderr
+        self.assertIn(f"{UNFINISHED} on commit ", said)
+        self.assertIn(" is not a regular file.", said)
+        # Nothing was signed, kept or published.
+        self.assertEqual(self.stored(), 0)
+        self.assertNotIn(AUTHORIZATION_REF, self.fixture.refs())
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
 
     def test_the_record_must_be_readable(self) -> None:
         self.fixture.record("0.3.0 withdrawn 2026-12-09 it was deprecated")

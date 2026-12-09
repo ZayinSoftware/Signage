@@ -24,10 +24,12 @@ name: Release Signage
 #   * The version must be the next patch, minor, or major after every tag and every published release.
 #     An existing version is never reused, a tag is never moved.
 #   * One release at a time (ADR 0016 decision 7): every other version whose tag or release branch
-#     exists must be finished (published, immutable, and its authorization verifies with Ekklesia's
-#     pinned verifier) or resolved in main's .github/unfinished-releases.txt, and every line of that
+#     exists must be finished (installable under Ekklesia's checks: published, immutable, its
+#     authorization verifies with Ekklesia's pinned verifier, and its tag and release branch name the
+#     commit it authorizes) or resolved in main's .github/unfinished-releases.txt, and every line of that
 #     record must hold. A version it records is spent. `plan` checks it, and `record` again before it
-#     writes anything; `authorize` and `finalize` never authorize or publish a version it records.
+#     writes anything; `authorize` and `finalize` never authorize or publish a version it records, nor
+#     run while that record cannot be read.
 #   * The main commit being released must have passed all the checks main requires, run by the GitHub
 #     Actions app for ci.yml on that commit (Ekklesia ADR 0108 §3).
 #   * `prepare` has a read-only token. It builds the release commit (main's tip plus the version edit
