@@ -4,10 +4,10 @@
 > until the maintainer enables publishing (Ekklesia ADR 0105 §3). [ADR 0016](architecture/decisions/0016-github-native-releases-with-a-signed-release-authorization.md)
 > decides how Signage releases on GitHub, and lands in slices. This page describes what is implemented:
 > the GitHub calls, Signage's own release App, the release manifest, `verify`, the signed release
-> authorization (`authorize`, and `finalize` keeping and verifying it), and the maintainer's record of
-> unfinished versions ([One release at a time](#one-release-at-a-time)). `abandon`, which removes the
-> leftover draft of a version that record resolves, follows, and this page grows with it. `prepare`,
-> `record`, `authorize` and `finalize` take Ekklesia's release authorization code from the released Core
+> authorization (`authorize`, and `finalize` keeping and verifying it), the maintainer's record of
+> unfinished versions ([One release at a time](#one-release-at-a-time)), and `abandon`, which deletes
+> the leftover draft of a version that record resolves. `abandon` refuses every run too. `prepare`,
+> `record`, `authorize`, `finalize` and `abandon` take Ekklesia's release authorization code from the released Core
 > `ci/platform.env` pins, which is `v0.2.10` until Ekklesia's first release made on GitHub. That tag is
 > not on GitHub, so a run fails closed at its first fetch, and nothing is signed, until the pin names a
 > Core released on GitHub.
@@ -37,6 +37,7 @@ GitHub; [ADR 0010](architecture/decisions/0010-versions-come-from-releases-not-m
    | **Notes** | Optional. Empty: the draft's notes, or notes generated from the pull requests merged since the last release. Markdown; `\n` starts a new line |
    | **Pre-release** | Ticked (the default before 1.0) |
    | **Dry run** | Tick it to rehearse: everything below is checked and built, nothing is changed |
+   | **Abandon** | Leave it unticked. It deletes a resolved version's draft instead of releasing ([Abandon a version](#abandon-a-version)), and is refused with **Dry run** |
 
 4. Approve the `record` job, then the `authorize` job, then the `finalize` job, when GitHub asks: they
    run in the `release` environment, which waits for the maintainer's approval (ADR 0016 decision 2).
@@ -75,6 +76,7 @@ prepare (read-only token)                                          release envir
 | **verify** (job) | Read-only: the job's own `contents: read` token, no environment and no App token ([ADR 0017](architecture/decisions/0017-verify-reads-the-draft-through-records-read-back.md)). A read-only token cannot see a draft, so it checks the draft's files as `record` read them back: exactly the files the sealed release manifest names, each once, byte for byte, with the digest GitHub lists. Then it checks again what it can prove for itself: the tag and `release/v<version>` are the release commit, which is the manifest's base with only the version edit; the read-back package names the version and that commit and carries its manifest; and Ekklesia's redistribution gate (`ekklesia-corresponding-source verify`), with the tools the tag locks, passes the read-back package, corresponding source and metadata |
 | **authorize** (job) | Signs the [release authorization](#the-release-authorization), with the job's own ID token and no App token or secret. Checks who started this attempt and the release manifest's SHA-256, and that `main`'s record does not list the version, fetches Ekklesia's release authorization code from the released Core `ci/platform.env` pins, and looks for an earlier authorization of the version, in its kept copy and then in GitHub's attestation store, with its read-only token. With none, it signs from a run at the release manifest's base, through `actions/attest`; with one of exactly this release, it signs nothing and hands that one on. Either way it verifies the authorization with Ekklesia's pinned verifier over every file, as an installer does, and hands it on with its SHA-256 |
 | **finalize** (job) | Checks who started this attempt and the release manifest's SHA-256, and that `main`'s record does not list the version, fetches Ekklesia's code and verifier before it holds a credential, then, with the release App's token: verifies everything again, takes the authorization only at the SHA-256 `authorize` reported, keeps it with every file it signed on `release-authorization/v<version>`, publishes the release with it as the release manifest classifies it (GitHub's latest release only moves forward, never to a pre-release), and reads it back **without** a credential until GitHub reports it published and immutable, with every file's exact bytes and the authorization verifying over what anyone downloads |
+| **abandon** (job, instead of a release) | Only with **Abandon** ticked, on `main`, and nothing else runs. Checks who started this attempt, fetches Ekklesia's code and verifier before it holds a credential, then, with the release App's token: refuses unless `main`'s record lists the version and every line of it holds, then deletes the version's drafts. The tag and the release branch stay ([Abandon a version](#abandon-a-version)) |
 
 The release files are, for version `X.Y.Z`:
 
@@ -219,7 +221,28 @@ The record has two resolutions, one line each. A `#` starts a comment, so a reas
 No published release may name a recorded version, because no release run made it: look at it before
 running again. A version whose authorization was signed, but whose release manifest survives nowhere,
 cannot be recorded. It stays unresolved and stops every run until the maintainer decides it in a new
-ADR. `abandon`, which removes a resolved version's leftover draft, follows in the next slice.
+ADR.
+
+### Abandon a version
+
+Once `main`'s record resolves a version, its draft release is a leftover. **Abandon** deletes it:
+
+1. Record the version in `.github/unfinished-releases.txt` through a reviewed pull request, as above,
+   and merge it.
+2. **Actions → Release Signage → Run workflow**, on `main`, with the version and **Abandon** ticked,
+   and **Dry run** not ticked: abandon deletes, so a run with both is refused before any credential
+   exists. Nothing else runs: no `prepare`, no release.
+3. Approve the `abandon` job when GitHub asks. It runs in the `release` environment with the release
+   App's token.
+
+It refuses unless `main`'s record lists the version and every line of that record holds, checked as
+every run checks it, with the drafts the App's token sees: no published release names a recorded
+version, and an `abandoned` one has no authorization, in the kept copy, on a draft, or in GitHub's
+attestation store. So it never deletes the draft of an authorized version recorded `abandoned`, and
+never the draft of an `unavailable` one until `main` holds its bundle and release manifest. Then it
+deletes every draft of the version. The tag, the release branch and any kept copy stay, and the version
+stays spent. Deleting a draft resolves nothing by itself: the record does. Running it again deletes
+nothing more.
 
 ### The version files
 
@@ -242,7 +265,7 @@ claims, never a side effect of a release. Never edit the version files by hand t
 
 ## When a release fails
 
-Nothing is ever deleted, moved, or overwritten, so **run the workflow again with the same version**: it
+A release run never deletes, moves, or overwrites anything, so **run the workflow again with the same version**: it
 reads what exists and finishes the release. The run's log says where it stopped. Once a run's
 `authorize` job has signed, **re-run that run's failed jobs** instead
 ([One authorization per version](#one-authorization-per-version)).
@@ -256,6 +279,7 @@ reads what exists and finishes the release. The run's log says where it stopped.
 | **Plan** or **Record**: "... records <version> as unavailable, but main has no ...", "is not the release manifest it names", or "does not verify" | a record whose files on `main` are missing or wrong | Add or correct the named file on `main` in a reviewed pull request |
 | **Plan**: "Version <version> was abandoned" or "is recorded unavailable"; **Authorize** or **Finalize**: "the version is spent" | the spent version's traces | Nothing more is released as that version: release the next one |
 | **Authorize** or **Finalize**: "... is not a record this run can read" | the version's tag, branch and draft | Correct `.github/unfinished-releases.txt` on `main` in a reviewed pull request, then re-run the failed jobs |
+| **Abandon**: "<version> is not recorded", or a line of the record that does not hold | the version's tag, branch and draft, unchanged | Record the version, or correct the named line, through a reviewed pull request, then run **Abandon** again |
 | **Record**: "Ruleset ... restricts creating ..." | nothing | Make the release App a bypass actor of that ruleset ([Settings the release needs](#settings-the-release-needs)), run again |
 | **Record**: "main has moved" | nothing | Run again: a new run releases `main`'s current tip |
 | **Record** or **Finalize**: "has other bytes than the artifact" | a draft release with a stray file | Delete the named file from the **draft** on GitHub, run again |
@@ -315,7 +339,7 @@ The maintainer makes these before the first release; nothing in the workflow con
 | Where | What | Needs |
 | --- | --- | --- |
 | `.github/release-maintainers.txt` | who may run a release | a reviewed change to `main` |
-| A GitHub App owned by the organization, installed on this repository only | the only credential that pushes `release/v*`, `release-authorization/v*` and the tags and manages releases, in `record` and `finalize` | **Contents: Read and write** and nothing else. Never give it push access to `main` |
+| A GitHub App owned by the organization, installed on this repository only | the only credential that pushes `release/v*`, `release-authorization/v*` and the tags and manages releases, in `record`, `finalize` and `abandon` | **Contents: Read and write** and nothing else. Never give it push access to `main` |
 | Variable `SIGNAGE_RELEASE_APP_ID` | the App's numeric ID, by which `plan` and `record` find it among the rulesets' bypass actors | the repository's Actions variables |
 | Variable `SIGNAGE_RELEASE_APP_CLIENT_ID` | the App's client ID, to mint its token | the repository's Actions variables |
 | Secret `SIGNAGE_RELEASE_APP_PRIVATE_KEY` | the App's private key | a secret of the `release` environment only |
@@ -374,15 +398,17 @@ rulesets an administrator verified protect it, and published, a new run of a kep
 the kept files, and every refusal on the way. One release at a time is tested the same way: the
 earlier releases are finished only while their authorizations verify and their tags and release
 branches name the commit they authorize, an unfinished version stops the next one until main's record
-resolves it, a record `main` breaks after `record` stops `authorize` and `finalize`, an authorized version is never accepted as abandoned, an
+resolves it, a record `main` breaks after `record` stops `authorize` and `finalize`, an authorized version is never accepted as abandoned, `abandon`
+deletes only the drafts of a version every line of the record resolves and keeps its tag and branch, an
 `unavailable` record holds only with its bundle and manifest on main, and a version the record lists
 is never authorized or published. `SIGNAGE_TEST_GH_ARCHIVE` may name an already acquired verifier archive. It
 also tests the GitHub client's own rules
 (`ci/release_github.py`): the credential goes only to the API and upload hosts, a write never follows a
 redirect, and a read follows one only to GitHub's download hosts. `ci/check-cleanup.sh` checks the
 workflow's structure: the order of its phases, that no job writes with its own token, that only
-`record` and `finalize` hold the App's token, that only `authorize` can sign and holds no secret, that
-these three run in the `release` environment after checking who started the attempt, that Ekklesia's
-code comes only from `ci/platform.env`'s Core, and that a dry run never reaches them. CI runs both
+`record`, `finalize` and `abandon` hold the App's token, that only `authorize` can sign and holds no
+secret, that these four run in the `release` environment after checking who started the attempt, that
+Ekklesia's code comes only from `ci/platform.env`'s Core, that a dry run never reaches them, and that
+`abandon` runs only on `main`, instead of a release, after fetching the verifier. CI runs both
 on every pull request. The real package and its install into Ekklesia are proven by the release's own
 gate, and by a dry run.

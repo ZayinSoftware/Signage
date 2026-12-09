@@ -38,11 +38,15 @@ running it again with the same version.
             release with its bundle as the release manifest classifies it, reads it back anonymously
             until GitHub reports it published and immutable with every file's exact bytes, and verifies
             its authorization over what anyone downloads.
+  abandon   The release App's token, and nothing else runs. Once main's `.github/unfinished-releases.txt`
+            records the version and every line of that record holds, deletes the version's draft
+            releases. Its tag and release branch stay, so the version stays spent (ADR 0016 decision 7).
 
 The release commit is never written to `main` (it is protected): it lives on `release/v<version>` and
 under the tag. `main` states `0.0.0-development` and nothing follows a release (ADR 0010): released
 versions come only from the tags and the published releases. Nothing here forces, deletes, moves,
-or overwrites a ref, a release asset, or a tag. Inputs arrive as environment variables, never as shell.
+or overwrites a ref, a release asset, or a tag. The only releases ever deleted are a second draft
+`record` itself just made, and, by `abandon`, the drafts of a version main's record resolves. Inputs arrive as environment variables, never as shell.
 """
 
 from __future__ import annotations
@@ -695,13 +699,11 @@ def unresolved_problem(found: list[str]) -> str:
             f"starting another. {ONE_RELEASE_AT_A_TIME}")
 
 
-def one_release_at_a_time(env: Environment, version: str, refs: dict[str, str], releases: list[dict],
-                          records: list[Resolved], read_main: Callable[[str], bytes | None], *,
-                          drafts_visible: bool) -> list[str]:
-    """What stops a release of `version` (ADR 0016 decision 7). Every other version whose tag or release
-    branch exists is unresolved until its release is finished (published, immutable, and its
-    authorization verifies) or main's record resolves it; any unresolved version stops this one. Every
-    line of the record is checked on every run:
+def record_problems(env: Environment, code: Code, refs: dict[str, str], releases: list[dict],
+                    records: list[Resolved], read_main: Callable[[str], bytes | None], *,
+                    drafts_visible: bool) -> list[str]:
+    """What is wrong with main's record of unfinished versions, checked line by line on every run
+    (ADR 0016 decision 7):
 
     - no published release names a recorded version: none was made by a release run;
     - an `abandoned` version was never authorized: no kept copy holds an authorization of it, and,
@@ -711,7 +713,6 @@ def one_release_at_a_time(env: Environment, version: str, refs: dict[str, str], 
 
     `refs` are the server's tags, release branches and kept copies; `read_main` reads a file of main."""
     problems: list[str] = []
-    code = Code(env)
     for entry in records:
         tag = f"v{entry.version}"
         where = f"{UNFINISHED_RELEASES_FILE} records {entry.version} as {entry.resolution}"
@@ -728,6 +729,18 @@ def one_release_at_a_time(env: Environment, version: str, refs: dict[str, str], 
                                  f"abandoned: finish it, or record it unavailable. {ONE_RELEASE_AT_A_TIME}", *held])
         else:
             problems.extend(unavailable_problems(env, code, entry, read_main))
+    return problems
+
+
+def one_release_at_a_time(env: Environment, version: str, refs: dict[str, str], releases: list[dict],
+                          records: list[Resolved], read_main: Callable[[str], bytes | None], *,
+                          drafts_visible: bool) -> list[str]:
+    """What stops a release of `version` (ADR 0016 decision 7). Every other version whose tag or release
+    branch exists is unresolved until its release is finished (`finished_problems`) or main's record
+    resolves it; any unresolved version stops this one. Every line of the record must hold
+    (`record_problems`)."""
+    code = Code(env)
+    problems = record_problems(env, code, refs, releases, records, read_main, drafts_visible=drafts_visible)
     traced = {name.removeprefix(prefix) for name in refs for prefix in ("refs/tags/v", "refs/heads/release/v")
               if name.startswith(prefix)}
     unresolved: list[str] = []
@@ -2141,6 +2154,54 @@ def finalize(env: Environment, out: Path, actors: Actors, settle: Settle, sealed
 
 
 # ---------------------------------------------------------------------------------------------------
+# abandon
+# ---------------------------------------------------------------------------------------------------
+
+
+def abandon(env: Environment, actors: Actors, version: str, *, dry_run: bool) -> dict:
+    """Deletes the drafts of a version main's record resolves, with the release App's token (ADR 0016
+    decisions 3 and 7). Refused unless main's record lists the version and every line of it holds,
+    with the drafts this token sees: no published release names a recorded version, and an `abandoned`
+    one has no authorization anywhere. The tag, the release branch and any kept copy stay, so the
+    version stays spent. Deleting a draft resolves nothing by itself: the record does, and an
+    `unavailable` version's record holds on main alone, so its draft can go. It deletes, so it is never
+    a dry run."""
+    if dry_run:
+        raise Refused(["Abandon deletes the version's draft release, and a dry run changes nothing: run Abandon without Dry run."])
+    if not env.token:
+        raise Refused(["Abandoning a release needs a credential."])
+    problems = actor_problems(env, actors)
+    if versions.parse(version) is None:
+        problems.append(f'"{version}" is not a release version. Use MAJOR.MINOR.PATCH, such as 0.3.0: no "v", no suffix.')
+    if problems:
+        raise Refused(problems)
+    tag = f"v{version}"
+    main = main_commit(env)
+    records, problems = record_at(env, main)
+    entry = recorded_as(records, version)
+    if entry is None:
+        problems.append(f"{version} is not recorded in {UNFINISHED_RELEASES_FILE} on main. Record it there first, "
+                        'through a reviewed pull request: "abandoned" when it was never authorized, or "unavailable" '
+                        f"with its authorization bundle and release manifest when it was. {ONE_RELEASE_AT_A_TIME}")
+    refs = remote_refs(env, "refs/tags/v*", "refs/heads/release/v*", "refs/heads/release-authorization/v*")
+    releases = github.list_releases(env.github)
+    # Every line of the record must hold, not only this version's: a record that does not is corrected
+    # first. An `abandoned` version's drafts are checked for an authorization before any is deleted.
+    problems.extend(record_problems(env, Code(env), refs, releases, records, lambda path: file_at(env, main, path),
+                                    drafts_visible=True))
+    if problems or entry is None:
+        raise Refused(problems)
+    _, drafts = releases_for_tag(releases, tag)
+    for draft in drafts:
+        github.api(env.github, "DELETE", f"/releases/{draft['id']}")
+    published, left = releases_for_tag(github.list_releases(env.github), tag)
+    if published is not None or left:
+        raise Refused([f"GitHub still lists a release of {tag} after its drafts were deleted. Look at it, then run "
+                       "abandon again."])
+    return {"version": version, "tag": tag, "resolution": entry.resolution, "deleted": len(drafts)}
+
+
+# ---------------------------------------------------------------------------------------------------
 # The command line
 # ---------------------------------------------------------------------------------------------------
 
@@ -2153,7 +2214,8 @@ def write_outputs(values: dict[str, str]) -> None:
                 handle.write(f"{key}={value}\n")
 
 
-COMMANDS = {"actors", "plan", "commit", "check", "seal", "record", "verify", "authorization", "finalize", "rulesets"}
+COMMANDS = {"actors", "plan", "commit", "check", "seal", "record", "verify", "authorization", "finalize", "abandon",
+            "rulesets"}
 AUTHORIZATION_USAGE = ("usage: release.py authorization find --bundle FILE --predicate FILE --subjects FILE --files DIR"
                        " | authorization verify --bundle FILE --files DIR")
 
@@ -2176,7 +2238,7 @@ def options(argv: list[str], required: tuple[str, ...]) -> dict[str, Path]:
 def main(argv: list[str]) -> int:
     try:
         if not argv or argv[0] not in COMMANDS:
-            raise Refused(["usage: release.py <actors|plan|commit|check|seal ASSETS|record|verify|authorization find|authorization verify|finalize|rulesets> (inputs come from the environment)"])
+            raise Refused(["usage: release.py <actors|plan|commit|check|seal ASSETS|record|verify|authorization find|authorization verify|finalize|abandon|rulesets> (inputs come from the environment)"])
         command = argv[0]
         if command == "actors":
             # Before any credential is used: a writer who re-runs a maintainer's run is refused here.
@@ -2246,6 +2308,13 @@ def main(argv: list[str]) -> int:
             write_outputs({"authorization_sha256": digest})
         elif command == "authorization":
             raise Refused([AUTHORIZATION_USAGE])
+        elif command == "abandon":
+            result = abandon(env, Actors.from_process(), os.environ.get("RELEASE_VERSION", "").strip(),
+                             dry_run=os.environ.get("RELEASE_DRY_RUN", "").strip().lower() in ("true", "1", "yes"))
+            deleted = result["deleted"]
+            print(f"{result['tag']} is recorded {result['resolution']} ({UNFINISHED_RELEASES_FILE}): {deleted} draft "
+                  f"release{'' if deleted == 1 else 's'} deleted. Its tag and release branch stay, and the version is "
+                  "spent: release the next one.")
         elif command == "rulesets":
             # A repository administrator's step, never the workflow's: only the value goes to stdout.
             verified, problems = verify_rulesets(env, app_id_from_process())

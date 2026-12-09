@@ -35,8 +35,9 @@ last_step="$(grep -n -- "      - name:" <<<"$job" | tail -1 | cut -d: -f1 || tru
 
 check '[[ -n "$job" ]]' "the workflow has an integration job"
 first_release_step="$(awk '/^  prepare:$/ { inside = 1 } inside && /^      - name:/ { print; exit }' "$release_workflow")"
-check 'grep -q "Publishing is not enabled on GitHub yet" <<<"$first_release_step"' \
-  "publishing stays disabled: the release's first step refuses every run"
+first_abandon_step="$(awk '/^  abandon:$/ { inside = 1 } inside && /^      - name:/ { print; exit }' "$release_workflow")"
+check 'grep -q "Publishing is not enabled on GitHub yet" <<<"$first_release_step" && grep -q "Publishing is not enabled on GitHub yet" <<<"$first_abandon_step"' \
+  "publishing stays disabled: the first step of the release, and of abandon, refuses every run"
 check '! grep -q "if: false" <<<"$job"' "the integration job is enabled"
 check 'grep -q "EKKLESIA_CI_JOB_KEY: signage-integration-\${{ matrix.platform }}" <<<"$job"' "each integration leg names its stacks with its own key"
 check 'grep -q "name: integration$" <<<"$aggregate" && grep -q "needs: integration-platforms" <<<"$aggregate" && grep -q "if: always()" <<<"$aggregate"' \
@@ -88,6 +89,7 @@ record_job="$(awk '/^  record:$/ { inside = 1; print; next } inside && /^  [a-z]
 finalize_job="$(awk '/^  finalize:$/ { inside = 1; print; next } inside && /^  [a-z][a-z-]*:$/ { exit } inside { print }' "$release_workflow")"
 verify_job="$(awk '/^  verify:$/ { inside = 1; print; next } inside && /^  [a-z][a-z-]*:$/ { exit } inside { print }' "$release_workflow")"
 authorize_job="$(awk '/^  authorize:$/ { inside = 1; print; next } inside && /^  [a-z][a-z-]*:$/ { exit } inside { print }' "$release_workflow")"
+abandon_job="$(awk '/^  abandon:$/ { inside = 1; print; next } inside && /^  [a-z][a-z-]*:$/ { exit } inside { print }' "$release_workflow")"
 step_line() { grep -n -F -- "$2" <<<"$1" | head -1 | cut -d: -f1 || true; }
 check '[[ ! -e "$root/.github/workflows/publish-release.yml" ]] && [[ "$(grep -l "workflow_dispatch:" "$root"/.github/workflows/*.yml)" == "$release_workflow" ]]' \
   "Release Signage is the only manual workflow; there is no second publishing path"
@@ -126,11 +128,11 @@ check 'grep -qF "RELEASE_TOKEN: \${{ github.token }}" <<<"$verify_job" && ! grep
   "verify holds only the job's read-only token: no secret, App token, environment or signing permission"
 check 'grep -q "^permissions: {}$" "$release_workflow" && ! grep -Eq "^ +contents: write" "$release_workflow" && ! grep -q "secrets\." <<<"$prepare_job"' \
   "no job can write with its own token, and prepare has no secret"
-check 'grep -q "environment: release" <<<"$record_job" && grep -q "environment: release" <<<"$authorize_job" && grep -q "environment: release" <<<"$finalize_job" && ! grep -q "environment:" <<<"$prepare_job" && ! grep -q "environment:" <<<"$verify_job"' \
+check 'grep -q "environment: release" <<<"$record_job" && grep -q "environment: release" <<<"$authorize_job" && grep -q "environment: release" <<<"$finalize_job" && grep -q "environment: release" <<<"$abandon_job" && ! grep -q "environment:" <<<"$prepare_job" && ! grep -q "environment:" <<<"$verify_job"' \
   "the jobs that hold the release App's token or sign run in the release environment, and only they do"
-check '[[ "$(grep -c "actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc" "$release_workflow")" -eq 2 ]] && [[ "$(grep -c "permission-contents: write" "$release_workflow")" -eq 2 ]] && [[ "$(grep -c "RELEASE_TOKEN: \${{ steps.app.outputs.token }}" <<<"$record_job")" -eq 1 ]] && [[ "$(grep -c "RELEASE_TOKEN: \${{ steps.app.outputs.token }}" <<<"$finalize_job")" -eq 1 ]] && ! grep -q "EKKLESIA_RELEASE_TOKEN" "$release_workflow"' \
-  "record and finalize write with Signage's own release App's token, never a shared one"
-for job in record_job finalize_job; do
+check '[[ "$(grep -c "actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc" "$release_workflow")" -eq 3 ]] && [[ "$(grep -c "permission-contents: write" "$release_workflow")" -eq 3 ]] && [[ "$(grep -c "RELEASE_TOKEN: \${{ steps.app.outputs.token }}" <<<"$record_job")" -eq 1 ]] && [[ "$(grep -c "RELEASE_TOKEN: \${{ steps.app.outputs.token }}" <<<"$finalize_job")" -eq 1 ]] && [[ "$(grep -c "RELEASE_TOKEN: \${{ steps.app.outputs.token }}" <<<"$abandon_job")" -eq 1 ]] && ! grep -q "EKKLESIA_RELEASE_TOKEN" "$release_workflow"' \
+  "record, finalize and abandon write with Signage's own release App's token, never a shared one"
+for job in record_job finalize_job abandon_job; do
   actors="$(step_line "${!job}" "ci/release.py actors")"
   mint="$(step_line "${!job}" "create-github-app-token")"
   check '[[ -n "$actors" && -n "$mint" ]] && ((actors < mint))' \
@@ -167,6 +169,18 @@ record_verifier="$(step_line "$record_job" "release-authorization.mjs acquire")"
 record_mint="$(step_line "$record_job" "create-github-app-token")"
 check '[[ "$(grep -c "bash ci/fetch-platform.sh" <<<"$record_job")" -eq 1 ]] && [[ -n "$prepare_verifier" && -n "$plan" && -n "$record_verifier" && -n "$record_mint" ]] && ((prepare_verifier < plan && record_verifier < record_mint)) && [[ "$(grep -cF "RELEASE_VERIFIER_ARCHIVE: \${{ runner.temp }}/verifier.tar.gz" <<<"$prepare_job")" -eq 1 ]] && [[ "$(grep -cF "RELEASE_VERIFIER_ARCHIVE: \${{ runner.temp }}/verifier.tar.gz" <<<"$record_job")" -eq 1 ]]' \
   "plan, and record before it holds the App token, check main's record of unfinished versions with the pinned verifier"
+# abandon (ADR 0016 decision 7) runs instead of a release, only on main, and deletes a recorded
+# version's drafts only after it has checked every line of main's record with the pinned verifier.
+abandon_verifier="$(step_line "$abandon_job" "release-authorization.mjs acquire")"
+abandon_mint="$(step_line "$abandon_job" "create-github-app-token")"
+abandon_run="$(step_line "$abandon_job" "ci/release.py abandon")"
+abandon_dry_run="$(step_line "$abandon_job" 'if: ${{ inputs.dry_run }}')"
+check 'grep -q "      abandon:" "$release_workflow" && grep -qF "if: \${{ !inputs.abandon }}" <<<"$prepare_job" && grep -qF "if: \${{ inputs.abandon && github.ref == '"'"'refs/heads/main'"'"' }}" <<<"$abandon_job" && ! grep -q "needs:" <<<"$abandon_job" && [[ "$(grep -c "ci/release.py abandon" "$release_workflow")" -eq 1 ]]' \
+  "abandon runs instead of a release, only on main, and nothing else runs with it"
+check '[[ "$(grep -c "bash ci/fetch-platform.sh" <<<"$abandon_job")" -eq 1 ]] && [[ -n "$abandon_verifier" && -n "$abandon_mint" && -n "$abandon_run" ]] && ((abandon_verifier < abandon_mint && abandon_mint < abandon_run)) && [[ "$(grep -cF "RELEASE_VERIFIER_ARCHIVE: \${{ runner.temp }}/verifier.tar.gz" <<<"$abandon_job")" -eq 1 ]] && ! grep -Eq "id-token|attestations|SIGNAGE_RELEASE_AUTHORIZATION_RULESETS" <<<"$abandon_job"' \
+  "abandon checks main's record with the pinned verifier, fetched before it holds the App token, and can sign nothing"
+check '[[ -n "$abandon_dry_run" && -n "$abandon_mint" ]] && ((abandon_dry_run < abandon_mint)) && sed -n "${abandon_dry_run},$((abandon_dry_run + 3))p" <<<"$abandon_job" | grep -q "exit 1" && grep -qF "RELEASE_DRY_RUN: \${{ inputs.dry_run }}" <<<"$abandon_job"' \
+  "abandon with Dry run is refused before any credential exists, and release.py abandon refuses it too"
 check 'grep -q "^/.github/unfinished-releases.txt @jpeet1218$" "$root/.github/CODEOWNERS" && grep -q "^/.github/release-authorizations/ @jpeet1218$" "$root/.github/CODEOWNERS" && [[ -f "$root/.github/unfinished-releases.txt" ]]' \
   "the record of unfinished versions and the authorizations main keeps change only with the maintainer's review"
 check '[[ "$(grep -c "SIGNAGE_RELEASE_AUTHORIZATION_RULESETS" <<<"$finalize_job")" -eq 1 ]] && grep -qF "RELEASE_AUTHORIZATION_RULESETS: \${{ vars.SIGNAGE_RELEASE_AUTHORIZATION_RULESETS }}" <<<"$finalize_job" && [[ "$(grep -c "SIGNAGE_RELEASE_AUTHORIZATION_RULESETS" "$release_workflow")" -eq 2 ]]' \
