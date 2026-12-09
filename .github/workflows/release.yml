@@ -1,16 +1,17 @@
 name: Release Signage
 
-# PUBLISHING IS NOT ENABLED ON GITHUB YET. Signage moved its development home from Gitea to GitHub;
-# release.py still speaks the Gitea release API, and GitHub-native publishing (trusted npm publishing,
-# immutable releases, the actor checks in every job) must pass its security requirements first. Until
-# then the first step of `prepare` stops every run, dry runs included.
+# PUBLISHING IS NOT ENABLED YET (Ekklesia ADR 0105 §3, Signage ADR 0016 decision 8). The first step of
+# `prepare` stops every run, dry runs included, until the maintainer enables publishing. The release
+# lands in reviewed slices: this one moves the calls to GitHub and gives the writes to Signage's own
+# release App; the release authorization (`verify`, `authorize`, and `finalize` keeping and verifying
+# it) and the maintainer's record of unfinished versions (`abandon`) follow.
 
-# One manually started workflow makes a whole Signage release (docs/releasing.md, ADR 0009, ADR 0010),
-# modelled on Ekklesia's "Release Ekklesia": it checks the version against the release tags and the
-# published releases, writes it into a release commit, proves the result, and tags and publishes the
-# release with its six files. There is no version-bump pull request, and nothing is ever written
-# to main: main states 0.0.0-development, and released versions live only in release commits, tags,
-# and published releases.
+# One manually started workflow makes a whole Signage release (docs/releasing.md, ADR 0009, ADR 0010,
+# ADR 0016), modelled on Ekklesia's "Release Ekklesia": it checks the version against the release tags
+# and the published releases, writes it into a release commit, proves the result, and records and
+# publishes the release with its six files. There is no version-bump pull request, and nothing is ever
+# written to main: main states 0.0.0-development, and released versions live only in release commits,
+# tags, and published releases.
 #
 # Open Actions -> Release Signage -> Run workflow, enter the version (for example 0.3.1), and run it.
 # "Dry run" does everything that cannot change anything, so it can be tried at any time.
@@ -18,18 +19,25 @@ name: Release Signage
 # Safety, in the order it is checked:
 #   * Only workflow_dispatch can start it: no pull request or push does.
 #   * Only a login listed in .github/release-maintainers.txt, only on main (a dry run may be rehearsed
-#     on any branch: it writes nothing and receives no credential that can).
+#     on any branch: it writes nothing and receives no credential that can). The user who triggers
+#     each attempt must be listed too, so a writer who re-runs a maintainer's run is refused.
 #   * The version must be the next patch, minor, or major after every tag and every published release.
 #     An existing version is never reused, a tag is never moved.
-#   * The main commit being released must have passed all the CI checks main requires.
+#   * The main commit being released must have passed all the checks main requires, run by the GitHub
+#     Actions app for ci.yml on that commit (Ekklesia ADR 0108 §3).
 #   * `prepare` has a read-only token. It builds the release commit (main's tip plus the version edit
 #     and nothing else: never the Ekklesia compatibility range), checks every versioned file of that
 #     commit states the version, runs the same gate as CI on it, packages it once, installs that exact
 #     package into the lowest Ekklesia it supports, and builds the corresponding source.
-#   * `publish` is the only job that can write. Everything before the tag is reversible: it pushes
-#     release/v<version> and prepares a DRAFT release holding every file, verified byte for byte. Only
-#     then does it tag the verified commit and publish the release. A failed run is finished by running
-#     it again with the same version.
+#   * No job can write the repository with its own token (`contents: read` everywhere). The only
+#     credential that can is the release App's token, minted in `record` and `finalize`, which run in
+#     the `release` environment: it admits only main and waits for the maintainer's approval before
+#     each job starts (ADR 0016 decisions 1 and 2).
+#   * `record` prepares a DRAFT release holding every file, read back byte for byte, and pushes
+#     release/v<version> and the tag v<version> at the release commit. The repository's rulesets let
+#     only the App create those, and nobody move or delete them. `finalize` checks everything again and
+#     publishes the release, which GitHub makes immutable, then reads it back without a credential. A
+#     failed run is finished by running it again with the same version.
 #   * Runs never overlap, and a started release is never cancelled part way.
 #
 # Inputs, as the run form shows them:
@@ -39,11 +47,14 @@ name: Release Signage
 #   Pre-release    ticked by default before 1.0.
 #   Dry run        checks and builds everything, changes nothing.
 #
-# Credentials (docs/releasing.md):
-#   EKKLESIA_RELEASE_TOKEN  the Zayin organization's secret, shared with Release Ekklesia: the release
-#                           bot's token (write:repository), allowed by the v* tag protection rule. It
-#                           pushes the release branch and tag and manages the release. Without it the
-#                           job token is used, which a protected tag refuses. Never written to main.
+# Settings the release needs (docs/releasing.md, "Settings the release needs"):
+#   vars.SIGNAGE_RELEASE_APP_ID      the release App's numeric ID, by which `plan` and `record` find it
+#                                    among the rulesets' bypass actors.
+#   vars.SIGNAGE_RELEASE_APP_CLIENT_ID
+#                                    the release App's client ID, to mint its token.
+#   SIGNAGE_RELEASE_APP_PRIVATE_KEY  a secret of the `release` environment: the App's private key. Its
+#                                    token may write this repository's contents and nothing else, and
+#                                    is never given push access to main: the workflow never writes main.
 
 on:
   workflow_dispatch:
@@ -71,8 +82,8 @@ on:
         default: false
         type: boolean
 
-permissions:
-  contents: read
+# Every job states what its own token may do.
+permissions: {}
 
 # Never two releases at once, and never cancel one part way. A rerun resumes safely.
 concurrency:
@@ -83,6 +94,11 @@ jobs:
   prepare:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    # Read-only: CI evidence is read from check runs and the workflow runs that made them.
+    permissions:
+      contents: read
+      checks: read
+      actions: read
     outputs:
       mode: ${{ steps.plan.outputs.mode }}
       version: ${{ steps.plan.outputs.version }}
@@ -115,6 +131,8 @@ jobs:
           RELEASE_PRERELEASE: ${{ inputs.prerelease }}
           RELEASE_DRY_RUN: ${{ inputs.dry_run }}
           RELEASE_ACTOR: ${{ github.actor }}
+          RELEASE_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          RELEASE_APP_ID: ${{ vars.SIGNAGE_RELEASE_APP_ID }}
         run: python3 ci/release.py plan
 
       # main's tip plus the version edit and nothing else. Nothing is pushed.
@@ -206,7 +224,7 @@ jobs:
             --package "$package" --source "$source" --metadata "$metadata"
 
       # The six files, the package naming this version and commit, and its manifest exactly the
-      # release commit's (so its Ekklesia range is what was reviewed), recorded for `publish`.
+      # release commit's (so its Ekklesia range is what was reviewed), handed on to `record` and `finalize`.
       - name: Seal what was proven
         env:
           EXPECTED_PACKAGE_SHA256: ${{ steps.canonical.outputs.sha256 }}
@@ -229,21 +247,30 @@ jobs:
           echo "Dry run complete: release $RELEASE_VERSION is allowed; its commit, package, and corresponding source are proven."
           echo "Nothing was pushed, tagged, published, or released. Run again without Dry run to release."
 
-  publish:
+  record:
     needs: prepare
     if: needs.prepare.outputs.mode == 'release' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # Admits only main, holds the release App's key, and waits for the maintainer's approval.
+    environment: release
     permissions:
-      contents: write
+      contents: read
     steps:
       # Trusted scripts from main. The release commit differs from main only by the version edit,
-      # which `record` and `finalize` verify again before they push anything.
+      # which `record` verifies again before it pushes anything.
       - name: Check out repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      # Before any credential is used: a writer who re-runs a maintainer's run is refused here.
+      - name: Check who started this attempt
+        env:
+          RELEASE_ACTOR: ${{ github.actor }}
+          RELEASE_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: python3 ci/release.py actors
 
       - name: Receive the release the gate proved
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -251,18 +278,75 @@ jobs:
           name: release-prepared
           path: build/release-prepared/
 
-      # Reversible: pushes release/v<version> and prepares a draft release with every file, which
-      # proves this credential can do everything it must before anything is published.
-      - name: Record the release commit and prepare the draft release
+      # The only write credential: the release App's token, for this repository's contents only,
+      # revoked when the job ends.
+      - name: Mint the release App's token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.SIGNAGE_RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SIGNAGE_RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      # Revalidates the actors, the artifact, main and the version, then prepares the draft release
+      # with every file, and pushes release/v<version> and the tag at the release commit. Nothing is
+      # published.
+      - name: Record the release on GitHub
         env:
-          RELEASE_TOKEN: ${{ secrets.EKKLESIA_RELEASE_TOKEN || github.token }}
+          RELEASE_TOKEN: ${{ steps.app.outputs.token }}
+          RELEASE_APP_ID: ${{ vars.SIGNAGE_RELEASE_APP_ID }}
+          RELEASE_ACTOR: ${{ github.actor }}
+          RELEASE_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
         run: python3 ci/release.py record
 
-      # Verifies everything again, tags the verified commit, publishes the release, and reports
-      # success only when the branch, the tag, and every file (read back anonymously) are in place.
-      - name: Tag, publish the release, and verify it
+      - name: Say how to finish a failed release
+        if: failure()
+        run: |
+          echo "The release was not recorded completely. Nothing was overwritten or deleted, and nothing is published."
+          echo "Run Release Signage again with the same version: it verifies what exists and resumes."
+          echo "See docs/releasing.md, 'When a release fails'."
+
+  finalize:
+    needs: [prepare, record]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check who started this attempt
         env:
-          RELEASE_TOKEN: ${{ secrets.EKKLESIA_RELEASE_TOKEN || github.token }}
+          RELEASE_ACTOR: ${{ github.actor }}
+          RELEASE_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: python3 ci/release.py actors
+
+      - name: Receive the release the gate proved
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-prepared
+          path: build/release-prepared/
+
+      - name: Mint the release App's token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.SIGNAGE_RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SIGNAGE_RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      # Verifies the branch, the tag and the draft again, publishes the release, and reports success
+      # only when anyone can read it published and immutable, with every file's exact bytes.
+      - name: Publish the release and verify it
+        env:
+          RELEASE_TOKEN: ${{ steps.app.outputs.token }}
+          RELEASE_ACTOR: ${{ github.actor }}
+          RELEASE_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
         run: python3 ci/release.py finalize
 
       - name: Keep the release report

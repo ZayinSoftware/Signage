@@ -78,12 +78,13 @@ check 'grep -q "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c80
 check 'grep -q "needs.package.outputs.sha256" <<<"$job" && grep -q "GITHUB_OUTPUT" "$root/ci/package.sh"' \
   "integration binds the downloaded bytes to the package job's digest"
 
-# Releasing is an explicit maintainer action, one workflow (docs/releasing.md). `prepare` decides
-# whether the release may happen, makes the release commit, checks its versions, gates it as CI does,
-# packages it once, and integration-tests that package; only then may `publish`, the one job that can
-# write, record, tag, and publish exactly that.
+# Releasing is an explicit maintainer action, one workflow (docs/releasing.md, ADR 0016). `prepare`
+# decides whether the release may happen, makes the release commit, checks its versions, gates it as CI
+# does, packages it once, and integration-tests that package; only then may `record` and `finalize`,
+# the jobs that hold the release App's token, record and publish exactly that.
 prepare_job="$(awk '/^  prepare:$/ { inside = 1; print; next } inside && /^  [a-z][a-z-]*:$/ { exit } inside { print }' "$release_workflow")"
-publish_job="$(awk '/^  publish:$/ { inside = 1; print; next } inside && /^  [a-z][a-z-]*:$/ { exit } inside { print }' "$release_workflow")"
+record_job="$(awk '/^  record:$/ { inside = 1; print; next } inside && /^  [a-z][a-z-]*:$/ { exit } inside { print }' "$release_workflow")"
+finalize_job="$(awk '/^  finalize:$/ { inside = 1; print; next } inside && /^  [a-z][a-z-]*:$/ { exit } inside { print }' "$release_workflow")"
 step_line() { grep -n -F -- "$2" <<<"$1" | head -1 | cut -d: -f1 || true; }
 check '[[ ! -e "$root/.github/workflows/publish-release.yml" ]] && [[ "$(grep -l "workflow_dispatch:" "$root"/.github/workflows/*.yml)" == "$release_workflow" ]]' \
   "Release Signage is the only manual workflow; there is no second publishing path"
@@ -110,18 +111,26 @@ check '[[ "$(grep -c "bash ci/package.sh" "$release_workflow")" -eq 1 ]] && grep
   "the release builds its Module Package exactly once, from the release commit"
 check 'grep -q "release-assets.py verify-package" <<<"$prepare_job" && grep -q "ekklesia-corresponding-source verify" <<<"$prepare_job" && grep -q "ci/integration.sh.*build/release-assets" <<<"$prepare_job"' \
   "the package is verified, installed into Ekklesia, and given verified corresponding source"
-check 'grep -q "name: release-prepared" <<<"$prepare_job" && grep -q "name: release-prepared" <<<"$publish_job" && grep -q "needs: prepare" <<<"$publish_job"' \
-  "publish receives only what prepare proved"
-check 'grep -qF "if: needs.prepare.outputs.mode == '"'"'release'"'"' && github.ref == '"'"'refs/heads/main'"'"'" <<<"$publish_job"' \
-  "a dry run, or a run off main, never reaches the publish job"
-check 'grep -q "contents: write" <<<"$publish_job" && ! grep -q "contents: write" <<<"$prepare_job" && ! grep -q "secrets\." <<<"$prepare_job"' \
-  "only the publish job can write; prepare has no secret"
-check '[[ "$(grep -c "RELEASE_TOKEN: \${{ secrets.EKKLESIA_RELEASE_TOKEN || github.token }}" <<<"$publish_job")" -eq 2 ]] && ! grep -q "secrets\.SIGNAGE" "$release_workflow"' \
-  "publish tags with the organization's shared release credential, EKKLESIA_RELEASE_TOKEN"
-record="$(step_line "$publish_job" "ci/release.py record")"
-finalize="$(step_line "$publish_job" "ci/release.py finalize")"
-check '[[ -n "$record" && -n "$finalize" ]] && ((record < finalize)) && ! grep -Eq "git push|git tag|release-assets.py publish" "$release_workflow"' \
-  "publish records a draft before it tags and publishes, and only through ci/release.py"
+check 'grep -q "name: release-prepared" <<<"$prepare_job" && grep -q "name: release-prepared" <<<"$record_job" && grep -q "name: release-prepared" <<<"$finalize_job" && grep -q "needs: prepare$" <<<"$record_job" && grep -q "needs: \[prepare, record\]" <<<"$finalize_job"' \
+  "record and finalize receive only what prepare proved, and finalize only after record"
+check 'grep -qF "if: needs.prepare.outputs.mode == '"'"'release'"'"' && github.ref == '"'"'refs/heads/main'"'"'" <<<"$record_job"' \
+  "a dry run, or a run off main, never reaches the jobs that write"
+check 'grep -q "^permissions: {}$" "$release_workflow" && ! grep -Eq "^ +contents: write" "$release_workflow" && ! grep -q "secrets\." <<<"$prepare_job"' \
+  "no job can write with its own token, and prepare has no secret"
+check 'grep -q "environment: release" <<<"$record_job" && grep -q "environment: release" <<<"$finalize_job" && ! grep -q "environment:" <<<"$prepare_job"' \
+  "the jobs that hold the release App's token run in the release environment, and only they do"
+check '[[ "$(grep -c "actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc" "$release_workflow")" -eq 2 ]] && [[ "$(grep -c "permission-contents: write" "$release_workflow")" -eq 2 ]] && [[ "$(grep -c "RELEASE_TOKEN: \${{ steps.app.outputs.token }}" <<<"$record_job")" -eq 1 ]] && [[ "$(grep -c "RELEASE_TOKEN: \${{ steps.app.outputs.token }}" <<<"$finalize_job")" -eq 1 ]] && ! grep -q "EKKLESIA_RELEASE_TOKEN" "$release_workflow"' \
+  "record and finalize write with Signage's own release App's token, never a shared one"
+for job in record_job finalize_job; do
+  actors="$(step_line "${!job}" "ci/release.py actors")"
+  mint="$(step_line "${!job}" "create-github-app-token")"
+  check '[[ -n "$actors" && -n "$mint" ]] && ((actors < mint))' \
+    "${job%_job} checks who started the attempt before it holds a credential"
+done
+record="$(step_line "$record_job" "ci/release.py record")"
+finalize="$(step_line "$finalize_job" "ci/release.py finalize")"
+check '[[ -n "$record" && -n "$finalize" ]] && ! grep -Eq "git push|git tag|release-assets.py publish" "$release_workflow"' \
+  "record prepares the draft, the branch and the tag, finalize publishes, and only through ci/release.py"
 check 'grep -q "python3 -m unittest ci/test_release_assets.py ci/test_release.py" "$workflow"' \
   "normal CI runs the release automation tests"
 check 'grep -q "python3 ci/release_version.py set " "$workflow"' \
