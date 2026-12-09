@@ -160,6 +160,15 @@ finalize_verifier="$(step_line "$finalize_job" "release-authorization.mjs acquir
 finalize_mint="$(step_line "$finalize_job" "create-github-app-token")"
 check 'grep -q "name: release-authorized" <<<"$finalize_job" && grep -qF "AUTHORIZATION_SHA256: \${{ needs.authorize.outputs.authorization_sha256 }}" <<<"$finalize_job" && grep -qF "AUTHORIZED_MANIFEST_SHA256: \${{ needs.authorize.outputs.authorized_manifest_sha256 }}" <<<"$finalize_job" && grep -qF "RELEASE_VERIFIER_ARCHIVE: \${{ runner.temp }}/verifier.tar.gz" <<<"$finalize_job" && [[ -n "$finalize_verifier" && -n "$finalize_mint" ]] && ((finalize_verifier < finalize_mint))' \
   "finalize takes the authorization only at the digests authorize reported, and fetches the verifier before it holds the App token"
+# One release at a time (ADR 0016 decision 7): `plan`, and `record` again before it holds the App token,
+# verify other versions' releases and main's record with Ekklesia's code and its pinned verifier.
+prepare_verifier="$(step_line "$prepare_job" "release-authorization.mjs acquire")"
+record_verifier="$(step_line "$record_job" "release-authorization.mjs acquire")"
+record_mint="$(step_line "$record_job" "create-github-app-token")"
+check '[[ "$(grep -c "bash ci/fetch-platform.sh" <<<"$record_job")" -eq 1 ]] && [[ -n "$prepare_verifier" && -n "$plan" && -n "$record_verifier" && -n "$record_mint" ]] && ((prepare_verifier < plan && record_verifier < record_mint)) && [[ "$(grep -cF "RELEASE_VERIFIER_ARCHIVE: \${{ runner.temp }}/verifier.tar.gz" <<<"$prepare_job")" -eq 1 ]] && [[ "$(grep -cF "RELEASE_VERIFIER_ARCHIVE: \${{ runner.temp }}/verifier.tar.gz" <<<"$record_job")" -eq 1 ]]' \
+  "plan, and record before it holds the App token, check main's record of unfinished versions with the pinned verifier"
+check 'grep -q "^/.github/unfinished-releases.txt @jpeet1218$" "$root/.github/CODEOWNERS" && grep -q "^/.github/release-authorizations/ @jpeet1218$" "$root/.github/CODEOWNERS" && [[ -f "$root/.github/unfinished-releases.txt" ]]' \
+  "the record of unfinished versions and the authorizations main keeps change only with the maintainer's review"
 check '[[ "$(grep -c "SIGNAGE_RELEASE_AUTHORIZATION_RULESETS" <<<"$finalize_job")" -eq 1 ]] && grep -qF "RELEASE_AUTHORIZATION_RULESETS: \${{ vars.SIGNAGE_RELEASE_AUTHORIZATION_RULESETS }}" <<<"$finalize_job" && [[ "$(grep -c "SIGNAGE_RELEASE_AUTHORIZATION_RULESETS" "$release_workflow")" -eq 2 ]]' \
   "finalize, and only finalize, reads the rulesets an administrator verified for the kept authorization"
 record="$(step_line "$record_job" "ci/release.py record")"

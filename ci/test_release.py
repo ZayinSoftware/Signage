@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import gzip
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -40,6 +41,12 @@ import release_version as versions  # noqa: E402
 from fake_github import ADMIN_TOKEN, APP_ID, APP_TOKEN, READ_TOKEN, WRITE_TOKEN, FakeGitHub  # noqa: E402
 
 RELEASE = HERE / "release.py"
+_release_spec = importlib.util.spec_from_file_location("release_tool", RELEASE)
+assert _release_spec is not None and _release_spec.loader is not None
+release_tool = importlib.util.module_from_spec(_release_spec)
+sys.modules["release_tool"] = release_tool  # its dataclasses look their module up by name
+_release_spec.loader.exec_module(release_tool)
+UNFINISHED = ".github/unfinished-releases.txt"
 TOKENS = (APP_TOKEN, READ_TOKEN, WRITE_TOKEN, ADMIN_TOKEN)
 MAINTAINER = "jpeet1218"
 CONTEXTS = ("lint", "typecheck", "test", "build", "package", "integration")
@@ -153,6 +160,26 @@ class Ekklesia:
             cls.work.cleanup()
 
 
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def signed_authorization(fake: FakeGitHub, manifest: bytes, assets: dict[str, bytes], commit: str, run_id: str) -> bytes:
+    """What `authorize` signs for a release manifest and its other files, built by Ekklesia's code and
+    signed by the test Sigstore for the run `run_id` at `commit` (the manifest's base), stored by GitHub
+    under each subject, as `actions/attest` writes the bundle."""
+    request = {"manifest": base64.b64encode(manifest).decode(),
+               "assets": [{"name": name, "sha256": sha256(data)} for name, data in assets.items()],
+               "verification": [{"check": check, "result": "pass"} for check in release_tool.VERIFY_CHECKS],
+               "run": {"id": run_id, "attempt": "1"}}
+    answer = subprocess.run(["node", str(HERE / "ekklesia-authorization.mjs"), str(Ekklesia.harness / "release-authorization.mjs"),
+                             "statement"], input=json.dumps(request), capture_output=True, text=True, check=True)
+    statement = json.loads(answer.stdout.strip().splitlines()[-1])["statement"]
+    bundle = Ekklesia.sign(statement, {**SIGNING_RUN, "commit": commit, "runId": run_id, "runAttempt": "1"})
+    fake.attest(bundle, [subject["digest"]["sha256"] for subject in statement["subject"]])
+    return (json.dumps(bundle, separators=(",", ":")) + "\n").encode()
+
+
 def setUpModule() -> None:  # noqa: N802
     Ekklesia.start()
 
@@ -188,9 +215,10 @@ IDENTITY = {
 
 class Fixture:
     """GitHub's `ZayinSoftware/Signage`, whose main holds Signage's real versioned files at `0.0.0-development`
-    (ADR 0010), with releases v0.1.5 and v0.2.0, each tagged on a release commit off main, as the
-    workflow makes them: released versions exist only in tags and releases, never on main. The test's
-    own pushes go through the file system and stand in for merges through main's queue."""
+    (ADR 0010), with releases v0.1.5 and v0.2.0, each with its tag and release branch on a release commit
+    off main and published with its authorization, as the workflow finishes them: released versions exist only in tags and
+    releases, never on main. The test's own pushes go through the file system and stand in for merges
+    through main's queue."""
 
     def __init__(self, directory: Path, fake: FakeGitHub) -> None:
         self.directory = directory
@@ -213,16 +241,71 @@ class Fixture:
         self.merge("feat: the 0.2.0 work", 20, push=False)
         self.tag_release("0.2.0")
         self.merge("feat: adopt manifest 10", 34, push=False)
-        git(self.seed, "push", "--quiet", str(self.origin), "main", "--tags")
+        git(self.seed, "push", "--quiet", str(self.origin), "main")
+        for version in ("0.1.5", "0.2.0"):
+            self.push_release(version)
         self.passed(self.main())
+        for version, run_id in (("0.1.5", "1015"), ("0.2.0", "1020")):
+            self.finished(version, run_id)
 
-    def tag_release(self, version: str) -> None:
-        """A release commit off main's tip (the version edit, nothing else), tagged, as the workflow makes it."""
-        git(self.seed, "checkout", "--quiet", "--detach")
+    def finished(self, version: str, run_id: str, base: str | None = None, **fields: object) -> dict:
+        """The published release `finalize` leaves for a version tagged here: immutable, with the six
+        files, its release manifest, and the authorization signed for them by the run that made it, at
+        `base` (the release commit's parent unless another is named)."""
+        tag = f"v{version}"
+        commit = git(self.seed, "rev-parse", f"{tag}^{{commit}}")
+        base = base or git(self.seed, "rev-parse", f"{commit}^")
+        with tempfile.TemporaryDirectory() as scratch:
+            built = gate_bundle(self.seed, Path(scratch) / "assets", version, commit)
+            files = {path.name: path.read_bytes() for path in sorted(built.iterdir())}
+        manifest = (json.dumps({
+            "releaseManifest": 1, "repository": REPOSITORY, "version": version, "tag": tag, "branch": f"release/{tag}",
+            "prerelease": True, "commit": commit, "base": base, "workflowRun": run_id,
+            "assets": [{"name": name, "sha256": sha256(data), "size": len(data)} for name, data in files.items()],
+            "packages": [], "main": {"rules": [{"type": "pull_request", "ruleset_id": 1}],
+                                     "ci": {"kind": "push", "commit": base, "checkedCommit": base, "checks": []}},
+            **fields,
+        }, indent=2, sort_keys=True) + "\n").encode()
+        bundle = signed_authorization(self.fake, manifest, files, base, run_id)
+        release = self.fake.add_release(tag, draft=False, prerelease=True, name=f"Signage {tag}",
+                                        target_commitish=commit, immutable=True)
+        for name, data in {**files, RELEASE_MANIFEST: manifest, AUTHORIZATION_BUNDLE: bundle}.items():
+            self.fake.put_asset(release, name, data)
+        return release
+
+    def commit_files(self, files: dict[str, bytes | None], title: str = "Record an unfinished release") -> str:
+        """A reviewed change to main that writes (or, for None, removes) these files."""
+        for path, data in files.items():
+            target = self.seed / path
+            if data is None:
+                target.unlink()
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        git(self.seed, "add", "-A")
+        git(self.seed, "commit", "--quiet", "-m", f"Merge pull request #90 from ZayinSoftware/record\n\n{title}")
+        git(self.seed, "push", "--quiet", str(self.origin), "main")
+        head = self.main()
+        self.passed(head)
+        return head
+
+    def record(self, *lines: str) -> str:
+        """main's record of unfinished versions, with these lines."""
+        return self.commit_files({UNFINISHED: ("".join(f"{line}\n" for line in lines)).encode()})
+
+    def tag_release(self, version: str, at: str = "main") -> None:
+        """A release commit off main's tip, or off `at` (the version edit, nothing else), tagged, as the
+        workflow makes it."""
+        git(self.seed, "checkout", "--quiet", "--detach", at)
         self.set_version(self.seed, version)
         git(self.seed, "commit", "--quiet", "-am", f"chore(release): {version}")
         git(self.seed, "tag", f"v{version}")
         git(self.seed, "checkout", "--quiet", "main")
+
+    def push_release(self, version: str) -> None:
+        """The version's tag, and its release branch at the same commit, on the server, as `record` makes them."""
+        git(self.seed, "push", "--quiet", str(self.origin), f"refs/tags/v{version}",
+            f"refs/tags/v{version}:refs/heads/release/v{version}")
 
     @staticmethod
     def set_version(checkout: Path, version: str) -> None:
@@ -471,6 +554,10 @@ class ReleaseTest(unittest.TestCase):
     def release_for(self, tag: str) -> dict:
         return self.fake.release_for(tag)
 
+    def releases_of(self, tag: str) -> list[dict]:
+        """Every release, draft or published, that names `tag`."""
+        return [release for release in self.fake.releases.values() if release["tag_name"] == tag]
+
     def api_writes(self) -> list[tuple[str, str, str]]:
         return [write for write in self.fake.writes if write[1] != "PUSH"]
 
@@ -600,7 +687,7 @@ class ReleaseTest(unittest.TestCase):
         self.assertTrue((prepared / "build/release-prepared/release.bundle").is_file())
         self.assertEqual(self.fixture.refs(), before)
         self.assertEqual(self.fake.writes, [])
-        self.assertEqual(self.fake.releases, {})
+        self.assertEqual(self.releases_of("v0.3.0"), [])
         # The release commit exists only in the run's own checkout and bundle.
         self.assertNotEqual(run("git", "cat-file", "-e", committed["commit"], cwd=self.fixture.origin, check=False).returncode, 0)
         # A dry run may be rehearsed on another branch, where an actual release is refused.
@@ -613,8 +700,8 @@ class ReleaseTest(unittest.TestCase):
     def test_existing_versions_and_malformed_requests_are_refused(self) -> None:
         checkout = self.fixture.clone("refused")
         cases = {
-            "0.2.0": "already exists",
-            "0.1.5": "already exists",
+            "0.2.0": "Version 0.2.0 is already released: tag v0.2.0 and its published release exist.",
+            "0.1.5": "Version 0.1.5 is already released: tag v0.1.5 and its published release exist.",
             "v0.3.0": "is not a release version",
             "0.3": "is not a release version",
             "0.3.0-rc.1": "is not a release version",
@@ -651,7 +738,7 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(release["id"], hand["id"])
         self.assertEqual(release["body"], "Notes written by hand.")
         self.assertEqual(release["name"], "Signage v0.3.0 by hand")
-        self.assertEqual(len(self.fake.releases), 1)
+        self.assertEqual(len(self.releases_of("v0.3.0")), 1)
 
     def test_only_listed_maintainers_on_a_passed_main_tip_may_release(self) -> None:
         checkout = self.fixture.clone("refused")
@@ -800,7 +887,7 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(len([write for write in self.fake.writes if "/assets?name=" in write[2]]) - uploads, 5)
         self.assertEqual(self.fixture.refs()["refs/tags/v0.3.0"], first["commit"])
         self.assertFalse(self.release_for("v0.3.0")["draft"])
-        self.assertEqual(len(self.fake.releases), 1)
+        self.assertEqual(len(self.releases_of("v0.3.0")), 1)
 
         # Once released, it is never released again.
         refused = self.phase(self.fixture.clone("again"), "plan", ok=False)
@@ -821,7 +908,7 @@ class ReleaseTest(unittest.TestCase):
         refused = self.authorize(second, recorded, ok=False, GITHUB_RUN_ID="4343")
         self.assertIn(f"not v0.3.0's base {first['parent'][:8]}", refused.stderr)
         self.assertIn("re-run the failed jobs of the run that recorded it", refused.stderr)
-        self.assertEqual(self.fake.attestations, {})
+        self.assertEqual(self.stored(), 0)
         self.assertNotIn(AUTHORIZATION_REF, self.fixture.refs())
         self.assertTrue(self.release_for("v0.3.0")["draft"])
 
@@ -1303,10 +1390,14 @@ class ReleaseTest(unittest.TestCase):
 
     # ---- the release authorization (ADR 0016 decisions 4 and 5) ---------------------------------------
 
-    def stored(self) -> int:
-        """How many authorizations GitHub's attestation store holds, each counted once."""
+    def stored(self, version: str = "0.3.0") -> int:
+        """How many authorizations of `version` GitHub's attestation store holds, each counted once."""
+        def version_of(bundle: dict) -> object:
+            statement = json.loads(base64.b64decode(bundle["dsseEnvelope"]["payload"]))
+            return statement["predicate"].get("version")
         return len({json.dumps(entry["bundle"], sort_keys=True)
-                    for entries in self.fake.attestations.values() for entry in entries})
+                    for entries in self.fake.attestations.values() for entry in entries
+                    if version_of(entry["bundle"]) == version})
 
     def test_a_rerun_hands_on_what_its_run_signed_and_never_signs_again(self) -> None:
         # The run signed, and `finalize` failed before it kept anything: the rerun's `authorize`
@@ -1677,15 +1768,17 @@ class ReleaseTest(unittest.TestCase):
             self.assertEqual(git(self.fixture.origin, "rev-parse", f"{committed['commit']}^"), main)
             self.assertEqual(json.loads(git(self.fixture.origin, "show", f"v{version}:package.json"))["version"], version)
         # main is exactly where it was, still states the development version, and nothing followed:
-        # no pull request, no branch but each version's release branch and kept authorization.
+        # no pull request, no branch but each version's release branch and kept authorization (the earlier
+        # releases' branches were there before).
         self.assertEqual(self.fixture.main(), main)
         self.assertEqual(json.loads(git(self.fixture.origin, "show", "main:package.json"))["version"],
                          versions.DEVELOPMENT_VERSION)
         self.assertFalse(any("/pulls" in path for _, _, path in self.fake.writes))
         branches = sorted(ref for ref in self.fixture.refs() if ref.startswith("refs/heads/"))
-        self.assertEqual(branches, sorted(["refs/heads/main", *(f"refs/heads/{kind}/v{version}"
-                                                                for kind in ("release", "release-authorization")
-                                                                for version in ("0.3.0", "0.3.1", "0.4.0"))]))
+        self.assertEqual(branches, sorted(["refs/heads/main", "refs/heads/release/v0.1.5", "refs/heads/release/v0.2.0",
+                                           *(f"refs/heads/{kind}/v{version}"
+                                             for kind in ("release", "release-authorization")
+                                             for version in ("0.3.0", "0.3.1", "0.4.0"))]))
 
     def test_a_main_that_states_a_release_version_is_refused(self) -> None:
         versions.apply(self.fixture.seed, "0.3.0")
@@ -1701,6 +1794,226 @@ class ReleaseTest(unittest.TestCase):
         self.fake.add_release("v0.3.0", name="Signage v0.3.0", draft=False)
         refused = self.phase(self.fixture.clone("refused"), "plan", ok=False, RELEASE_VERSION="0.2.1")
         self.assertIn("does not follow 0.3.0", refused.stderr)
+
+
+    # -----------------------------------------------------------------------------------------------
+    # One release at a time, and the maintainer's record of unfinished versions (ADR 0016 decision 7)
+
+    def plan_refused(self, version: str = "0.3.1") -> str:
+        """`plan` of `version` in a fresh checkout of main, refused; what it said."""
+        checkout = self.fixture.clone(f"plan-{len(self.outputs)}")
+        return self.phase(checkout, "plan", ok=False, RELEASE_VERSION=version).stderr
+
+    def authorized_but_unpublished(self) -> tuple[Path, Path]:
+        """0.3.0 recorded and authorized, then its run stopped: its draft, tag and branch exist, and an
+        authorization of it is in GitHub's attestation store that nothing keeps."""
+        prepared, _ = self.prepare("0.3.0")
+        publish = self.publish(prepared, finalize=False)
+        self.verify(prepared, publish)
+        self.authorize(prepared, publish)
+        return prepared, publish
+
+    def test_a_version_left_unfinished_stops_the_next_one(self) -> None:
+        prepared, _ = self.prepare("0.3.0")
+        self.publish(prepared, finalize=False)
+        refused = self.plan_refused("0.3.1")
+        self.assertIn("v0.3.0 is still unresolved: its tag or release branch exists, and it is neither finished nor "
+                      f"recorded in {UNFINISHED}.", refused)
+        self.assertIn('See docs/releasing.md, "One release at a time".', refused)
+        # The earlier versions are finished: published, immutable, and their authorizations verify.
+        self.assertNotIn("v0.2.0", refused)
+        self.assertNotIn("v0.1.5", refused)
+        # Nothing stops 0.3.0 itself being finished: a new run resumes it.
+        self.phase(self.fixture.clone("plan-resume"), "plan")
+
+        # Resolved in main's record, it no longer stops the next version, and it is spent.
+        self.fixture.record("0.3.0 abandoned 2026-12-09 started by mistake")
+        following, _ = self.prepare("0.3.1")
+        self.publish(following, finalize=False)
+        self.assertIn("v0.3.1", {name.rsplit("/", 1)[-1] for name in self.fixture.refs()})
+        refused = self.plan_refused("0.3.0")
+        self.assertIn(f"Version 0.3.0 was abandoned ({UNFINISHED}). The version is spent: release the next one.", refused)
+
+    def test_a_published_release_finishes_its_version_only_when_its_authorization_verifies(self) -> None:
+        earlier = self.release_for("v0.2.0")
+
+        def refused_because(reason: str) -> None:
+            said = self.plan_refused("0.3.0")
+            self.assertIn("v0.2.0 is still unresolved", said)
+            self.assertIn(f"v0.2.0's published release does not finish it: {reason}", said)
+
+        def replace(name: str, data: bytes | None) -> bytes:
+            kept = self.published_file("v0.2.0", name)
+            self.fake.drop_asset(earlier, name)
+            if data is not None:
+                self.fake.put_asset(earlier, name, data)
+            return kept
+
+        earlier["immutable"] = False
+        refused_because("it is not immutable")
+        earlier["immutable"] = True
+        bundle = replace(AUTHORIZATION_BUNDLE, None)
+        refused_because(f"it does not carry one {RELEASE_MANIFEST} and one {AUTHORIZATION_BUNDLE}")
+        # Another version's authorization, signed by the same workflow: it authorizes nothing of v0.2.0.
+        self.fake.put_asset(earlier, AUTHORIZATION_BUNDLE, self.published_file("v0.1.5", AUTHORIZATION_BUNDLE))
+        refused_because("The release authorization of v0.2.0 does not verify with Ekklesia's pinned verifier")
+        replace(AUTHORIZATION_BUNDLE, bundle)
+        self.fake.put_asset(earlier, "notes.txt", b"added by hand\n")
+        refused_because(f"it holds other files than its {RELEASE_MANIFEST} names")
+        self.fake.drop_asset(earlier, "notes.txt")
+        notice = next(name for name in self.fake.asset_names(earlier) if name.endswith(".source-notice.txt"))
+        original = replace(notice, b"another notice\n")
+        refused_because(f"its {notice} is not the file its {RELEASE_MANIFEST} names")
+        replace(notice, original)
+        # As finalize left it, it finishes v0.2.0 again.
+        self.phase(self.fixture.clone("plan-restored"), "plan")
+
+    def test_a_published_release_finishes_its_version_only_where_an_installer_takes_it(self) -> None:
+        # Finished is installable under Ekklesia's checks: the tag and the release branch both name the
+        # commit the authorization names, whose only parent is its base, in main's history.
+        commit, other = self.fixture.refs()["refs/tags/v0.2.0"], self.fixture.refs()["refs/tags/v0.1.5"]
+
+        def refused_because(tag: str, reason: str) -> None:
+            said = self.plan_refused("0.3.0")
+            self.assertIn(f"{tag} is still unresolved", said)
+            self.assertIn(f"{tag}'s published release does not finish it: {reason}", said)
+
+        for ref in ("refs/tags/v0.2.0", "refs/heads/release/v0.2.0"):
+            self.fake.git("update-ref", "-d", ref)
+            refused_because("v0.2.0", f"{ref} does not exist, and an installer needs it at the release commit "
+                                      f"{commit[:8]} its authorization names")
+            self.fake.git("update-ref", ref, other)
+            refused_because("v0.2.0", f"{ref} is at {other[:8]}, not the release commit {commit[:8]} its "
+                                      "authorization names")
+            self.fake.git("update-ref", ref, commit)
+
+        # Signed for a base that is in main's history, but not the release commit's parent.
+        root = git(self.fixture.seed, "rev-list", "--max-parents=0", "main")
+        self.fixture.tag_release("0.2.5")
+        self.fixture.push_release("0.2.5")
+        self.fixture.finished("0.2.5", "1025", base=root)
+        released = self.fixture.refs()["refs/tags/v0.2.5"]
+        refused_because("v0.2.5", f"its release commit {released[:8]} does not have the base {root[:8]} its "
+                                  "authorization names as its only parent")
+        for ref in ("refs/tags/v0.2.5", "refs/heads/release/v0.2.5"):
+            self.fake.git("update-ref", "-d", ref)
+
+        # A release commit off a commit main never took.
+        seed = self.fixture.seed
+        git(seed, "checkout", "--quiet", "--detach", "main")
+        git(seed, "commit", "--quiet", "--allow-empty", "-m", "feat: never merged")
+        side = git(seed, "rev-parse", "HEAD")
+        git(seed, "checkout", "--quiet", "main")
+        self.fixture.tag_release("0.2.6", at=side)
+        self.fixture.push_release("0.2.6")
+        self.fixture.finished("0.2.6", "1026")
+        refused_because("v0.2.6", f"its base {side[:8]} is not in main's history")
+        for ref in ("refs/tags/v0.2.6", "refs/heads/release/v0.2.6"):
+            self.fake.git("update-ref", "-d", ref)
+        # As finalize left them, the earlier releases finish their versions again.
+        self.phase(self.fixture.clone("plan-restored"), "plan")
+
+    def test_a_record_main_breaks_after_record_stops_authorize_and_finalize(self) -> None:
+        # `authorize` and `finalize` read main's record again. One they cannot read never reads as one
+        # that does not list this version.
+        prepared, _ = self.prepare("0.3.0")
+        publish = self.publish(prepared, finalize=False)
+        self.verify(prepared, publish)
+        unreadable = f"{UNFINISHED} on main is not a record this run can read, so whether 0.3.0 is spent cannot be told"
+        line = "0.3.0 abandoned 2026-13-40 started by mistake"
+        self.fixture.record(line)
+        said = self.authorize(prepared, publish, ok=False).stderr
+        self.assertIn(unreadable, said)
+        self.assertIn(f'{UNFINISHED} has "{line}", which is not "<version> abandoned <YYYY-MM-DD> <reason>".', said)
+        self.assertIn(unreadable, self.phase(publish, "finalize", ok=False).stderr)
+        self.fixture.commit_files({UNFINISHED: b"0.3.0 abandoned 2026-12-09 started by mistake \xff\n"})
+        said = self.authorize(prepared, publish, ok=False).stderr
+        self.assertIn(unreadable, said)
+        self.assertIn(f"{UNFINISHED} is not UTF-8 text.", said)
+        self.fixture.commit_files({UNFINISHED: None, f"{UNFINISHED}/0.3.0": b"0.3.0 abandoned 2026-12-09 started by mistake\n"})
+        said = self.phase(publish, "finalize", ok=False).stderr
+        self.assertIn(f"{UNFINISHED} on commit ", said)
+        self.assertIn(" is not a regular file.", said)
+        # Nothing was signed, kept or published.
+        self.assertEqual(self.stored(), 0)
+        self.assertNotIn(AUTHORIZATION_REF, self.fixture.refs())
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
+
+    def test_the_record_must_be_readable(self) -> None:
+        self.fixture.record("0.3.0 withdrawn 2026-12-09 it was deprecated")
+        refused = self.plan_refused("0.3.0")
+        self.assertIn(f'{UNFINISHED} has "0.3.0 withdrawn 2026-12-09 it was deprecated", which is not '
+                      '"<version> abandoned <YYYY-MM-DD> <reason>".', refused)
+
+    def test_record_checks_main_s_record_again_before_it_writes(self) -> None:
+        # A rerun of `record` reads main's record as it is then: a version resolved since is spent.
+        prepared, _ = self.prepare("0.3.0")
+        publish = self.publish(prepared, finalize=False)
+        self.fixture.record("0.3.0 abandoned 2026-12-09 started by mistake")
+        writes = len(self.api_writes())
+        refused = self.phase(publish, "record", ok=False)
+        self.assertIn(f"Version 0.3.0 was abandoned ({UNFINISHED}). The version is spent", refused.stderr)
+        self.assertEqual(len(self.api_writes()), writes)
+
+    def test_an_authorized_version_is_never_abandoned(self) -> None:
+        self.authorized_but_unpublished()
+        self.fixture.record("0.3.0 abandoned 2026-12-09 started by mistake")
+        # Nothing is kept yet, and `plan` cannot see a draft. `record` can: it finds the authorization in
+        # GitHub's attestation store by the draft's files, and writes nothing.
+        following, _ = self.prepare("0.3.1")
+        recorded = self.handed_on(following, "record-next")
+        refused = self.phase(recorded, "record", ok=False)
+        self.assertIn(f"{UNFINISHED} records 0.3.0 as abandoned, but it has a release authorization, and an "
+                      "authorized version is never abandoned", refused.stderr)
+        self.assertIn("GitHub's attestation store holds one for a file on the draft release of v0.3.0.", refused.stderr)
+        self.assertNotIn("refs/tags/v0.3.1", self.fixture.refs())
+
+    def test_a_kept_authorization_is_never_abandoned(self) -> None:
+        self.kept_then_refused_publication()
+        self.fixture.record("0.3.0 abandoned 2026-12-09 started by mistake")
+        refused = self.plan_refused("0.3.1")
+        self.assertIn(f"{UNFINISHED} records 0.3.0 as abandoned, but it has a release authorization", refused)
+        self.assertIn(f"{AUTHORIZATION_REF} keeps one.", refused)
+
+    def test_an_unavailable_version_is_resolved_by_main_alone(self) -> None:
+        prepared, publish = self.authorized_but_unpublished()
+        manifest = (prepared / "build/release-prepared/assets" / RELEASE_MANIFEST).read_bytes()
+        bundle = (publish / "build/release-authorized" / AUTHORIZATION_BUNDLE).read_bytes()
+        bundle_path = ".github/release-authorizations/v0.3.0.sigstore.json"
+        manifest_path = ".github/release-authorizations/v0.3.0.manifest.json"
+        where = f"{UNFINISHED} records 0.3.0 as unavailable"
+        self.fixture.record(f"0.3.0 unavailable 2026-12-09 sha256:{sha256(manifest)} its run can no longer finish it")
+        self.assertIn(f"{where}, but main has no {bundle_path}", self.plan_refused())
+        self.fixture.commit_files({bundle_path: bundle})
+        self.assertIn(f"{where}, but main has no {manifest_path}", self.plan_refused())
+        self.fixture.commit_files({manifest_path: manifest.replace(b"\n", b"\r\n")})
+        self.assertIn(f"{where}, but {manifest_path} on main is not the release manifest it names", self.plan_refused())
+        # Another version's authorization, over the right manifest, resolves nothing.
+        self.fixture.commit_files({manifest_path: manifest, bundle_path: self.published_file("v0.2.0", AUTHORIZATION_BUNDLE)})
+        refused = self.plan_refused()
+        self.assertIn(f"{where}, but {bundle_path} does not verify over {manifest_path}, so it resolves nothing.", refused)
+        self.assertIn("The release authorization of v0.3.0 does not verify with Ekklesia's pinned verifier", refused)
+
+        # main's copies of the bundle and the manifest it signed resolve it, and the version is spent: no
+        # run authorizes, keeps or publishes it.
+        self.fixture.commit_files({bundle_path: bundle})
+        spent = f"{UNFINISHED} on main records 0.3.0 as unavailable: the version is spent"
+        self.assertIn(spent, self.authorize(prepared, publish, ok=False).stderr)
+        self.assertIn(spent, self.phase(publish, "finalize", ok=False).stderr)
+        self.assertIn(f"Version 0.3.0 is recorded unavailable ({UNFINISHED})", self.plan_refused("0.3.0"))
+        self.assertNotIn(AUTHORIZATION_REF, self.fixture.refs())
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
+
+        # The draft decides nothing: without it, the next version is released.
+        draft = self.release_for("v0.3.0")
+        self.fake.releases.pop(draft["id"])
+        following, _ = self.prepare("0.3.1")
+        self.publish(following, finalize=False)
+
+        # A published release of a recorded version was not made by a release run.
+        self.fake.releases[draft["id"]] = draft
+        self.fake.publish(draft, {})
+        self.assertIn(f"{where}, but a published release names v0.3.0.", self.plan_refused("0.3.1"))
 
 
 def _basic(token: str) -> str:
@@ -1826,6 +2139,43 @@ class GitHubClientTest(unittest.TestCase):
         with self.assertRaises(release_github.ServerError) as raised:
             release_github.anonymous_bytes(self.client, "https://elsewhere.invalid/file")
         self.assertIn("is not a download from this GitHub", str(raised.exception))
+
+
+
+class UnfinishedReleasesTest(unittest.TestCase):
+    """The maintainer's record of unfinished versions, as `release.py` reads it (ADR 0016 decision 7)."""
+
+    def test_each_resolution_is_read(self) -> None:
+        records, problems = release_tool.unfinished_releases(
+            "# a comment\n0.3.0 abandoned 2026-12-09 started by mistake\n\n"
+            f"0.3.1  unavailable 2026-12-10 sha256:{'a' * 64}  its run is gone # and a note\n")
+        self.assertEqual(problems, [])
+        self.assertEqual([(entry.version, entry.resolution, entry.date, entry.reason, entry.manifest_sha256) for entry in records],
+                         [("0.3.0", "abandoned", "2026-12-09", "started by mistake", None),
+                          ("0.3.1", "unavailable", "2026-12-10", "its run is gone", "a" * 64)])
+
+    def test_a_line_it_cannot_read_resolves_nothing(self) -> None:
+        for line in ("0.3.0 abandoned", "0.3.0 abandoned 2026-12-09", "0.3.0 withdrawn 2026-12-09 deprecated",
+                     "v0.3.0 abandoned 2026-12-09 started by mistake", "0.3 abandoned 2026-12-09 started by mistake",
+                     "0.3.0 abandoned 2026-13-40 started by mistake", "0.3.0 abandoned 09-12-2026 started by mistake",
+                     "0.3.0 unavailable 2026-12-09 its run is gone", f"0.3.0 unavailable 2026-12-09 sha256:{'A' * 64} gone",
+                     f"0.3.0 unavailable 2026-12-09 sha256:{'a' * 63} gone", f"0.3.0 unavailable 2026-12-09 sha256:{'a' * 64}"):
+            with self.subTest(line=line):
+                records, problems = release_tool.unfinished_releases(line + "\n")
+                self.assertEqual(records, [])
+                self.assertEqual(len(problems), 1)
+                self.assertIn(f'has "{line}", which is not', problems[0])
+
+    def test_a_version_is_listed_once(self) -> None:
+        records, problems = release_tool.unfinished_releases(
+            "0.3.0 abandoned 2026-12-09 started by mistake\n0.3.0 abandoned 2026-12-10 again\n")
+        self.assertEqual([entry.date for entry in records], ["2026-12-09"])
+        self.assertEqual(problems, [f"{UNFINISHED} lists 0.3.0 twice."])
+
+    def test_main_states_no_unfinished_version(self) -> None:
+        # Main's record starts empty: no version is resolved without being finished.
+        records, problems = release_tool.unfinished_releases((ROOT / UNFINISHED).read_text(encoding="utf-8"))
+        self.assertEqual((records, problems), ([], []))
 
 
 class VersionTest(unittest.TestCase):
