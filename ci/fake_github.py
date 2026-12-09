@@ -135,6 +135,8 @@ class FakeGitHub:
         self.pulls: dict[str, list[dict]] = {}
         self.rulesets = default_rulesets()
         self.immutable_releases = True
+        # Assets GitHub lists with a null digest, as it did before it recorded one for each.
+        self.undigested: set[str] = set()
         self.page_size = 100
         # (server, method, path, Authorization header) for every request; writes and pushes by whom.
         self.requests: list[tuple[str, str, str, str | None]] = []
@@ -205,7 +207,7 @@ class FakeGitHub:
     def asset_view(self, asset: dict) -> dict:
         release = self.releases[asset["release"]]
         return {"id": asset["id"], "name": asset["name"], "size": len(asset["data"]), "state": "uploaded",
-                "digest": f"sha256:{hashlib.sha256(asset['data']).hexdigest()}",
+                "digest": None if asset["name"] in self.undigested else f"sha256:{hashlib.sha256(asset['data']).hexdigest()}",
                 "url": f"{self.origin('api')}/repos/{self.repository}/releases/assets/{asset['id']}",
                 "browser_download_url": f"{self.origin('web')}/{self.repository}/releases/download/"
                                         f"{urllib.parse.quote(release['tag_name'])}/{urllib.parse.quote(asset['name'])}"}

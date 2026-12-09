@@ -905,6 +905,11 @@ def read_back(env: Environment, release: dict, state: dict, target: Path) -> Non
     if target.exists():
         shutil.rmtree(target)
     (target / RECORDED_FILES).mkdir(parents=True)
+    # The whole inventory GitHub returned, not only the sealed names: a file nobody built is never
+    # left out of what is handed on, and a draft that changes while it is read is not handed on at all.
+    problems = unbuilt_files(release, {asset["name"] for asset in release_files(state)})
+    if problems:
+        raise Refused(problems)
     files = []
     for asset in release_files(state):
         found = [entry for entry in release.get("assets") or [] if entry.get("name") == asset["name"]]
@@ -917,6 +922,11 @@ def read_back(env: Environment, release: dict, state: dict, target: Path) -> Non
         digest = found[0].get("digest")
         files.append({"name": asset["name"], "sha256": sha256_bytes(data), "size": len(data),
                       "listedDigest": digest if isinstance(digest, str) else None})
+    again = github.release_by_id(env.github, release["id"])
+    inventory = lambda seen: sorted((str(entry.get("id")), str(entry.get("name"))) for entry in seen.get("assets") or [])
+    if again is None or inventory(again) != inventory(release):
+        raise Refused([f"The draft's files changed while they were read back: {sorted(name for _, name in inventory(again or {}))}. "
+                       "Look at the draft on GitHub, remove any file this release did not build, then run again."])
     recorded = {"recordedFormat": RECORDED_FORMAT, "tag": state["tag"], "draftId": release["id"], "files": files}
     (target / RECORDED_FILE).write_text(json.dumps(recorded, indent=2) + "\n", encoding="utf-8")
 
@@ -988,8 +998,12 @@ def read_back_problems(state: dict, recorded: Path) -> list[str]:
             continue
         if sha256_file(path) != asset["sha256"]:
             problems.append(f"{asset['name']} as the draft served it has other bytes than the release manifest names.")
+        # ADR 0017 decision 3: GitHub's listed digest is the manifest's for every file. One GitHub lists
+        # no digest for is not proven by GitHub's own record, so it is refused as any other is.
         listed_digest = entries[0].get("listedDigest")
-        if listed_digest is not None and listed_digest != f"sha256:{asset['sha256']}":
+        if listed_digest is None:
+            problems.append(f"GitHub lists no digest for {asset['name']} on the draft, so its own record does not prove the file.")
+        elif listed_digest != f"sha256:{asset['sha256']}":
             problems.append(f"GitHub lists another digest for {asset['name']} on the draft than the release manifest names.")
     return problems
 

@@ -141,10 +141,12 @@ reads what exists and finishes the release. The run's log says where it stopped.
 | **Record**: "main has moved" | nothing | Run again: a new run releases `main`'s current tip |
 | **Record** or **Finalize**: "has other bytes than the artifact" | a draft release with a stray file | Delete the named file from the **draft** on GitHub, run again |
 | **Record** or **Finalize**: "holds files this release did not build" | a draft with an extra file | Delete that file from the draft, run again |
+| **Record**: "The draft's files changed while they were read back" | a draft someone changed during the run | Look at the draft on GitHub: delete any file this release did not build, then run again |
 | **Record** or **Finalize**: "draft releases name v<version>" | several drafts for the tag | Delete all but one draft, run again |
 | **Record**: "holds the ekklesia-release-manifest.json of another release" | a draft that an earlier run made as another release | Run again as the release the draft describes: the message says whether it is a pre-release |
 | **Record**, **Verify** or **Finalize**: "was not handed on" or "is not the one `prepare` sealed" | nothing new | Run the workflow again; do not re-run only the later job with an artifact from another run |
 | **Verify**: "as the draft served it has other bytes", "lists another digest", or "does not name" | a draft that differs from what was sealed | Look at the draft on GitHub: delete any file the release manifest does not name or that has other bytes, then run again |
+| **Verify**: "lists no digest" | a draft file GitHub records no digest for | Delete that file from the draft and run again: the new run uploads it, and GitHub records its digest |
 | **Finalize**: "is not immutable" | a published release | Turn on immutable releases ([Settings the release needs](#settings-the-release-needs)). The published release cannot be made immutable afterwards: tell the maintainer, who decides whether to release the next version |
 | **Record** or **Finalize**, or the run was cancelled or the runner died | perhaps the branch, the tag, a draft | Run again |
 | The version is "already released" | everything | Done: nothing to do |
