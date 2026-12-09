@@ -60,6 +60,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -502,8 +503,8 @@ def file_at(env: Environment, commit: str, path: str) -> bytes | None:
 
 
 def record_at(env: Environment, commit: str) -> tuple[list[Resolved], list[str]]:
-    """The maintainer's record as `commit` holds it. None lists nothing, which only leaves more versions
-    unresolved: it can never let a release through."""
+    """The maintainer's record as `commit` holds it. A commit without one lists nothing, which only leaves
+    more versions unresolved: it can never let a release through."""
     return unfinished_releases((file_at(env, commit, UNFINISHED_RELEASES_FILE) or b"").decode("utf-8", "replace"))
 
 
@@ -610,7 +611,8 @@ def held_authorizations(env: Environment, code: Code, version: str, drafts: list
     return held
 
 
-def unavailable_problems(env: Environment, code: Code, entry: Resolved, read_main) -> list[str]:
+def unavailable_problems(env: Environment, code: Code, entry: Resolved,
+                         read_main: Callable[[str], bytes | None]) -> list[str]:
     """An `unavailable` record checked against main alone: main holds the release manifest the record
     names, byte for byte, and the authorization bundle, which verifies over it with Ekklesia's pinned
     verifier. Nothing is read from a draft, a branch or the kept copy, so deleting any of them never
@@ -644,7 +646,8 @@ def unresolved_problem(found: list[str]) -> str:
 
 
 def one_release_at_a_time(env: Environment, version: str, refs: dict[str, str], releases: list[dict],
-                          records: list[Resolved], read_main, *, drafts_visible: bool) -> list[str]:
+                          records: list[Resolved], read_main: Callable[[str], bytes | None], *,
+                          drafts_visible: bool) -> list[str]:
     """What stops a release of `version` (ADR 0016 decision 7). Every other version whose tag or release
     branch exists is unresolved until its release is finished (published, immutable, and its
     authorization verifies) or main's record resolves it; any unresolved version stops this one. Every
