@@ -133,9 +133,10 @@ through the host.
 ### Releasing
 
 A release is one manually started workflow, **Release Signage**, run by a listed maintainer: it sets the
-version in the release commit, proves and packages that commit, and tags and publishes it. There is no
-version-bump pull request and nothing follows a release: `main` always states `0.0.0-development`
-(ADR 0010). See [docs/releasing.md](docs/releasing.md).
+version in the release commit, proves and packages that commit, signs Ekklesia's release authorization
+of it, which every Ekklesia installer verifies, and tags and publishes it. There is no version-bump pull
+request and nothing follows a release: `main` always states `0.0.0-development` (ADR 0010). See
+[docs/releasing.md](docs/releasing.md).
 
 ### Changing the schema
 

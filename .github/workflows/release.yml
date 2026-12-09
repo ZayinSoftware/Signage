@@ -2,9 +2,9 @@ name: Release Signage
 
 # PUBLISHING IS NOT ENABLED YET (Ekklesia ADR 0105 §3, Signage ADR 0016 decision 8). The first step of
 # `prepare` stops every run, dry runs included, until the maintainer enables publishing. The release
-# lands in reviewed slices: the calls to GitHub and Signage's own release App, then the release
-# manifest and `verify`; the release authorization (`authorize`, and `finalize` keeping and verifying
-# it) and the maintainer's record of unfinished versions (`abandon`) follow.
+# lands in reviewed slices: the calls to GitHub and Signage's own release App, the release manifest
+# and `verify`, then the release authorization (`authorize`, and `finalize` keeping and verifying it);
+# the maintainer's record of unfinished versions (`abandon`) follows.
 
 # One manually started workflow makes a whole Signage release (docs/releasing.md, ADR 0009, ADR 0010,
 # ADR 0016), modelled on Ekklesia's "Release Ekklesia": it checks the version against the release tags
@@ -31,17 +31,25 @@ name: Release Signage
 #     package into the lowest Ekklesia it supports, and builds the corresponding source.
 #   * No job can write the repository with its own token (`contents: read` everywhere). The only
 #     credential that can is the release App's token, minted in `record` and `finalize`, which run in
-#     the `release` environment: it admits only main and waits for the maintainer's approval before
-#     each job starts (ADR 0016 decisions 1 and 2).
+#     the `release` environment with `authorize`: it admits only main and waits for the maintainer's
+#     approval before each job starts (ADR 0016 decisions 1 and 2).
 #   * `record` prepares a DRAFT release holding every file and the release manifest, read back byte for
 #     byte, and pushes release/v<version> and the tag v<version> at the release commit. The repository's
 #     rulesets let only the App create those, and nobody move or delete them.
 #   * `verify` is read-only and cannot see a draft: it checks the files `record` read back against the
 #     sealed release manifest, and checks the tag, the branch, the release commit, the package and its
 #     corresponding source again for itself (ADR 0017).
-#   * `finalize` checks everything again and publishes the release as its release manifest classifies
-#     it, which GitHub makes immutable, then reads it back without a credential. A failed run is
-#     finished by running it again with the same version.
+#   * `authorize` signs Ekklesia's release authorization of the release manifest and every file with
+#     the job's own ID token (Sigstore, through actions/attest), with Ekklesia's code from the released
+#     Core ci/platform.env pins, and verifies it as every installer does. It holds no App token. A
+#     version has one authorization: an earlier run's is reused, never signed again (ADR 0016
+#     decisions 4 and 5).
+#   * `finalize` checks everything again, keeps the authorization and every file it signed on
+#     release-authorization/v<version>, a commit only the App can create and nobody can move or
+#     delete, and publishes the release with it as its release manifest classifies it, which GitHub
+#     makes immutable, then reads it back without a credential and verifies the authorization over
+#     what anyone downloads. A failed run is finished by running it again with the same version, or,
+#     once `authorize` has signed, by re-running that run's failed jobs.
 #   * Runs never overlap, and a started release is never cancelled part way.
 #
 # Inputs, as the run form shows them:
@@ -59,6 +67,11 @@ name: Release Signage
 #   SIGNAGE_RELEASE_APP_PRIVATE_KEY  a secret of the `release` environment: the App's private key. Its
 #                                    token may write this repository's contents and nothing else, and
 #                                    is never given push access to main: the workflow never writes main.
+#   SIGNAGE_RELEASE_AUTHORIZATION_RULESETS
+#                                    a variable of the `release` environment: the rulesets that protect
+#                                    release-authorization/v*, as a repository administrator verified
+#                                    them with `release.py rulesets`. `finalize` keeps and publishes
+#                                    nothing unless they are unchanged since.
 
 on:
   workflow_dispatch:
@@ -398,19 +411,34 @@ jobs:
           echo "Read the refusal: if the draft holds other files than the release manifest names, delete them from the draft and run Release Signage again."
           echo "See docs/releasing.md, 'When a release fails'."
 
-  finalize:
+  # Signs the release authorization (ADR 0016 decisions 4 and 5): Ekklesia's statement of the release
+  # manifest and every file, signed with the job's own ID token through Sigstore, as every installer
+  # verifies it. It holds no App token and writes no contents. Ekklesia's code comes only from the
+  # released Core ci/platform.env pins, never Core main.
+  authorize:
     needs: [prepare, record, verify]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: release
     permissions:
       contents: read
+      # Sigstore signs with the job's own ID token, and actions/attest stores the bundle on GitHub.
+      id-token: write
+      attestations: write
+    outputs:
+      authorization_sha256: ${{ steps.authorized.outputs.authorization_sha256 }}
+      authorized_manifest_sha256: ${{ steps.earlier.outputs.manifest_sha256 }}
     steps:
       - name: Check out repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .node-version
 
       - name: Check who started this attempt
         env:
@@ -424,6 +452,121 @@ jobs:
           name: release-prepared
           path: build/release-prepared/
 
+      # Ekklesia's release authorization code and its verifier's pin, from the released Core
+      # ci/platform.env names. Until that is a Core released on GitHub, this step fails and nothing
+      # is signed.
+      - name: Fetch Ekklesia's release authorization code
+        run: bash ci/fetch-platform.sh
+
+      # The kept copy beyond Write's reach first, then GitHub's attestation store, with the job's own
+      # read token: it signs nothing and writes nothing. It writes every file the release carries to
+      # one directory, and, with no earlier authorization of the version, what to sign.
+      - name: Look for an earlier authorization of this version
+        id: earlier
+        env:
+          RELEASE_TOKEN: ${{ github.token }}
+          RELEASE_MANIFEST_SHA256: ${{ needs.prepare.outputs.release_manifest_sha256 }}
+        run: >-
+          python3 ci/release.py authorization find
+          --bundle build/release-authorized/ekklesia-release-authorization.sigstore.json
+          --predicate "$RUNNER_TEMP/authorization-predicate.json"
+          --subjects "$RUNNER_TEMP/authorization-subjects.txt"
+          --files "$RUNNER_TEMP/release-files"
+
+      - name: Sign the release authorization
+        id: attest
+        if: steps.earlier.outputs.found == 'false'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/authorization-subjects.txt
+          predicate-type: ${{ steps.earlier.outputs.predicate_type }}
+          predicate-path: ${{ runner.temp }}/authorization-predicate.json
+
+      - name: Take the signed bundle
+        if: steps.earlier.outputs.found == 'false'
+        env:
+          SIGNED_BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          mkdir -p build/release-authorized
+          cp "$SIGNED_BUNDLE" build/release-authorized/ekklesia-release-authorization.sigstore.json
+
+      - name: Fetch the pinned verifier
+        run: node build/platform/deploy/scripts/release-authorization.mjs acquire "$RUNNER_TEMP/verifier.tar.gz"
+
+      # As an installer verifies it, with every file the release carries. Nothing is handed on unless
+      # it verifies.
+      - name: Verify the authorization as an installer does
+        id: authorized
+        env:
+          RELEASE_MANIFEST_SHA256: ${{ needs.prepare.outputs.release_manifest_sha256 }}
+          RELEASE_VERIFIER_ARCHIVE: ${{ runner.temp }}/verifier.tar.gz
+          RELEASE_TRUST_STATE: ${{ runner.temp }}/sigstore-trust
+        run: >-
+          python3 ci/release.py authorization verify
+          --bundle build/release-authorized/ekklesia-release-authorization.sigstore.json
+          --files "$RUNNER_TEMP/release-files"
+
+      - name: Keep the authorization for finalize
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-authorized
+          path: build/release-authorized/
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Say how to finish a failed release
+        if: failure()
+        run: |
+          echo "The release was not authorized by this attempt. Nothing was overwritten or deleted, and nothing is published."
+          echo "Re-run this run's failed jobs: it hands on any authorization this run already signed."
+          echo "Once one is signed, it is the version's only one: a new run is refused until finalize has kept it."
+          echo "See docs/releasing.md, 'When a release fails' and 'One authorization per version'."
+
+  finalize:
+    needs: [prepare, record, verify, authorize]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .node-version
+
+      - name: Check who started this attempt
+        env:
+          RELEASE_ACTOR: ${{ github.actor }}
+          RELEASE_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: python3 ci/release.py actors
+
+      - name: Receive the release the gate proved
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-prepared
+          path: build/release-prepared/
+
+      - name: Receive the authorization
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-authorized
+          path: build/release-authorized/
+
+      # Before the App's token exists: Ekklesia's code from the released Core ci/platform.env pins,
+      # and its pinned verifier, to verify what anyone downloads after publication.
+      - name: Fetch Ekklesia's release authorization code
+        run: bash ci/fetch-platform.sh
+
+      - name: Fetch the pinned verifier
+        run: node build/platform/deploy/scripts/release-authorization.mjs acquire "$RUNNER_TEMP/verifier.tar.gz"
+
       - name: Mint the release App's token
         id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -432,15 +575,22 @@ jobs:
           private-key: ${{ secrets.SIGNAGE_RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
 
-      # Verifies the branch, the tag and the draft again, publishes the release as its release manifest
-      # classifies it, and reports success only when anyone can read it published and immutable, with
-      # every file's exact bytes.
+      # Verifies the branch, the tag and the draft again, keeps the authorization on
+      # release-authorization/v<version> beyond Write's reach, publishes the release with it as its
+      # release manifest classifies it, and reports success only when anyone can read it published and
+      # immutable, with every file's exact bytes, and the authorization verifies over what anyone
+      # downloads.
       - name: Publish the release and verify it
         env:
           RELEASE_TOKEN: ${{ steps.app.outputs.token }}
           RELEASE_ACTOR: ${{ github.actor }}
           RELEASE_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
           RELEASE_MANIFEST_SHA256: ${{ needs.prepare.outputs.release_manifest_sha256 }}
+          AUTHORIZATION_SHA256: ${{ needs.authorize.outputs.authorization_sha256 }}
+          AUTHORIZED_MANIFEST_SHA256: ${{ needs.authorize.outputs.authorized_manifest_sha256 }}
+          RELEASE_AUTHORIZATION_RULESETS: ${{ vars.SIGNAGE_RELEASE_AUTHORIZATION_RULESETS }}
+          RELEASE_VERIFIER_ARCHIVE: ${{ runner.temp }}/verifier.tar.gz
+          RELEASE_TRUST_STATE: ${{ runner.temp }}/sigstore-trust
         run: python3 ci/release.py finalize
 
       - name: Keep the release report
@@ -455,5 +605,5 @@ jobs:
         if: failure()
         run: |
           echo "The release did not finish. Nothing was overwritten or deleted."
-          echo "Run Release Signage again with the same version: it verifies what exists and resumes."
-          echo "See docs/releasing.md, 'When a release fails'."
+          echo "Its authorization is signed: re-run this run's failed jobs, not a new run, to finish it."
+          echo "See docs/releasing.md, 'When a release fails' and 'One authorization per version'."

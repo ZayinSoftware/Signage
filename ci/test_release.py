@@ -21,6 +21,8 @@ import hashlib
 import io
 import json
 import os
+import re
+import select
 import shutil
 import subprocess
 import sys
@@ -35,18 +37,26 @@ ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 import release_github  # noqa: E402
 import release_version as versions  # noqa: E402
-from fake_github import APP_ID, APP_TOKEN, READ_TOKEN, WRITE_TOKEN, FakeGitHub  # noqa: E402
+from fake_github import ADMIN_TOKEN, APP_ID, APP_TOKEN, READ_TOKEN, WRITE_TOKEN, FakeGitHub  # noqa: E402
 
 RELEASE = HERE / "release.py"
-TOKENS = (APP_TOKEN, READ_TOKEN, WRITE_TOKEN)
+TOKENS = (APP_TOKEN, READ_TOKEN, WRITE_TOKEN, ADMIN_TOKEN)
 MAINTAINER = "jpeet1218"
 CONTEXTS = ("lint", "typecheck", "test", "build", "package", "integration")
 SEEDED = (*versions.VERSION_FILES, ".github/release-maintainers.txt")
-# The jobs that hold the release App's token; `prepare`'s phases hold the read-only job token.
+# The jobs that hold the release App's token; `prepare`'s phases and `authorize` hold the job's own.
 APP_PHASES = {"record", "finalize"}
 # The jobs after `prepare`, which trust its artifact only at the release manifest's SHA-256.
-SEALED_PHASES = {"record", "verify", "finalize"}
+SEALED_PHASES = {"record", "verify", "authorization", "finalize"}
 RELEASE_MANIFEST = "ekklesia-release-manifest.json"
+AUTHORIZATION_BUNDLE = "ekklesia-release-authorization.sigstore.json"
+AUTHORIZATION_REF = "refs/heads/release-authorization/v0.3.0"
+REPOSITORY = "ZayinSoftware/Signage"
+# The workflow run that signs, as Fulcio would certify it: Signage's release workflow on main, by the
+# repository and owner IDs Ekklesia pins for Signage.
+SIGNING_RUN = {"repository": REPOSITORY, "repositoryId": "1482795056", "ownerId": "364608089",
+               "workflow": ".github/workflows/release.yml", "ref": "refs/heads/main", "trigger": "workflow_dispatch",
+               "runner": "github-hosted", "runId": "4242", "runAttempt": "1"}
 ASSET_NAMES = sorted([
     "signage-0.3.0-linux-x64-glibc.tar.gz", "signage-0.3.0-linux-x64-glibc.tar.gz.sha256",
     "signage-0.3.0-linux-x64-glibc-corresponding-source.tar.gz",
@@ -55,8 +65,106 @@ ASSET_NAMES = sorted([
 ])
 
 
+# ---------------------------------------------------------------------------------------------------
+# Ekklesia's release authorization code, its pinned verifier, and a test Sigstore (Joey's choice A on
+# ADR 0016 decision 4): the tests take Ekklesia's code from the Ekklesia main commit
+# ci/platform-main.env pins, so they prove Ekklesia's verifier accepts what Signage signs. A release
+# takes it only from the released Ekklesia ci/platform.env pins.
+# ---------------------------------------------------------------------------------------------------
+
+
+class Ekklesia:
+    """The tests' copy of Ekklesia's code: `checkout` holds the pinned commit's files; `harness` the
+    release authorization code with only the test Sigstore's root added to gh's arguments, as
+    Ekklesia's own tests do; `archive` the pinned gh; `signer` the running test Sigstore."""
+
+    checkout: Path
+    harness: Path
+    archive: Path
+    signer: subprocess.Popen
+    predicate_type: str
+    work: tempfile.TemporaryDirectory
+
+    @classmethod
+    def start(cls) -> None:
+        cls.work = tempfile.TemporaryDirectory()
+        work = Path(cls.work.name)
+        given = os.environ.get("SIGNAGE_TEST_EKKLESIA", "").strip()
+        cls.checkout = Path(given) if given else cls.fetch(work / "ekklesia")
+        script = cls.checkout / "deploy/scripts/release-authorization.mjs"
+        archive = os.environ.get("SIGNAGE_TEST_GH_ARCHIVE", "").strip()
+        cls.archive = Path(archive) if archive else work / "gh.tar.gz"
+        if not archive:
+            run("node", str(script), "acquire", str(cls.archive), cwd=work)
+        cls.signer = subprocess.Popen(["node", str(HERE / "test_sigstore.mjs"), str(cls.checkout)],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        root = work / "trusted_root.jsonl"
+        root.write_text(json.loads(cls.read_line())["trustedRoot"], encoding="utf-8")
+        cls.harness = work / "harness"
+        cls.harness.mkdir()
+        shutil.copyfile(cls.checkout / "deploy/scripts/github-release.mjs", cls.harness / "github-release.mjs")
+        harnessed, count = re.subn(r'"--format",\s*"json",',
+                                   lambda found: f'{found.group(0)} "--custom-trusted-root", {json.dumps(str(root))},',
+                                   script.read_text(encoding="utf-8"))
+        if count != 1:
+            raise AssertionError("Ekklesia's verifier no longer ends gh's arguments as the harness expects.")
+        (cls.harness / "release-authorization.mjs").write_text(harnessed, encoding="utf-8")
+        described = run("node", str(HERE / "ekklesia-authorization.mjs"), str(cls.harness / "release-authorization.mjs"),
+                        "describe", cwd=work).stdout
+        cls.predicate_type = json.loads(described)["predicateType"]
+
+    @staticmethod
+    def fetch(target: Path) -> Path:
+        """The Ekklesia commit ci/platform-main.env pins, fetched by its id."""
+        pin = dict(line.split("=", 1) for line in (HERE / "platform-main.env").read_text().splitlines()
+                   if line and not line.startswith("#"))
+        target.mkdir(parents=True)
+        run("git", "init", "--quiet", cwd=target)
+        run("git", "fetch", "--quiet", "--no-tags", "--depth=1", pin["EKKLESIA_PLATFORM_REPOSITORY"],
+            pin["EKKLESIA_PLATFORM_COMMIT"], cwd=target)
+        run("git", "-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", pin["EKKLESIA_PLATFORM_COMMIT"],
+            cwd=target)
+        return target
+
+    @classmethod
+    def read_line(cls) -> str:
+        assert cls.signer.stdout is not None
+        # Never wait on a stuck signer for ever: a test fails instead.
+        if not select.select([cls.signer.stdout], [], [], 120)[0]:
+            raise AssertionError("The test Sigstore gave no answer in 120 s.")
+        line = cls.signer.stdout.readline()
+        if not line:
+            raise AssertionError("The test Sigstore stopped.")
+        return line
+
+    @classmethod
+    def sign(cls, statement: dict, run: dict) -> dict:
+        assert cls.signer.stdin is not None
+        cls.signer.stdin.write(json.dumps({"statement": statement, "run": run}) + "\n")
+        cls.signer.stdin.flush()
+        return json.loads(cls.read_line())["bundle"]
+
+    @classmethod
+    def stop(cls) -> None:
+        if getattr(cls, "signer", None) is not None:
+            cls.signer.terminate()
+            cls.signer.wait()
+        if getattr(cls, "work", None) is not None:
+            cls.work.cleanup()
+
+
+def setUpModule() -> None:  # noqa: N802
+    Ekklesia.start()
+
+
+def tearDownModule() -> None:  # noqa: N802
+    Ekklesia.stop()
+
+
 def run(*args: str, cwd: Path, env: dict[str, str] | None = None, check: bool = True) -> subprocess.CompletedProcess:
-    result = subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True)
+    # Never the test runner's own input: a tool that reads it (Ekklesia's bridge reads its request from
+    # it) would otherwise wait for as long as the runner's input stays open.
+    result = subprocess.run(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
     if check and result.returncode != 0:
         raise AssertionError(f"{args} failed:\n{result.stdout}\n{result.stderr}")
     return result
@@ -79,7 +187,7 @@ IDENTITY = {
 
 
 class Fixture:
-    """GitHub's `Zayin/Signage`, whose main holds Signage's real versioned files at `0.0.0-development`
+    """GitHub's `ZayinSoftware/Signage`, whose main holds Signage's real versioned files at `0.0.0-development`
     (ADR 0010), with releases v0.1.5 and v0.2.0, each tagged on a release commit off main, as the
     workflow makes them: released versions exist only in tags and releases, never on main. The test's
     own pushes go through the file system and stand in for merges through main's queue."""
@@ -88,6 +196,9 @@ class Fixture:
         self.directory = directory
         self.fake = fake
         self.origin = fake.bare
+        # What a repository administrator verified of the kept copy's rulesets, as the release
+        # environment holds it (`release.py rulesets`).
+        self.verified_rulesets = ""
         self.seed = directory / "seed"
         run("git", "init", "--quiet", "--initial-branch=main", str(self.seed), cwd=directory)
         for path in SEEDED:
@@ -154,10 +265,15 @@ class Fixture:
             "GITHUB_SERVER_URL": self.fake.origin("web"),
             "GITHUB_API_URL": self.fake.origin("api"),
             "RELEASE_UPLOADS_URL": self.fake.origin("uploads"),
-            "GITHUB_REPOSITORY": "Zayin/Signage",
+            "GITHUB_REPOSITORY": "ZayinSoftware/Signage",
             "GITHUB_REF": "refs/heads/main",
             "GITHUB_SHA": git(checkout, "rev-parse", "HEAD"),
-            "GITHUB_RUN_ID": "4242",
+            "GITHUB_RUN_ID": SIGNING_RUN["runId"],
+            "GITHUB_RUN_ATTEMPT": SIGNING_RUN["runAttempt"],
+            # The tests' copy of Ekklesia's code and its pinned verifier; a release uses the ones it
+            # fetches from ci/platform.env's commit and the verifier's own pin.
+            "RELEASE_AUTHORIZATION_SCRIPT": str(Ekklesia.harness / "release-authorization.mjs"),
+            "RELEASE_VERIFIER_ARCHIVE": str(Ekklesia.archive),
             "GITHUB_OUTPUT": str(checkout / "github-output.txt"),
             "RELEASE_TOKEN": APP_TOKEN if phase in APP_PHASES else READ_TOKEN,
             "RELEASE_APP_ID": str(APP_ID),
@@ -170,6 +286,7 @@ class Fixture:
             "RELEASE_DRY_RUN": "false",
             "RELEASE_SETTLE_ATTEMPTS": "2",
             "RELEASE_SETTLE_INTERVAL_MS": "0",
+            "RELEASE_AUTHORIZATION_RULESETS": self.verified_rulesets,
         }
         values.update(overrides)
         return values
@@ -218,6 +335,16 @@ class ReleaseTest(unittest.TestCase):
         # What `prepare` reported for each later job's checkout: the sealed release manifest's SHA-256,
         # which the workflow hands to `record` and `finalize` as a job output.
         self.sealed: dict[Path, str] = {}
+        # What `authorize` handed to each `finalize` checkout: the bundle's and the manifest's SHA-256.
+        self.authorized: dict[Path, dict[str, str]] = {}
+        # A repository administrator verified the rulesets that protect the kept copy before the first
+        # release, with their own credential: that is not one of the release's requests.
+        self.fixture.verified_rulesets = self.verify_rulesets().stdout.strip()
+        self.fake.requests.clear()
+
+    def verify_rulesets(self, token: str = ADMIN_TOKEN, ok: bool = True) -> subprocess.CompletedProcess:
+        """`release.py rulesets`, as a repository administrator runs it before a release."""
+        return self.phase(self.fixture.seed, "rulesets", ok=ok, RELEASE_TOKEN=token)
 
     # The workflow, phase by phase. `prepare` runs in one checkout; `record` and `finalize` in a fresh
     # one, receiving only the artifact directory, as the jobs do.
@@ -225,6 +352,8 @@ class ReleaseTest(unittest.TestCase):
     def phase(self, checkout: Path, name: str, *args: str, ok: bool = True, **env: str) -> subprocess.CompletedProcess:
         if name in SEALED_PHASES:
             env = {"RELEASE_MANIFEST_SHA256": self.sealed.get(checkout, ""), **env}
+        if name == "finalize":
+            env = {**self.authorized.get(checkout, {}), **env}
         result = run(sys.executable, str(RELEASE), name, *args, cwd=checkout,
                      env=self.fixture.environment(checkout, name, **env), check=False)
         self.outputs.append(result.stdout + result.stderr)
@@ -235,7 +364,8 @@ class ReleaseTest(unittest.TestCase):
         return result
 
     def prepare(self, version: str = "0.3.0", *, bundle=gate_bundle, **env: str) -> tuple[Path, dict]:
-        checkout = self.fixture.clone("prepare")
+        # Each run's `prepare` has its own checkout, so an earlier run's artifact stays for a rerun.
+        checkout = self.fixture.clone(f"prepare-{len(self.outputs)}")
         env = {"RELEASE_VERSION": version, **env}
         self.phase(checkout, "plan", **env)
         self.phase(checkout, "commit", **env)
@@ -247,9 +377,10 @@ class ReleaseTest(unittest.TestCase):
         shutil.rmtree(assets)
         return checkout, committed
 
-    def handed_on(self, prepared: Path, name: str = "publish") -> Path:
-        """A fresh checkout of main holding only what `prepare` handed on, as a later job has."""
-        checkout = self.fixture.clone(name)
+    def handed_on(self, prepared: Path, name: str = "publish", *, at: str | None = None) -> Path:
+        """A fresh checkout of main holding only what `prepare` handed on, as a later job has. A rerun
+        of an earlier run's jobs checks out that run's commit, `at`."""
+        checkout = self.fixture.clone(name, at)
         shutil.copytree(prepared / "build/release-prepared", checkout / "build/release-prepared")
         self.sealed[checkout] = self.output(prepared, "release_manifest_sha256")
         return checkout
@@ -267,17 +398,68 @@ class ReleaseTest(unittest.TestCase):
         return next(self.fake.assets[identifier]["data"] for identifier in release["assets"]
                     if self.fake.assets[identifier]["name"] == name)
 
-    def publish(self, prepared: Path, *, finalize: bool = True, **env: str) -> Path:
-        checkout = self.handed_on(prepared)
+    def publish(self, prepared: Path, *, finalize: bool = True, at: str | None = None, **env: str) -> Path:
+        checkout = self.handed_on(prepared, at=at)
         self.phase(checkout, "record", **env)
         if finalize:
-            self.verify(prepared, checkout, **env)
+            self.verify(prepared, checkout, at=at, **env)
+            self.authorize(prepared, checkout, at=at, **env)
             self.phase(checkout, "finalize", **env)
         return checkout
 
-    def verify(self, prepared: Path, recorded: Path, *, ok: bool = True, **env: str) -> subprocess.CompletedProcess:
+    def authorize(self, prepared: Path, into: Path, *, ok: bool = True, sign: bool = True,
+                  at: str | None = None, **env: str) -> subprocess.CompletedProcess:
+        """`authorize`, in its own fresh checkout with what `prepare` handed on, with the job's own
+        read-only token: looks for an earlier authorization, signs as `actions/attest` does when there is
+        none, verifies with Ekklesia's verifier, and hands the bundle to `into` for `finalize`."""
+        checkout = self.handed_on(prepared, "authorize", at=at)
+        work = checkout / "authorize-work"
+        bundle = checkout / "build/release-authorized" / AUTHORIZATION_BUNDLE
+        found = self.phase(checkout, "authorization", "find", "--bundle", str(bundle),
+                           "--predicate", str(work / "predicate.json"), "--subjects", str(work / "subjects.txt"),
+                           "--files", str(work / "release-files"), ok=ok, **env)
+        if found.returncode != 0:
+            return found
+        if self.output(checkout, "found") == "false":
+            if not sign:
+                return found
+            bundle.parent.mkdir(parents=True, exist_ok=True)
+            commit = env.get("GITHUB_SHA") or git(checkout, "rev-parse", "HEAD")
+            # The run that signs is the run `authorize` belongs to, as GitHub's OIDC token says.
+            run_of = {"runId": env.get("GITHUB_RUN_ID", SIGNING_RUN["runId"]),
+                      "runAttempt": env.get("GITHUB_RUN_ATTEMPT", SIGNING_RUN["runAttempt"])}
+            # As actions/attest writes its bundle-path: the bundle as one line of compact JSON.
+            signed = self.attest(work, commit, run_of)
+            bundle.write_text(json.dumps(signed, separators=(",", ":")) + "\n", encoding="utf-8")
+        verified = self.phase(checkout, "authorization", "verify", "--bundle", str(bundle),
+                              "--files", str(work / "release-files"), ok=ok, **env)
+        if verified.returncode == 0:
+            if (into / "build/release-authorized").exists():
+                shutil.rmtree(into / "build/release-authorized")
+            shutil.copytree(checkout / "build/release-authorized", into / "build/release-authorized")
+            self.authorized[into] = {"AUTHORIZATION_SHA256": self.output(checkout, "authorization_sha256"),
+                                     "AUTHORIZED_MANIFEST_SHA256": self.output(checkout, "manifest_sha256")}
+        return verified
+
+    def attest(self, work: Path, commit: str, run: dict | None = None) -> dict:
+        """What `actions/attest` does with the predicate and the subject checksums `authorize` wrote:
+        an in-toto statement of them, signed for the workflow run at `commit`, stored by GitHub under
+        each subject's SHA-256."""
+        subjects = [line.split("  ", 1) for line in (work / "subjects.txt").read_text().splitlines() if line]
+        statement = {
+            "_type": "https://in-toto.io/Statement/v1",
+            "subject": [{"name": name, "digest": {"sha256": digest}} for digest, name in subjects],
+            "predicateType": Ekklesia.predicate_type,
+            "predicate": json.loads((work / "predicate.json").read_text()),
+        }
+        bundle = Ekklesia.sign(statement, {**SIGNING_RUN, "commit": commit, **(run or {})})
+        self.fake.attest(bundle, [digest for digest, _ in subjects])
+        return bundle
+
+    def verify(self, prepared: Path, recorded: Path, *, ok: bool = True, at: str | None = None,
+               **env: str) -> subprocess.CompletedProcess:
         """`verify`, in its own fresh checkout with what `prepare` and `record` handed on."""
-        checkout = self.handed_on(prepared, "verify")
+        checkout = self.handed_on(prepared, "verify", at=at)
         shutil.copytree(recorded / "build/release-recorded", checkout / "build/release-recorded")
         return self.phase(checkout, "verify", ok=ok, **env)
 
@@ -337,8 +519,9 @@ class ReleaseTest(unittest.TestCase):
         self.assertTrue(message.startswith("chore(release): 0.3.0\n\nVersion edit only: the release of "))
         self.assertIn(f"Started by {MAINTAINER}; workflow run 4242.", message)
 
-        # Branch, tag, and release, all at the release commit, with the six assets. Published,
-        # immutable, a pre-release, and not GitHub's latest release.
+        # Branch, tag, and release, all at the release commit, with the six assets, the release
+        # manifest and its authorization. Published, immutable, a pre-release, and not GitHub's latest
+        # release.
         refs = self.fixture.refs()
         self.assertEqual(refs["refs/heads/release/v0.3.0"], commit)
         self.assertEqual(refs["refs/tags/v0.3.0"], commit)
@@ -351,12 +534,33 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(release["name"], "Signage v0.3.0")
         self.assertIn("feat: adopt manifest 10 (#34)", release["body"])
         self.assertNotIn("Merge pull request", release["body"])
-        self.assertEqual(sorted(self.fake.asset_names(release)), sorted([*ASSET_NAMES, RELEASE_MANIFEST]))
+        self.assertEqual(sorted(self.fake.asset_names(release)),
+                         sorted([*ASSET_NAMES, RELEASE_MANIFEST, AUTHORIZATION_BUNDLE]))
 
-        # Only the release App wrote: the draft, the assets, both refs and the publication. Each
+        # The authorization: one signature, by this run, of the release manifest and every file, kept
+        # in GitHub's attestation store and on release-authorization/v0.3.0, a commit of its own that
+        # holds exactly what was signed and the signature.
+        manifest = self.published_file("v0.3.0", RELEASE_MANIFEST)
+        bundle = self.published_file("v0.3.0", AUTHORIZATION_BUNDLE)
+        stored = self.fake.attestations[hashlib.sha256(manifest).hexdigest()]
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(json.dumps(stored[0]["bundle"], separators=(",", ":")).encode() + b"\n", bundle)
+        statement = json.loads(base64.b64decode(json.loads(bundle)["dsseEnvelope"]["payload"]))
+        self.assertEqual(statement["predicateType"], Ekklesia.predicate_type)
+        self.assertEqual(statement["predicate"]["run"], {"id": "4242", "attempt": "1"})
+        self.assertEqual(sorted(subject["name"] for subject in statement["subject"]), sorted([*ASSET_NAMES, RELEASE_MANIFEST]))
+        kept = refs[AUTHORIZATION_REF]
+        self.assertEqual(git(origin, "rev-list", "--parents", "-n", "1", kept), kept)
+        listed = git(origin, "ls-tree", "--name-only", kept).splitlines()
+        self.assertEqual(sorted(listed), sorted([*ASSET_NAMES, RELEASE_MANIFEST, AUTHORIZATION_BUNDLE]))
+        for name in listed:
+            blob = subprocess.run(["git", "cat-file", "blob", f"{kept}:{name}"], cwd=origin, capture_output=True, check=True)
+            self.assertEqual(blob.stdout, self.published_file("v0.3.0", name))
+
+        # Only the release App wrote: the draft, the assets, the three refs and the publication. Each
         # published file was read back as anyone would, and storage never saw a credential.
         self.assertEqual({who for who, _, _ in self.fake.writes}, {"app"})
-        self.assertEqual(len([write for write in self.fake.writes if write[1] == "PUSH"]), 2)
+        self.assertEqual(len([write for write in self.fake.writes if write[1] == "PUSH"]), 3)
         downloads = [request for request in self.fake.requests if request[0] == "downloads"]
         self.assertGreaterEqual(len(downloads), len(ASSET_NAMES))
         self.assertEqual({authorization for *_, authorization in downloads}, {None})
@@ -576,7 +780,7 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(self.fake.writes, [])
 
     def test_an_interrupted_release_finishes_when_run_again(self) -> None:
-        # Interrupted after `record`: the branch, the tag and a draft with half its assets exist.
+        # Interrupted in `record`: the branch, the tag and a draft with half its assets exist.
         prepared, first = self.prepare("0.3.0")
         self.publish(prepared, finalize=False)
         draft = self.release_for("v0.3.0")
@@ -585,16 +789,15 @@ class ReleaseTest(unittest.TestCase):
         for name in self.fake.asset_names(draft)[3:]:
             self.fake.drop_asset(draft, name)
 
-        # main moved on meanwhile; the rerun still finishes the recorded commit, not a new one.
-        self.fixture.passed(self.fixture.merge("feat: landed meanwhile", 70))
-        uploads = len([write for write in self.fake.writes if write[2].endswith(tuple(ASSET_NAMES)) or "/assets?name=" in write[2]])
-        second, committed = self.prepare("0.3.0")
+        uploads = len([write for write in self.fake.writes if "/assets?name=" in write[2]])
+        second, committed = self.prepare("0.3.0", GITHUB_RUN_ID="4343")
         self.assertEqual(json.loads((second / "build/release-prepared/release-plan.json").read_text())["mode"], "resume")
         self.assertEqual(committed["commit"], first["commit"])
         self.assertFalse(committed["created"])
-        self.publish(second)
-        # Three of the six files and the release manifest were missing; nothing present was uploaded again.
-        self.assertEqual(len([write for write in self.fake.writes if "/assets?name=" in write[2]]) - uploads, 4)
+        self.publish(second, GITHUB_RUN_ID="4343")
+        # Three of the six files and the release manifest were missing, and the authorization is new;
+        # nothing present was uploaded again.
+        self.assertEqual(len([write for write in self.fake.writes if "/assets?name=" in write[2]]) - uploads, 5)
         self.assertEqual(self.fixture.refs()["refs/tags/v0.3.0"], first["commit"])
         self.assertFalse(self.release_for("v0.3.0")["draft"])
         self.assertEqual(len(self.fake.releases), 1)
@@ -602,6 +805,32 @@ class ReleaseTest(unittest.TestCase):
         # Once released, it is never released again.
         refused = self.phase(self.fixture.clone("again"), "plan", ok=False)
         self.assertIn("already released", refused.stderr)
+
+    def test_a_release_whose_main_moved_on_is_finished_by_rerunning_its_own_run(self) -> None:
+        # Interrupted after `record`, and main moved on meanwhile.
+        prepared, first = self.prepare("0.3.0")
+        self.publish(prepared, finalize=False)
+        self.fixture.passed(self.fixture.merge("feat: landed meanwhile", 70))
+
+        # A new run resumes the recorded commit, not a new one, but runs at main's new commit, which
+        # its signature would name: it records and verifies, and signs nothing.
+        second, committed = self.prepare("0.3.0", GITHUB_RUN_ID="4343")
+        self.assertEqual(committed["commit"], first["commit"])
+        recorded = self.publish(second, finalize=False, GITHUB_RUN_ID="4343")
+        self.verify(second, recorded, GITHUB_RUN_ID="4343")
+        refused = self.authorize(second, recorded, ok=False, GITHUB_RUN_ID="4343")
+        self.assertIn(f"not v0.3.0's base {first['parent'][:8]}", refused.stderr)
+        self.assertIn("re-run the failed jobs of the run that recorded it", refused.stderr)
+        self.assertEqual(self.fake.attestations, {})
+        self.assertNotIn(AUTHORIZATION_REF, self.fixture.refs())
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
+
+        # Re-running the first run's jobs runs at its base, with its own inputs, and finishes it.
+        self.publish(prepared, at=first["parent"])
+        self.assertFalse(self.release_for("v0.3.0")["draft"])
+        self.assertEqual(self.fixture.refs()["refs/tags/v0.3.0"], first["commit"])
+        manifest = json.loads(self.published_file("v0.3.0", RELEASE_MANIFEST))
+        self.assertEqual((manifest["base"], manifest["workflowRun"]), (first["parent"], SIGNING_RUN["runId"]))
 
     def test_interrupted_between_the_branch_and_the_tag_finishes(self) -> None:
         prepared, committed = self.prepare("0.3.0")
@@ -627,6 +856,7 @@ class ReleaseTest(unittest.TestCase):
         publish = self.handed_on(again)
         refused = self.phase(publish, "record", ok=False)
         self.assertIn("It is not replaced", refused.stderr)
+        self.authorize(again, publish)
         refused = self.phase(publish, "finalize", ok=False)
         self.assertIn("It is not replaced", refused.stderr)
         self.assertTrue(self.release_for("v0.3.0")["draft"])
@@ -640,7 +870,9 @@ class ReleaseTest(unittest.TestCase):
         self.publish(prepared, finalize=False)
         draft = self.release_for("v0.3.0")
         self.fake.put_asset(draft, "extra.txt", b"not built here")
-        refused = self.phase(self.handed_on(prepared), "finalize", ok=False)
+        publish = self.handed_on(prepared)
+        self.authorize(prepared, publish)
+        refused = self.phase(publish, "finalize", ok=False)
         self.assertIn("files this release did not build: ['extra.txt']", refused.stderr)
         self.assertTrue(self.release_for("v0.3.0")["draft"])
 
@@ -666,8 +898,10 @@ class ReleaseTest(unittest.TestCase):
         self.fake.drop_asset(draft, "extra.txt")
         self.publish(prepared, finalize=False)
         self.fake.drop_asset(draft, self.fake.asset_names(draft)[0])
+        publish = self.handed_on(prepared)
+        self.authorize(prepared, publish)
         self.fake.intercept = attach_meanwhile
-        refused = self.phase(self.handed_on(prepared), "finalize", ok=False)
+        refused = self.phase(publish, "finalize", ok=False)
         self.assertIn("files this release did not build: ['extra.txt']", refused.stderr)
         self.fake.intercept = None
         self.assertTrue(self.release_for("v0.3.0")["draft"])
@@ -719,7 +953,7 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual({key: manifest[key] for key in (
             "releaseManifest", "repository", "version", "tag", "branch", "prerelease", "commit", "base",
             "workflowRun", "packages")}, {
-            "releaseManifest": 1, "repository": "Zayin/Signage", "version": "0.3.0", "tag": "v0.3.0",
+            "releaseManifest": 1, "repository": "ZayinSoftware/Signage", "version": "0.3.0", "tag": "v0.3.0",
             "branch": "release/v0.3.0", "prerelease": True, "commit": committed["commit"], "base": main,
             "workflowRun": "4242", "packages": []})
         self.assertEqual({asset["name"]: asset["sha256"] for asset in manifest["assets"]}, published)
@@ -735,7 +969,9 @@ class ReleaseTest(unittest.TestCase):
         self.publish(prepared, finalize=False)
         # Someone marks the draft a full release on GitHub. The manifest says pre-release, so it is one.
         self.release_for("v0.3.0")["prerelease"] = False
-        self.phase(self.handed_on(prepared), "finalize")
+        publish = self.handed_on(prepared)
+        self.authorize(prepared, publish)
+        self.phase(publish, "finalize")
         release = self.release_for("v0.3.0")
         self.assertTrue(release["prerelease"])
         self.assertIsNone(self.fake.latest)
@@ -873,7 +1109,9 @@ class ReleaseTest(unittest.TestCase):
         name = ASSET_NAMES[0]
         self.fake.drop_asset(draft, name)
         self.fake.put_asset(draft, name, b"changed after verify")
-        refused = self.phase(self.handed_on(prepared), "finalize", ok=False)
+        publish = self.handed_on(prepared)
+        self.authorize(prepared, publish)
+        refused = self.phase(publish, "finalize", ok=False)
         self.assertIn(f"{name} on the release has other bytes than the artifact", refused.stderr)
         self.assertTrue(self.release_for("v0.3.0")["draft"])
 
@@ -1019,7 +1257,7 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(self.fake.writes, [])
         # And GitHub itself refuses such a push, whatever a run believed.
         pushed = run("git", "-c", f"http.extraheader=Authorization: Basic {_basic(WRITE_TOKEN)}", "push", "--quiet",
-                     f"{self.fake.origin('web')}/Zayin/Signage.git", f"{self.fixture.main()}:refs/tags/v0.3.0",
+                     f"{self.fake.origin('web')}/ZayinSoftware/Signage.git", f"{self.fixture.main()}:refs/tags/v0.3.0",
                      cwd=publish, check=False)
         self.assertNotEqual(pushed.returncode, 0)
         self.assertIn("GH013", pushed.stderr)
@@ -1029,7 +1267,7 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(self.fixture.refs()["refs/tags/v0.3.0"], committed["commit"])
         # Nobody, the App included, moves a release tag.
         moved = run("git", "-c", f"http.extraheader=Authorization: Basic {_basic(APP_TOKEN)}", "push", "--quiet", "--force",
-                    f"{self.fake.origin('web')}/Zayin/Signage.git", f"{self.fixture.main()}:refs/tags/v0.3.0",
+                    f"{self.fake.origin('web')}/ZayinSoftware/Signage.git", f"{self.fixture.main()}:refs/tags/v0.3.0",
                     cwd=publish, check=False)
         self.assertNotEqual(moved.returncode, 0)
         self.assertEqual(self.fixture.refs()["refs/tags/v0.3.0"], committed["commit"])
@@ -1050,6 +1288,7 @@ class ReleaseTest(unittest.TestCase):
         self.fake.immutable_releases = False
         prepared, _ = self.prepare("0.3.0")
         publish = self.publish(prepared, finalize=False)
+        self.authorize(prepared, publish)
         refused = self.phase(publish, "finalize", ok=False)
         self.assertIn("Release v0.3.0 is not immutable.", refused.stderr)
         self.assertFalse((publish / "build/release-prepared/release-report.json").exists())
@@ -1062,6 +1301,269 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn("2 draft releases name v0.3.0", refused.stderr)
         self.assertNotIn("refs/heads/release/v0.3.0", self.fixture.refs())
 
+    # ---- the release authorization (ADR 0016 decisions 4 and 5) ---------------------------------------
+
+    def stored(self) -> int:
+        """How many authorizations GitHub's attestation store holds, each counted once."""
+        return len({json.dumps(entry["bundle"], sort_keys=True)
+                    for entries in self.fake.attestations.values() for entry in entries})
+
+    def test_a_rerun_hands_on_what_its_run_signed_and_never_signs_again(self) -> None:
+        # The run signed, and `finalize` failed before it kept anything: the rerun's `authorize`
+        # finds the run's own authorization in GitHub's store and signs nothing.
+        prepared, _ = self.prepare("0.3.0")
+        publish = self.publish(prepared, finalize=False)
+        self.verify(prepared, publish)
+        self.authorize(prepared, publish)
+        self.assertEqual(self.stored(), 1)
+        self.publish(prepared)
+        self.assertEqual(self.stored(), 1)
+        self.assertIn("found in the attestation store", "\n".join(self.outputs))
+        self.assertFalse(self.release_for("v0.3.0")["draft"])
+
+    def test_a_rerun_after_the_authorization_was_kept_publishes_the_kept_one(self) -> None:
+        # `finalize` kept the authorization, then failed to publish: the rerun takes the kept copy,
+        # signs nothing, leaves the kept copy as it is, and publishes.
+        prepared, _, kept = self.kept_then_refused_publication()
+        self.publish(prepared)
+        self.assertEqual(self.stored(), 1)
+        self.assertIn("found in the kept copy", "\n".join(self.outputs))
+        self.assertEqual(self.fixture.refs()[AUTHORIZATION_REF], kept)
+        self.assertFalse(self.release_for("v0.3.0")["draft"])
+
+    def test_a_new_run_of_an_authorized_version_is_never_signed(self) -> None:
+        # The first run signed; a new run seals its own manifest, naming its own run, and is refused:
+        # a version has one authorization.
+        prepared, _ = self.prepare("0.3.0")
+        publish = self.publish(prepared, finalize=False)
+        self.verify(prepared, publish)
+        self.authorize(prepared, publish)
+        again, _ = self.prepare("0.3.0", GITHUB_RUN_ID="4343")
+        recorded = self.publish(again, finalize=False, GITHUB_RUN_ID="4343")
+        refused = self.authorize(again, recorded, ok=False, GITHUB_RUN_ID="4343")
+        self.assertIn("already authorized (in the attestation store) for another release manifest", refused.stderr)
+        self.assertIn("One authorization per version", refused.stderr)
+        self.assertEqual(self.stored(), 1)
+
+        # Once the first run kept it, a new run is refused by the kept copy too.
+        self.publish(prepared)
+        refused = self.authorize(again, recorded, ok=False, GITHUB_RUN_ID="4343")
+        self.assertIn("already authorized and kept for another run's release manifest", refused.stderr)
+        self.assertEqual(self.stored(), 1)
+
+    def test_only_the_run_that_sealed_the_manifest_signs_it(self) -> None:
+        prepared, _ = self.prepare("0.3.0")
+        publish = self.publish(prepared, finalize=False)
+        refused = self.authorize(prepared, publish, ok=False, GITHUB_RUN_ID="4300")
+        self.assertIn("was sealed by workflow run 4242, not this run, 4300", refused.stderr)
+        self.assertEqual(self.stored(), 0)
+
+    def test_an_authorization_that_does_not_verify_is_never_handed_on(self) -> None:
+        prepared, _ = self.prepare("0.3.0")
+        publish = self.publish(prepared, finalize=False)
+        checkout = self.handed_on(prepared, "authorize")
+        work = checkout / "authorize-work"
+        bundle = checkout / "build/release-authorized" / AUTHORIZATION_BUNDLE
+        self.phase(checkout, "authorization", "find", "--bundle", str(bundle), "--predicate", str(work / "predicate.json"),
+                   "--subjects", str(work / "subjects.txt"), "--files", str(work / "release-files"))
+        bundle.parent.mkdir(parents=True, exist_ok=True)
+        base = git(checkout, "rev-parse", "HEAD")
+        cases = {
+            # Signed for a workflow run of another repository.
+            "another signer": (lambda: self.attest(work, base, {"repository": "ZayinSoftware/Other", "repositoryId": "1"}),
+                               "does not verify"),
+            # Signed for this repository, at another commit than the release manifest's base.
+            "another commit": (lambda: self.attest(work, "0" * 40), "does not verify"),
+        }
+        for case, (signed, reason) in cases.items():
+            with self.subTest(case=case):
+                bundle.write_text(json.dumps(signed(), separators=(",", ":")) + "\n", encoding="utf-8")
+                refused = self.phase(checkout, "authorization", "verify", "--bundle", str(bundle),
+                                     "--files", str(work / "release-files"), ok=False)
+                self.assertIn(reason, refused.stderr)
+                self.assertEqual(self.output(checkout, "authorization_sha256"), "")
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
+        self.assertNotIn(AUTHORIZATION_REF, self.fixture.refs())
+        self.assertFalse(publish.joinpath("build/release-authorized").exists())
+
+    def test_finalize_takes_the_authorization_only_as_authorize_handed_it_on(self) -> None:
+        prepared, _ = self.prepare("0.3.0")
+        publish = self.publish(prepared, finalize=False)
+        self.authorize(prepared, publish)
+        handed = self.authorized[publish]
+        cases = {
+            "another SHA-256": ({"AUTHORIZATION_SHA256": "0" * 64}, "is not the release authorization `authorize` verified and handed on"),
+            "no SHA-256": ({"AUTHORIZATION_SHA256": ""}, "is not the release authorization `authorize` verified and handed on"),
+            "another manifest": ({"AUTHORIZED_MANIFEST_SHA256": "0" * 64}, "handed on an authorization of another"),
+        }
+        for case, (env, reason) in cases.items():
+            with self.subTest(case=case):
+                refused = self.phase(publish, "finalize", ok=False, **{**handed, **env})
+                self.assertIn(reason, refused.stderr)
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
+        self.assertNotIn(AUTHORIZATION_REF, self.fixture.refs())
+
+    def test_nothing_is_kept_or_published_without_the_rules_that_protect_the_kept_copy(self) -> None:
+        self.fake.rulesets = [ruleset for ruleset in self.fake.rulesets
+                              if "refs/heads/release-authorization/v*" not in ruleset["conditions"]["ref_name"]["include"]]
+        prepared, _ = self.prepare("0.3.0")
+        publish = self.publish(prepared, finalize=False)
+        self.verify(prepared, publish)
+        self.authorize(prepared, publish)
+        refused = self.phase(publish, "finalize", ok=False)
+        self.assertIn("No verified ruleset stops anyone but the release App creating refs/heads/release-authorization/v0.3.0", refused.stderr)
+        self.assertIn("No verified ruleset that nobody may bypass stops anyone moving", refused.stderr)
+        self.assertIn("No verified ruleset that nobody may bypass stops anyone deleting", refused.stderr)
+        self.assertIn("Nothing was kept or published.", refused.stderr)
+        self.assertNotIn(AUTHORIZATION_REF, self.fixture.refs())
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
+
+    def kept_then_refused_publication(self) -> tuple[Path, Path, str]:
+        """A run whose `finalize` kept the authorization, then could not publish: the release is still a
+        draft, and the kept copy is the one this run's `finalize` made."""
+        def refuse_publication(server: str, method: str, path: str):
+            if server == "api" and method == "PATCH" and "/releases/" in path:
+                return 500, {}, b"unavailable"
+            return None
+
+        prepared, _ = self.prepare("0.3.0")
+        publish = self.publish(prepared, finalize=False)
+        self.verify(prepared, publish)
+        self.authorize(prepared, publish)
+        self.fake.intercept = refuse_publication
+        self.phase(publish, "finalize", ok=False)
+        self.fake.intercept = None
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
+        return prepared, publish, self.fixture.refs()[AUTHORIZATION_REF]
+
+    def test_a_retry_publishes_nothing_once_the_kept_copy_is_no_longer_protected(self) -> None:
+        # The copy is kept and the release is a draft; then its protection goes. A retry of `finalize`
+        # finds the copy it kept, byte for byte, and still publishes nothing.
+        _, publish, kept = self.kept_then_refused_publication()
+        unprotected = {
+            "its rulesets removed": lambda: setattr(self.fake, "rulesets", [
+                ruleset for ruleset in self.fake.rulesets
+                if "refs/heads/release-authorization/v*" not in ruleset["conditions"]["ref_name"]["include"]]),
+            "its rules made bypassable": lambda: self.fake.change_ruleset(
+                7, bypass_actors=[{"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}]),
+        }
+        rulesets = json.loads(json.dumps(self.fake.rulesets))
+        for case, remove in unprotected.items():
+            with self.subTest(case=case):
+                remove()
+                refused = self.phase(publish, "finalize", ok=False)
+                self.assertIn("refs/heads/release-authorization/v0.3.0", refused.stderr)
+                self.assertIn("Nothing was kept or published.", refused.stderr)
+                self.assertTrue(self.release_for("v0.3.0")["draft"])
+                self.assertEqual(self.fixture.refs()[AUTHORIZATION_REF], kept)
+                self.fake.rulesets = json.loads(json.dumps(rulesets))
+        # With the protection a maintainer verified back as it was, the same retry publishes.
+        self.phase(publish, "finalize")
+        self.assertFalse(self.release_for("v0.3.0")["draft"])
+        self.assertEqual(self.fixture.refs()[AUTHORIZATION_REF], kept)
+
+    def test_a_kept_copy_with_history_is_never_trusted(self) -> None:
+        # Exactly the files and bundle this run would keep, in an ordinary commit with a parent, where
+        # the kept copy goes: it is not a copy this tool kept, so nothing is published or signed from it.
+        prepared, publish, kept = self.kept_then_refused_publication()
+        seed = self.fixture.seed
+        git(seed, "fetch", "--quiet", str(self.fixture.origin), AUTHORIZATION_REF)
+        tree = git(seed, "rev-parse", "FETCH_HEAD^{tree}")
+        parented = git(seed, "commit-tree", tree, "-p", self.fixture.main(), "-m", "the same files, with history")
+        git(seed, "push", "--quiet", "--force", str(self.fixture.origin), f"{parented}:{AUTHORIZATION_REF}")
+        self.assertEqual(git(self.fixture.origin, "rev-parse", f"{AUTHORIZATION_REF}^{{tree}}"), tree)
+        refused = self.phase(publish, "finalize", ok=False)
+        self.assertIn("refs/heads/release-authorization/v0.3.0 is not one parentless commit", refused.stderr)
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
+        self.assertEqual(self.fixture.refs()[AUTHORIZATION_REF], parented)
+        refused = self.authorize(prepared, publish, ok=False)
+        self.assertIn("is not one parentless commit", refused.stderr)
+        self.assertEqual(self.stored(), 1)
+        self.assertNotEqual(parented, kept)
+
+    def test_a_creation_rule_anyone_else_may_bypass_is_never_trusted(self) -> None:
+        # Another actor added to the creation rule's bypass list: GitHub shows the release App only that
+        # it may still bypass it, and says the ruleset changed. Nothing is kept or published, and the
+        # administrator's check names what is wrong.
+        others = [{"actor_id": APP_ID, "actor_type": "Integration", "bypass_mode": "always"},
+                  {"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}]
+        self.fake.change_ruleset(6, bypass_actors=others)
+        prepared, _ = self.prepare("0.3.0")
+        publish = self.publish(prepared, finalize=False)
+        self.verify(prepared, publish)
+        self.authorize(prepared, publish)
+        refused = self.phase(publish, "finalize", ok=False)
+        self.assertIn('Ruleset "Release authorizations: created by the release App" changed after a repository '
+                      "administrator verified it.", refused.stderr)
+        self.assertIn("No verified ruleset stops anyone but the release App creating", refused.stderr)
+        self.assertNotIn(AUTHORIZATION_REF, self.fixture.refs())
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
+        checked = self.verify_rulesets(ok=False)
+        self.assertIn("No ruleset stops anyone but the release App creating refs/heads/release-authorization/v*",
+                      checked.stderr)
+        self.assertEqual(checked.stdout, "")
+
+    def test_only_an_administrator_verifies_the_rulesets_and_finalize_needs_them(self) -> None:
+        record = json.loads(self.fixture.verified_rulesets)
+        self.assertEqual(record, [{"id": 6, "updatedAt": "2026-01-01T00:00:00.000Z", "holds": ["creation"]},
+                                  {"id": 7, "updatedAt": "2026-01-01T00:00:00.000Z", "holds": ["deletion", "update"]}])
+        # A credential GitHub does not show who may bypass a ruleset verifies nothing.
+        for token in (APP_TOKEN, READ_TOKEN):
+            with self.subTest(token=token):
+                checked = self.verify_rulesets(token, ok=False)
+                self.assertIn("This credential is not shown who may bypass", checked.stderr)
+                self.assertEqual(checked.stdout, "")
+        # Rules anyone may move or delete the kept copy past are never verified.
+        self.fake.change_ruleset(7, bypass_actors=[{"actor_id": APP_ID, "actor_type": "Integration", "bypass_mode": "always"}])
+        checked = self.verify_rulesets(ok=False)
+        self.assertIn("No ruleset that nobody may bypass stops anyone moving refs/heads/release-authorization/v*", checked.stderr)
+        self.fake.change_ruleset(7, bypass_actors=[])
+        self.assertIn('"holds":["deletion","update"]', self.verify_rulesets().stdout)
+
+        prepared, _ = self.prepare("0.3.0")
+        publish = self.publish(prepared, finalize=False)
+        self.verify(prepared, publish)
+        self.authorize(prepared, publish)
+        unverified = {
+            "no record": "",
+            "not a record": "verified",
+            "a record of no rulesets": "[]",
+            "a record of other kinds": '[{"id":6,"updatedAt":"2026-01-01T00:00:00.000Z","holds":["required_signatures"]}]',
+        }
+        for case, value in unverified.items():
+            with self.subTest(case=case):
+                refused = self.phase(publish, "finalize", ok=False, RELEASE_AUTHORIZATION_RULESETS=value)
+                self.assertIn("No repository administrator has verified the rulesets that protect "
+                              "refs/heads/release-authorization/v0.3.0", refused.stderr)
+                self.assertIn("SIGNAGE_RELEASE_AUTHORIZATION_RULESETS", refused.stderr)
+        # Ruleset 7 changed after the record the fixture took: verified again, the release publishes.
+        refused = self.phase(publish, "finalize", ok=False)
+        self.assertIn('Ruleset "Release authorizations never change" changed after a repository administrator verified it.',
+                      refused.stderr)
+        self.assertNotIn(AUTHORIZATION_REF, self.fixture.refs())
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
+        self.fixture.verified_rulesets = self.verify_rulesets().stdout.strip()
+        self.phase(publish, "finalize")
+        self.assertFalse(self.release_for("v0.3.0")["draft"])
+
+    def test_a_kept_copy_of_other_files_is_never_changed(self) -> None:
+        prepared, _ = self.prepare("0.3.0")
+        publish = self.publish(prepared, finalize=False)
+        self.authorize(prepared, publish)
+        # Someone else's commit where the kept copy goes, before `finalize` keeps it.
+        seed = self.fixture.seed
+        git(seed, "checkout", "--quiet", "--orphan", "other-authorization")
+        git(seed, "rm", "-rfq", ".")
+        (seed / RELEASE_MANIFEST).write_text("{}\n")
+        git(seed, "add", RELEASE_MANIFEST)
+        git(seed, "commit", "--quiet", "-m", "not a release authorization")
+        git(seed, "push", "--quiet", str(self.fixture.origin), f"other-authorization:{AUTHORIZATION_REF}")
+        planted = self.fixture.refs()[AUTHORIZATION_REF]
+        refused = self.phase(publish, "finalize", ok=False)
+        self.assertIn("v0.3.0 is already authorized and kept for another run's release manifest", refused.stderr)
+        self.assertEqual(self.fixture.refs()[AUTHORIZATION_REF], planted)
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
+
     # ---- versions come from releases, not main (ADR 0010) -------------------------------------------
 
     def test_releases_0_3_0_then_0_3_1_and_later_without_ever_writing_main(self) -> None:
@@ -1071,14 +1573,15 @@ class ReleaseTest(unittest.TestCase):
             self.assertEqual(git(self.fixture.origin, "rev-parse", f"{committed['commit']}^"), main)
             self.assertEqual(json.loads(git(self.fixture.origin, "show", f"v{version}:package.json"))["version"], version)
         # main is exactly where it was, still states the development version, and nothing followed:
-        # no pull request, no branch but the release branches.
+        # no pull request, no branch but each version's release branch and kept authorization.
         self.assertEqual(self.fixture.main(), main)
         self.assertEqual(json.loads(git(self.fixture.origin, "show", "main:package.json"))["version"],
                          versions.DEVELOPMENT_VERSION)
         self.assertFalse(any("/pulls" in path for _, _, path in self.fake.writes))
         branches = sorted(ref for ref in self.fixture.refs() if ref.startswith("refs/heads/"))
-        self.assertEqual(branches, ["refs/heads/main", "refs/heads/release/v0.3.0", "refs/heads/release/v0.3.1",
-                                    "refs/heads/release/v0.4.0"])
+        self.assertEqual(branches, sorted(["refs/heads/main", *(f"refs/heads/{kind}/v{version}"
+                                                                for kind in ("release", "release-authorization")
+                                                                for version in ("0.3.0", "0.3.1", "0.4.0"))]))
 
     def test_a_main_that_states_a_release_version_is_refused(self) -> None:
         versions.apply(self.fixture.seed, "0.3.0")
@@ -1112,7 +1615,7 @@ class GitHubClientTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.fake = FakeGitHub(Path(temporary.name), contexts=CONTEXTS)
         self.addCleanup(self.fake.close)
-        self.client = release_github.GitHub("Zayin/Signage", self.fake.origin("api"), self.fake.origin("uploads"),
+        self.client = release_github.GitHub("ZayinSoftware/Signage", self.fake.origin("api"), self.fake.origin("uploads"),
                                             self.fake.origin("web"), APP_TOKEN)
 
     def test_the_credential_goes_only_to_the_api_and_upload_hosts(self) -> None:
@@ -1161,7 +1664,7 @@ class GitHubClientTest(unittest.TestCase):
         self.fake.intercept = lambda server, method, path: (500, {}, f"secret {APP_TOKEN}".encode())
         with self.assertRaises(release_github.ServerError) as raised:
             release_github.api(self.client, "GET", "/releases")
-        self.assertEqual(str(raised.exception), "GET /repos/Zayin/Signage/releases failed with HTTP 500.")
+        self.assertEqual(str(raised.exception), "GET /repos/ZayinSoftware/Signage/releases failed with HTTP 500.")
         self.assertNotIn(APP_TOKEN, repr(self.client))
 
     def test_listings_follow_every_page_and_stop_at_the_limit(self) -> None:
@@ -1205,7 +1708,7 @@ class GitHubClientTest(unittest.TestCase):
         self.assertEqual(release_github.ruleset_verdict(writer, refs, self_app=True, app_id=APP_ID), ([], []))
 
     def client_fields(self) -> tuple[str, str, str, str]:
-        return ("Zayin/Signage", self.fake.origin("api"), self.fake.origin("uploads"), self.fake.origin("web"))
+        return ("ZayinSoftware/Signage", self.fake.origin("api"), self.fake.origin("uploads"), self.fake.origin("web"))
 
     def test_an_anonymous_download_must_start_on_this_github(self) -> None:
         with self.assertRaises(release_github.ServerError) as raised:

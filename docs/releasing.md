@@ -3,9 +3,12 @@
 > **Publishing is not enabled yet.** Release Signage's first step refuses every run, dry runs included,
 > until the maintainer enables publishing (Ekklesia ADR 0105 §3). [ADR 0016](architecture/decisions/0016-github-native-releases-with-a-signed-release-authorization.md)
 > decides how Signage releases on GitHub, and lands in slices. This page describes what is implemented:
-> the GitHub calls and Signage's own release App. The signed release authorization (`verify`,
-> `authorize`, and `finalize` keeping and verifying it) and the maintainer's record of unfinished
-> versions (`abandon`) follow, and this page grows with them.
+> the GitHub calls, Signage's own release App, the release manifest, `verify`, and the signed release
+> authorization (`authorize`, and `finalize` keeping and verifying it). The maintainer's record of
+> unfinished versions (`abandon`) follows, and this page grows with it. `authorize` takes Ekklesia's
+> release authorization code from the released Core `ci/platform.env` pins, which is `v0.2.10` until
+> Ekklesia's first release made on GitHub; that tag is not on GitHub, so `authorize` fails closed and
+> signs nothing until the pin names a Core released on GitHub.
 
 A Signage release is made by one manually started workflow, **Release Signage**
 (`.github/workflows/release.yml`), run by a listed maintainer. It sets the version, proves the result,
@@ -33,9 +36,10 @@ GitHub; [ADR 0010](architecture/decisions/0010-versions-come-from-releases-not-m
    | **Pre-release** | Ticked (the default before 1.0) |
    | **Dry run** | Tick it to rehearse: everything below is checked and built, nothing is changed |
 
-4. Approve the `record` job, then the `finalize` job, when GitHub asks: both run in the `release`
-   environment, which waits for the maintainer's approval (ADR 0016 decision 2). Before approving
-   `finalize`, you may look at the draft release `record` prepared.
+4. Approve the `record` job, then the `authorize` job, then the `finalize` job, when GitHub asks: they
+   run in the `release` environment, which waits for the maintainer's approval (ADR 0016 decision 2).
+   Before approving `authorize`, you may look at the draft release `record` prepared: once `authorize`
+   has signed, the version has its one authorization.
 5. When the run is green, the release is published and immutable. Read it on GitHub; edit its notes
    there if you like (editing notes changes no file and no tag). Nothing else follows: `main` is not
    changed, and no pull request is opened.
@@ -48,11 +52,11 @@ It may be run on any branch; an actual release runs only on `main`.
 ## What the workflow does
 
 ```text
-prepare (read-only token)                                          release environment, App token
-  plan ─▶ commit ─▶ check ─▶ gate ─▶ package ─▶ Ekklesia ─▶ source ─▶ seal ══▶ record ══▶ finalize
-                                                                                 ╲          ▲
-                                                                                  verify ───┘
-                                                                          (read-only token)
+prepare (read-only token)                                          release environment
+  plan ─▶ commit ─▶ check ─▶ gate ─▶ package ─▶ Ekklesia ─▶ source ─▶ seal ══▶ record ═════════════════▶ finalize
+                                                                     (App token) ╲                 ▲  (App token)
+                                                                                  verify ─▶ authorize
+                                                                       (read-only token)   (ID token)
 ```
 
 | Phase | What it does |
@@ -67,7 +71,8 @@ prepare (read-only token)                                          release envir
 | **seal** | The six files (`ci/release-assets.py verify`), the package naming this version and the release commit, and the manifest inside the package byte-for-byte the release commit's. Writes the [release manifest](#the-release-manifest) and `release-state.json`, and reports the release manifest's SHA-256 as the job's output |
 | **record** (job) | Checks who started this attempt and that the release manifest it received is the one `prepare` sealed (by SHA-256), then, with the release App's token: re-verifies the commit against `main` (which must not have moved since `prepare`, unless the version was already recorded), refuses if a ruleset would stop the App, prepares a **draft** release, pushes `release/v<version>` and tag `v<version>` at the release commit, and uploads every missing file and the release manifest, reading each back. Hands the bytes it read back to `verify`. Nothing is published |
 | **verify** (job) | Read-only: the job's own `contents: read` token, no environment and no App token ([ADR 0017](architecture/decisions/0017-verify-reads-the-draft-through-records-read-back.md)). A read-only token cannot see a draft, so it checks the draft's files as `record` read them back: exactly the files the sealed release manifest names, each once, byte for byte, with the digest GitHub lists. Then it checks again what it can prove for itself: the tag and `release/v<version>` are the release commit, which is the manifest's base with only the version edit; the read-back package names the version and that commit and carries its manifest; and Ekklesia's redistribution gate (`ekklesia-corresponding-source verify`), with the tools the tag locks, passes the read-back package, corresponding source and metadata |
-| **finalize** (job) | Checks who started this attempt and the release manifest's SHA-256, then, with the release App's token: verifies everything again, publishes the release as the release manifest classifies it (GitHub's latest release only moves forward, never to a pre-release), and reads it back **without** a credential until GitHub reports it published and immutable, with every file's exact bytes |
+| **authorize** (job) | Signs the [release authorization](#the-release-authorization), with the job's own ID token and no App token or secret. Checks who started this attempt and the release manifest's SHA-256, fetches Ekklesia's release authorization code from the released Core `ci/platform.env` pins, and looks for an earlier authorization of the version, in its kept copy and then in GitHub's attestation store, with its read-only token. With none, it signs from a run at the release manifest's base, through `actions/attest`; with one of exactly this release, it signs nothing and hands that one on. Either way it verifies the authorization with Ekklesia's pinned verifier over every file, as an installer does, and hands it on with its SHA-256 |
+| **finalize** (job) | Checks who started this attempt and the release manifest's SHA-256, fetches Ekklesia's code and verifier before it holds a credential, then, with the release App's token: verifies everything again, takes the authorization only at the SHA-256 `authorize` reported, keeps it with every file it signed on `release-authorization/v<version>`, publishes the release with it as the release manifest classifies it (GitHub's latest release only moves forward, never to a pre-release), and reads it back **without** a credential until GitHub reports it published and immutable, with every file's exact bytes and the authorization verifying over what anyone downloads |
 
 The release files are, for version `X.Y.Z`:
 
@@ -79,6 +84,7 @@ signage-X.Y.Z-linux-x64-glibc-corresponding-source.tar.gz.sha256
 signage-X.Y.Z-linux-x64-glibc.redistribution.json
 signage-X.Y.Z-linux-x64-glibc.source-notice.txt
 ekklesia-release-manifest.json                                    the release manifest
+ekklesia-release-authorization.sigstore.json                      the release authorization
 ```
 
 ### The release manifest
@@ -90,7 +96,7 @@ decisions 4 and 6). Its name is Ekklesia's, because Ekklesia's installer looks f
 names the repository, the version, the tag, the release branch, the release commit and its base (the
 `main` commit it was made from), the run that sealed it, whether the release is a **pre-release**, the
 SHA-256 and size of each of the six other files, no npm packages, and `main`'s rules and the CI evidence
-the release was checked against. The release authorization will sign it.
+the release was checked against. The release authorization signs it.
 
 The **pre-release classification is the manifest's**: `finalize` publishes the release as the manifest
 says, whatever the draft was changed to on GitHub. `record` and `finalize` trust what `prepare` handed
@@ -102,6 +108,40 @@ draft, `record` replaces the earlier run's manifest only when both describe the 
 version, commits, classification and files. A run that would release it differently, as a full release
 instead of a pre-release for example, is refused before anything is written; run it again as the release
 the draft describes.
+
+### The release authorization
+
+`ekklesia-release-authorization.sigstore.json` is a Sigstore bundle: Ekklesia's release authorization
+statement (its `authorizationStatement`, predicate `release-authorization/v1`) of the release manifest
+and every other file by SHA-256, signed by `authorize` with the release workflow's own identity on
+`main` (ADR 0016 decisions 4 and 5; Ekklesia ADR 0108 §18). Every Ekklesia installer verifies it with
+Ekklesia's pinned verifier before it trusts anything the release carries, and `authorize` and
+`finalize` verify it the same way. The signature names the run's commit, which Ekklesia's verifier
+requires to be the release manifest's base, so only a run at that commit signs, and only the run that
+sealed the release manifest.
+
+#### One authorization per version
+
+A version is authorized once. `authorize` looks for an earlier authorization before it signs: in the
+kept copy first, then in GitHub's attestation store by the SHA-256 of every file. One of exactly this
+release (the same release manifest and files) is handed on and nothing new is signed; one of another
+release manifest or other files stops the run, and nothing is signed.
+
+`finalize` keeps the authorization and every file it signed, before it publishes anything, as a commit
+of its own with no parent on `release-authorization/v<version>`. Rulesets let only the release App create
+it, and nobody, the App included, move or delete it, so it is beyond the reach of anyone with Write. A
+kept copy is never changed: `finalize` compares an existing one with what it publishes, and refuses one
+that is not a single parentless commit of exactly these files.
+
+Before it keeps or publishes anything, whether the copy is new or was kept by an earlier attempt,
+`finalize` checks those rulesets. Only a repository administrator is shown who may bypass a ruleset, so
+an administrator verifies them ([Verifying the rulesets](#verifying-the-rulesets)), and `finalize` trusts
+that verification only while GitHub says none of them has changed since. The App's own token also shows
+that it cannot bypass the rules that stop the copy moving or being deleted.
+
+So once a run's `authorize` has signed, **finish that run by re-running its failed jobs**: the rerun
+keeps the run's own inputs, commit, and run number, and hands on what it signed. A new run of an
+authorized version is refused until `finalize` has kept the authorization.
 
 ### Which versions are allowed
 
@@ -132,7 +172,9 @@ claims, never a side effect of a release. Never edit the version files by hand t
 ## When a release fails
 
 Nothing is ever deleted, moved, or overwritten, so **run the workflow again with the same version**: it
-reads what exists and finishes the release. The run's log says where it stopped.
+reads what exists and finishes the release. The run's log says where it stopped. Once a run's
+`authorize` job has signed, **re-run that run's failed jobs** instead
+([One authorization per version](#one-authorization-per-version)).
 
 | It stopped | What exists | What to do |
 | --- | --- | --- |
@@ -147,8 +189,16 @@ reads what exists and finishes the release. The run's log says where it stopped.
 | **Record**, **Verify** or **Finalize**: "was not handed on" or "is not the one `prepare` sealed" | nothing new | Run the workflow again; do not re-run only the later job with an artifact from another run |
 | **Verify**: "as the draft served it has other bytes", "lists another digest", or "does not name" | a draft that differs from what was sealed | Look at the draft on GitHub: delete any file the release manifest does not name or that has other bytes, then run again |
 | **Verify**: "lists no digest" | a draft file GitHub records no digest for | Delete that file from the draft and run again: the new run uploads it, and GitHub records its digest |
+| **Authorize**: "fetch-platform: cannot fetch the pinned platform ref", or "Ekklesia's release authorization code ... is not here" | a draft, nothing signed | `ci/platform.env` does not yet name a Core released on GitHub. Nothing can be signed until it does; the draft waits |
+| **Authorize**: "This run is at ..., not v<version>'s base" | a draft, nothing signed | `main` moved on after the release was recorded. Re-run the failed jobs of the run that recorded it: it runs at the base |
+| **Authorize**: "already authorized ... for another release manifest", "with other files", or "kept for another run's release manifest" | an authorization signed by another run | Re-run the failed jobs of the run that signed it ([One authorization per version](#one-authorization-per-version)). Never sign again |
+| **Authorize**: signing or verifying (network, Sigstore) | a draft; perhaps an authorization in GitHub's store | Re-run this run's failed jobs: it hands on what this run signed |
+| **Finalize**: "No repository administrator has verified the rulesets", "changed after a repository administrator verified it", "No verified ruleset stops anyone but the release App creating", or "No verified ruleset that nobody may bypass stops anyone" | an authorized draft; perhaps its kept copy; nothing published | Add or correct the `release-authorization/v*` rulesets ([Settings the release needs](#settings-the-release-needs)), [verify them](#verifying-the-rulesets), then re-run this run's failed jobs |
+| **Authorize** or **Finalize**: "is not one parentless commit", or "holds something other than plain files" | a `release-authorization/v<version>` this tool did not keep | Nothing is signed or published from it, and it is never changed. Tell the maintainer: someone who may bypass the rulesets made it |
+| **Finalize**: "is not the release authorization `authorize` verified and handed on" | an authorized draft | Re-run this run's failed jobs, `authorize` included |
 | **Finalize**: "is not immutable" | a published release | Turn on immutable releases ([Settings the release needs](#settings-the-release-needs)). The published release cannot be made immutable afterwards: tell the maintainer, who decides whether to release the next version |
-| **Record** or **Finalize**, or the run was cancelled or the runner died | perhaps the branch, the tag, a draft | Run again |
+| **Record**, or the run was cancelled or the runner died before `authorize` signed | perhaps the branch, the tag, a draft | Run again |
+| **Finalize**, or the run was cancelled or the runner died after `authorize` signed | an authorized draft; perhaps its kept copy | Re-run this run's failed jobs |
 | The version is "already released" | everything | Done: nothing to do |
 
 A rerun after `release/v<version>` exists is a **resume**: it releases that recorded commit, never a
@@ -186,18 +236,43 @@ The maintainer makes these before the first release; nothing in the workflow con
 | Where | What | Needs |
 | --- | --- | --- |
 | `.github/release-maintainers.txt` | who may run a release | a reviewed change to `main` |
-| A GitHub App owned by the organization, installed on this repository only | the only credential that pushes `release/v*` and the tags and manages releases, in `record` and `finalize` | **Contents: Read and write** and nothing else. Never give it push access to `main` |
+| A GitHub App owned by the organization, installed on this repository only | the only credential that pushes `release/v*`, `release-authorization/v*` and the tags and manages releases, in `record` and `finalize` | **Contents: Read and write** and nothing else. Never give it push access to `main` |
 | Variable `SIGNAGE_RELEASE_APP_ID` | the App's numeric ID, by which `plan` and `record` find it among the rulesets' bypass actors | the repository's Actions variables |
 | Variable `SIGNAGE_RELEASE_APP_CLIENT_ID` | the App's client ID, to mint its token | the repository's Actions variables |
 | Secret `SIGNAGE_RELEASE_APP_PRIVATE_KEY` | the App's private key | a secret of the `release` environment only |
-| Environment `release` | holds the key; `record` and `finalize` run in it | **Deployment branches**: `main` only; **Required reviewers**: the maintainer |
+| Environment `release` | holds the key; `record`, `authorize` and `finalize` run in it | **Deployment branches**: `main` only; **Required reviewers**: the maintainer |
 | Rulesets for `refs/heads/release/v*` and `refs/tags/v*` | only the App creates them, and nobody moves or deletes them | one ruleset restricting creation, with the App as its only bypass actor; another restricting updates and deletions, with no bypass |
+| Rulesets for `refs/heads/release-authorization/v*` | the kept authorization: only the App creates it, and nobody moves or deletes it | one ruleset restricting creation, with the App as its only bypass actor; another restricting updates, deletions and force pushes, with no bypass. `finalize` refuses to keep or publish anything without them |
+| Variable `SIGNAGE_RELEASE_AUTHORIZATION_RULESETS` | those rulesets, as an administrator verified them | a variable of the `release` environment, set to what `release.py rulesets` prints ([Verifying the rulesets](#verifying-the-rulesets)), and set again after any change to them |
 | Immutable releases | a published release's files and tag can never change | **Settings → General → Releases**: enable release immutability |
-| The Actions job token | reading in `prepare` | `contents: read`, `checks: read`, `actions: read`, which the workflow sets |
+| The Actions job token | reading in `prepare`; signing in `authorize` | `contents: read`, `checks: read`, `actions: read` in `prepare`, and `contents: read`, `id-token: write`, `attestations: write` in `authorize` only, which the workflow sets |
 
 No credential pushes to `main`, and `main`'s protection is untouched. A ruleset that would stop the App
 is found by `plan` as far as its read-only token can see, and always by `record` before anything is
 written.
+
+### Verifying the rulesets
+
+GitHub shows who may bypass a ruleset only to someone who may edit it, so neither the App nor the job
+token can see whether anyone else may create, move or delete a kept authorization. A repository
+administrator checks the `release-authorization/v*` rulesets with their own credential, and the release
+keeps that check as the `release` environment's variable. From a clone of this repository, signed in to
+`gh` as an administrator:
+
+```bash
+GITHUB_SERVER_URL=https://github.com GITHUB_REPOSITORY=ZayinSoftware/Signage \
+RELEASE_APP_ID=<the App's numeric ID> RELEASE_TOKEN="$(gh auth token)" \
+python3 ci/release.py rulesets
+```
+
+It refuses, and prints no value, unless a ruleset restricts creating `release-authorization/v*` with the
+release App as its only bypass actor, and rulesets with no bypass at all restrict updating and deleting
+it. Otherwise it prints one line: each such ruleset, what it was checked for, and when GitHub last
+changed it. Set that line as the variable, for example with
+`gh variable set SIGNAGE_RELEASE_AUTHORIZATION_RULESETS --env release --body '<the line>'`.
+
+`finalize` compares each ruleset's last change with the line. Any change to one of them, its bypass
+list included, makes `finalize` refuse until an administrator verifies them again and sets the new line.
 
 ## Testing the automation
 
@@ -211,11 +286,18 @@ that serves the API, uploads, downloads, and Git over HTTP, and enforces the rul
 App as their only bypass: a release of `0.3.0` from a `main` that states `0.0.0-development`, later
 versions, dry runs, refusals, CI counted only from the GitHub Actions app's runs of `ci.yml`, a token
 that is not the App's refused before anything is written, a release that does not become immutable,
-failed builds, and interrupted releases. It also tests the GitHub client's own rules
+failed builds, and interrupted releases. The release authorization is signed and verified with
+Ekklesia's own code, taken from the Core commit `ci/platform-main.env` pins (releases take it only from
+`ci/platform.env`), Ekklesia's test Sigstore instance (`tests/test-sigstore.ts`), and the real pinned
+`gh` verifier given only that instance's root, as Ekklesia's own tests do: a version is signed once,
+reused by a rerun, kept on a parentless `release-authorization/v<version>` commit only while the
+rulesets an administrator verified protect it, and published, and every refusal on the way. `SIGNAGE_TEST_GH_ARCHIVE` may name an already acquired verifier archive. It
+also tests the GitHub client's own rules
 (`ci/release_github.py`): the credential goes only to the API and upload hosts, a write never follows a
 redirect, and a read follows one only to GitHub's download hosts. `ci/check-cleanup.sh` checks the
 workflow's structure: the order of its phases, that no job writes with its own token, that only
-`record` and `finalize` hold the App's token and run in the `release` environment after checking who
-started the attempt, and that a dry run never reaches them. CI runs both
+`record` and `finalize` hold the App's token, that only `authorize` can sign and holds no secret, that
+these three run in the `release` environment after checking who started the attempt, that Ekklesia's
+code comes only from `ci/platform.env`'s Core, and that a dry run never reaches them. CI runs both
 on every pull request. The real package and its install into Ekklesia are proven by the release's own
 gate, and by a dry run.

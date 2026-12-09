@@ -22,9 +22,19 @@ running it again with the same version.
   verify    Read-only (ADR 0017). Checks the bytes `record` read back from the draft against the sealed
             release manifest, and checks again from public data what it can prove itself: the tag and
             the branch, the release commit, and the package.
-  finalize  The release App's token. Verifies the branch, the tag and the draft again, publishes the
-            release as the release manifest classifies it, and reads it back anonymously until GitHub
-            reports it published and immutable with every file's exact bytes.
+  authorization find
+            `authorize`, read-only (ADR 0016 decisions 4, 5). Looks for an earlier authorization of the
+            version, in the copy kept beyond Write's reach and then in GitHub's attestation store, and
+            reuses only one of exactly this release. With none, builds the statement `actions/attest`
+            signs with Ekklesia's own code, and only from a run at the release's base commit.
+  authorization verify
+            `authorize`: verifies the authorization over every release file with Ekklesia's pinned
+            verifier, as an installer does, before it is handed on.
+  finalize  The release App's token. Verifies the branch, the tag and the draft again, keeps the
+            authorization and every file it covers on `release-authorization/v<version>`, publishes the
+            release with its bundle as the release manifest classifies it, reads it back anonymously
+            until GitHub reports it published and immutable with every file's exact bytes, and verifies
+            its authorization over what anyone downloads.
 
 The release commit is never written to `main` (it is protected): it lives on `release/v<version>` and
 under the tag. `main` states `0.0.0-development` and nothing follows a release (ADR 0010): released
@@ -79,6 +89,33 @@ RECORDED_DIRECTORY = "build/release-recorded"  # ignored by Git and by the linte
 RECORDED_FILE = "release-recorded.json"
 RECORDED_FILES = "files"
 RECORDED_FORMAT = 1
+# The Sigstore bundle of the release authorization, which every authorized release carries.
+AUTHORIZATION_BUNDLE = "ekklesia-release-authorization.sigstore.json"
+# What `authorize` hands on: the bundle it signed or found (ADR 0016 decision 5).
+AUTHORIZED_DIRECTORY = "build/release-authorized"  # ignored by Git and by the linters
+# Ekklesia's release authorization code, at the commit `ci/platform.env` pins, as `ci/fetch-platform.sh`
+# fetches it (ADR 0016 decision 4). The workflow never names another.
+AUTHORIZATION_SCRIPT = "build/platform/deploy/scripts/release-authorization.mjs"
+EKKLESIA_BRIDGE = Path(__file__).resolve().parent / "ekklesia-authorization.mjs"
+# What this release proves before it is authorized, each a job that must pass first: `prepare` builds
+# the release commit, the Module Package and its corresponding source, and installs the package into
+# Ekklesia; `verify` checks the commit, the package, the redistribution gate and the bytes the draft
+# serves. Ekklesia's verifier requires exactly these of Signage.
+VERIFY_CHECKS = ("release-commit", "module-package", "integration", "corresponding-source", "published-bytes")
+# Attestations read per subject: GitHub's largest page. The store pages only by cursor, so a full page
+# is a refusal, never a listing silently cut short.
+STORE_PAGE = 100
+ONE_AUTHORIZATION = 'See docs/releasing.md, "One authorization per version".'
+# The rulesets a repository administrator verified, which only an administrator is shown who may bypass:
+# the release environment's variable, set to what `release.py rulesets` prints (ADR 0016 decision 5).
+VERIFIED_RULESETS_SETTING = "SIGNAGE_RELEASE_AUTHORIZATION_RULESETS"
+VERIFY_RULESETS = ("A repository administrator verifies them with `release.py rulesets` and sets the release environment's "
+                   f'variable {VERIFIED_RULESETS_SETTING} to what it prints: see docs/releasing.md, "Verifying the rulesets".')
+# What protects a kept copy, and what each stops anyone doing to it.
+KEPT_COPY_RULES = (("creation", "creating"), ("update", "moving"), ("deletion", "deleting"))
+# Bounds on Ekklesia's code: its statement building answers at once, and its verifier bounds gh itself.
+BRIDGE_SECONDS = 60
+VERIFY_SECONDS = 300
 RELEASE_AUTHOR = {
     "GIT_AUTHOR_NAME": "Signage release workflow",
     "GIT_AUTHOR_EMAIL": "release@signage.invalid",
@@ -775,20 +812,22 @@ def unbuilt_files(release: dict, wanted: set[str]) -> list[str]:
     return [f"The release holds files this release did not build: {extra}. Remove them from the draft on GitHub, then run again."] if extra else []
 
 
-def ensure_assets(env: Environment, release_id: int, state: dict, out: Path, *, renew_manifest: bool = False) -> dict:
+def ensure_assets(env: Environment, release_id: int, state: dict, out: Path, *, renew_manifest: bool = False,
+                  files: list[dict] | None = None, tolerated: frozenset[str] = frozenset()) -> dict:
     """Every sealed file is on the release exactly once with exactly its bytes; missing ones are
     uploaded to a draft, and anything else on the release is a stop, in the release as it is after the
-    uploads too, which is what `finalize` publishes. Nothing is ever replaced or deleted, except, with
-    `renew_manifest` (`record`), an earlier run's release manifest of the same release on a draft. Two
-    runs uploading the same file at once is not a failure: GitHub keeps one, and its bytes are what is
-    checked."""
+    uploads too, which is what `finalize` publishes, except a file `tolerated` names (`record` leaves
+    the authorization bundle `finalize` attached to the job that checks it). Nothing is ever replaced
+    or deleted, except, with `renew_manifest` (`record`), an earlier run's release manifest of the same
+    release on a draft. Two runs uploading the same file at once is not a failure: GitHub keeps one,
+    and its bytes are what is checked."""
     release = github.release_by_id(env.github, release_id)
     if release is None:
         raise Refused(["The draft release disappeared."])
-    files = release_files(state)
+    files = files if files is not None else release_files(state)
     present = [asset.get("name") for asset in release.get("assets") or []]
     wanted = {asset["name"] for asset in files}
-    problems = unbuilt_files(release, wanted)
+    problems = unbuilt_files(release, wanted | tolerated)
     if problems:
         raise Refused(problems)
     earlier = earlier_manifest(env, release, state, out) if renew_manifest and release.get("draft") else None
@@ -812,7 +851,7 @@ def ensure_assets(env: Environment, release_id: int, state: dict, out: Path, *, 
         raise Refused(["The draft release disappeared."])
     # Someone with Write can attach a file while this run uploads: the whole inventory is checked
     # again, not only the sealed names, so nothing unbuilt is ever published with the release.
-    problems = unbuilt_files(after, wanted)
+    problems = unbuilt_files(after, wanted | tolerated)
     for asset in files:
         found = [entry for entry in after.get("assets") or [] if entry.get("name") == asset["name"]]
         if len(found) != 1:
@@ -907,7 +946,9 @@ def read_back(env: Environment, release: dict, state: dict, target: Path) -> Non
     (target / RECORDED_FILES).mkdir(parents=True)
     # The whole inventory GitHub returned, not only the sealed names: a file nobody built is never
     # left out of what is handed on, and a draft that changes while it is read is not handed on at all.
-    problems = unbuilt_files(release, {asset["name"] for asset in release_files(state)})
+    # The authorization bundle an earlier run's `finalize` attached is not read back: `finalize` checks
+    # it against the authorization this run's `authorize` hands on before anything is published.
+    problems = unbuilt_files(release, {asset["name"] for asset in release_files(state)} | {AUTHORIZATION_BUNDLE})
     if problems:
         raise Refused(problems)
     files = []
@@ -967,7 +1008,8 @@ def record(env: Environment, out: Path, actors: Actors, app_id: int | None, sett
     branch = ensure_ref(env, branch_ref, state["commit"], refs.get(branch_ref))
     tag = ensure_ref(env, tag_ref, state["commit"], refs.get(tag_ref))
     github.api(env.github, "PATCH", f"/releases/{draft['id']}", {"target_commitish": state["commit"]})
-    ready = ensure_assets(env, draft["id"], state, out, renew_manifest=True)
+    ready = ensure_assets(env, draft["id"], state, out, renew_manifest=True,
+                          tolerated=frozenset({AUTHORIZATION_BUNDLE}))
     read_back(env, ready, state, recorded)
     return {"branch": branch, "tag": tag, "draftId": draft["id"]}
 
@@ -1050,6 +1092,504 @@ def verify(env: Environment, out: Path, recorded: Path, sealed: str) -> dict:
     return {"tag": tag, "commit": commit, "files": [asset["name"] for asset in release_files(state)]}
 
 
+# ---------------------------------------------------------------------------------------------------
+# The release authorization (ADR 0016 decisions 4 and 5)
+# ---------------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Ekklesia:
+    """Ekklesia's release authorization code: the statement, what it must say, and the verifier."""
+    script: Path
+    bundle_name: str
+    manifest_name: str
+    predicate_type: str
+
+    @staticmethod
+    def load(env: Environment) -> "Ekklesia":
+        script = env.workdir / os.environ.get("RELEASE_AUTHORIZATION_SCRIPT", AUTHORIZATION_SCRIPT)
+        if not script.is_file():
+            raise Refused([f"Ekklesia's release authorization code ({AUTHORIZATION_SCRIPT}, at the commit ci/platform.env "
+                           "pins) is not here, so nothing is signed or published. Signage builds and verifies its "
+                           "release authorization only with Ekklesia's (ADR 0016 decision 4)."])
+        described = Ekklesia(script.resolve(), "", "", "").call("describe", {})
+        found = Ekklesia(script.resolve(), str(described.get("bundleName")), str(described.get("manifestName")),
+                         str(described.get("predicateType")))
+        if found.manifest_name != RELEASE_MANIFEST or found.bundle_name != AUTHORIZATION_BUNDLE:
+            raise Refused([f"Ekklesia's release authorization code names other release files than {RELEASE_MANIFEST} "
+                           f"and {AUTHORIZATION_BUNDLE}."])
+        return found
+
+    def call(self, operation: str, request: dict) -> dict:
+        try:
+            result = subprocess.run(["node", str(EKKLESIA_BRIDGE), str(self.script), operation],
+                                    input=json.dumps(request), capture_output=True, text=True, timeout=BRIDGE_SECONDS)
+        except subprocess.TimeoutExpired:
+            raise Refused([f"Ekklesia's release authorization code gave no answer in {BRIDGE_SECONDS} s ({operation})."]) from None
+        try:
+            answer = json.loads(result.stdout.strip().splitlines()[-1])
+        except (IndexError, json.JSONDecodeError):
+            answer = None
+        if not isinstance(answer, dict):
+            raise Refused([f"Ekklesia's release authorization code gave no answer ({operation})."])
+        if result.returncode != 0 or "error" in answer:
+            raise Refused([f"Ekklesia's release authorization code refused ({answer.get('error')}).",
+                           *[f"  {problem}." for problem in answer.get("problems") or [] if isinstance(problem, str)]])
+        return answer
+
+    def verify(self, env: Environment, version: str, bundle: Path, files: Path) -> dict[str, str]:
+        """Verifies the bundle over the release manifest and every other file in `files`, as an
+        installer does: with Ekklesia's pinned verifier (`RELEASE_VERIFIER_ARCHIVE`, which the
+        workflow acquires from its pin), which reaches only Sigstore's TUF origin."""
+        archive = os.environ.get("RELEASE_VERIFIER_ARCHIVE", "").strip()
+        if not archive or not Path(archive).is_file():
+            raise Refused(["Ekklesia's pinned verifier was not acquired, so the release authorization is not verified."])
+        manifest = files / RELEASE_MANIFEST
+        assets = sorted(path for path in files.iterdir() if path.name != RELEASE_MANIFEST)
+        with tempfile.TemporaryDirectory() as scratch:
+            trust = os.environ.get("RELEASE_TRUST_STATE", "").strip() or str(Path(scratch) / "sigstore-trust")
+            command = ["node", str(self.script), "verify", "--verifier", archive, "--trust-state", trust,
+                       "--repository", env.repository, "--version", version, "--manifest", str(manifest),
+                       "--bundle", str(bundle)]
+            for asset in assets:
+                command += ["--asset", str(asset)]
+            try:
+                result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                        timeout=VERIFY_SECONDS)
+            except subprocess.TimeoutExpired:
+                raise Refused([f"Ekklesia's pinned verifier gave no answer in {VERIFY_SECONDS} s, so the release "
+                               f"authorization of v{version} is not verified."]) from None
+        if result.returncode != 0:
+            reasons = [line.removeprefix("release-authorization: ").strip()
+                       for line in result.stderr.splitlines() if line.startswith("release-authorization: ")]
+            raise Refused([f"The release authorization of v{version} does not verify with Ekklesia's pinned verifier "
+                           f"({reasons[0] if reasons else 'no reason given'}).", *[f"  {reason}." for reason in reasons[1:]]])
+        described: dict[str, str] = {}
+        for line in result.stdout.splitlines():
+            key, _, value = line.partition("=")
+            described.setdefault(key, value)
+        if described.get("manifest-sha256") != sha256_file(manifest) or described.get("version") != version:
+            raise Refused([f"Ekklesia's verifier verified another release than v{version}'s {RELEASE_MANIFEST}."])
+        return described
+
+
+def authorization_ref(version: str) -> str:
+    """The copy of a version's authorization beyond Write's reach (ADR 0016 decision 5)."""
+    return f"refs/heads/release-authorization/v{version}"
+
+
+def held_files(state: dict, out: Path) -> dict[str, bytes]:
+    """The files this run's release carries, as `prepare` sealed them: the release manifest and the
+    six files it names (`read_state` checked each against it)."""
+    return {asset["name"]: (out / ASSETS_DIRECTORY / asset["name"]).read_bytes() for asset in release_files(state)}
+
+
+def bundle_statement(bundle: bytes) -> dict | None:
+    """The statement a Sigstore bundle carries, read without verifying it. It only decides what to
+    reuse or refuse: whatever is reused, Ekklesia's verifier checks before anything relies on it."""
+    try:
+        parsed = json.loads(bundle)
+        payload = parsed["dsseEnvelope"]["payload"]
+        statement = json.loads(base64.b64decode(payload, validate=True))
+    except (json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError, ValueError):
+        return None
+    return statement if isinstance(statement, dict) else None
+
+
+@dataclass(frozen=True)
+class Earlier:
+    """A release authorization of this version found before signing: what it claims to cover."""
+    where: str
+    bundle: bytes
+    manifest_sha256: str | None
+    assets: dict[str, str]
+
+
+def claim_of(ekklesia: Ekklesia, bundle: bytes, version: str, where: str) -> Earlier | None:
+    """What a bundle claims to authorize of `version`, or None when it is not a release authorization
+    of that version (the verifier refuses it for the version, so it authorizes nothing of it)."""
+    statement = bundle_statement(bundle)
+    if statement is None or statement.get("predicateType") != ekklesia.predicate_type:
+        return None
+    predicate = statement.get("predicate") if isinstance(statement.get("predicate"), dict) else {}
+    if predicate.get("version") != version:
+        return None
+    manifest = predicate.get("manifest") if isinstance(predicate.get("manifest"), dict) else {}
+    assets = {str(asset["name"]): str(asset["sha256"]) for asset in predicate.get("assets") or []
+              if isinstance(asset, dict) and isinstance(asset.get("name"), str) and isinstance(asset.get("sha256"), str)}
+    digest = manifest.get("sha256")
+    return Earlier(where, bundle, digest if isinstance(digest, str) else None, assets)
+
+
+def git_bytes(env: Environment, *args: str) -> bytes:
+    result = subprocess.run(["git", *args], cwd=env.workdir, capture_output=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"git {args[0]} failed")
+    return result.stdout
+
+
+def read_kept_copy(env: Environment, version: str) -> tuple[str, dict[str, bytes]] | None:
+    """The version's copy beyond Write's reach, read from the server, or None when none was kept."""
+    ref = authorization_ref(version)
+    at = remote_refs(env, ref).get(ref)
+    if at is None:
+        return None
+    git(env, "fetch", "--quiet", "--no-tags", env.remote, ref, authenticated=True)
+    commit = git(env, "rev-parse", "FETCH_HEAD")
+    if commit != at:
+        raise Refused([f"What was fetched of {ref} is not the commit the server lists for it."])
+    # This tool keeps one parentless commit: anything with history is not a copy it kept.
+    if git(env, "rev-list", "--parents", "-n", "1", commit).split() != [commit]:
+        raise Refused([f"{ref} is not one parentless commit, so it is not a copy this tool kept. "
+                       f"It is never changed. {ONE_AUTHORIZATION}"])
+    files: dict[str, bytes] = {}
+    for entry in git_bytes(env, "ls-tree", "-z", commit).decode().split("\0"):
+        if not entry:
+            continue
+        match = re.fullmatch(r"100644 blob ([0-9a-f]{40,64})\t(.+)", entry, re.DOTALL)
+        if match is None:
+            raise Refused([f"{ref} holds something other than plain files, so it is not a copy this tool kept. "
+                           f"It is never changed. {ONE_AUTHORIZATION}"])
+        files[match.group(2)] = git_bytes(env, "cat-file", "blob", match.group(1))
+    return commit, files
+
+
+def store_listing(env: Environment, digest: str) -> list:
+    """The first page of GitHub's attestation store for one subject; none is an empty listing."""
+    body = github.api(env.github, "GET", f"/attestations/sha256:{digest}?per_page={STORE_PAGE}", accept_404=True)
+    listed = body.get("attestations") if isinstance(body, dict) else None
+    return listed if isinstance(listed, list) else []
+
+
+def earlier_authorizations(env: Environment, ekklesia: Ekklesia, state: dict,
+                           kept: tuple[str, dict[str, bytes]] | None) -> list[Earlier]:
+    """Every authorization of this version signed so far (ADR 0016 decision 5): the kept copy first,
+    then GitHub's attestation store, looked up by the SHA-256 of the release manifest and of every
+    other release file, so it is found whichever run of the version signed it."""
+    found: list[Earlier] = []
+    if kept is not None:
+        bundle = kept[1].get(ekklesia.bundle_name)
+        claim = claim_of(ekklesia, bundle, state["version"], "kept copy") if bundle is not None else None
+        if claim is None:
+            raise Refused([f"{authorization_ref(state['version'])} holds no release authorization of {state['tag']}. "
+                           f"It is never changed. {ONE_AUTHORIZATION}"])
+        found.append(claim)
+    seen: set[str] = set()
+    for digest in dict.fromkeys(asset["sha256"] for asset in release_files(state)):
+        listed = store_listing(env, digest)
+        if len(listed) >= STORE_PAGE:
+            raise Refused([f"GitHub's attestation store holds more attestations of one of {state['tag']}'s files than one page shows."])
+        for entry in listed:
+            stored = entry.get("bundle") if isinstance(entry, dict) else None
+            if not isinstance(stored, dict):
+                continue
+            data = (json.dumps(stored, separators=(",", ":"), ensure_ascii=False) + "\n").encode()
+            claim = claim_of(ekklesia, data, state["version"], "attestation store")
+            if claim is None or sha256_bytes(data) in seen:
+                continue
+            seen.add(sha256_bytes(data))
+            found.append(claim)
+    return found
+
+
+def reused_authorization(state: dict, files: dict[str, bytes], earlier: list[Earlier]) -> Earlier | None:
+    """One authorization per version (ADR 0016 decision 5). With none signed, None: `authorize` signs.
+    With one that covers exactly these files, that one, the kept copy's first: nothing new is signed.
+    Any other refuses, so a version is never authorized for a second release. The bundles are read
+    without their signatures here: one that would not verify can only stop a release, never let one
+    through."""
+    if not earlier:
+        return None
+    manifest = sha256_bytes(files[RELEASE_MANIFEST])
+    assets = {name: sha256_bytes(data) for name, data in files.items() if name != RELEASE_MANIFEST}
+    problems: list[str] = []
+    reuse = None
+    for entry in earlier:
+        if entry.manifest_sha256 != manifest:
+            problems.append(f"{state['tag']} is already authorized (in the {entry.where}) for another release manifest. "
+                            "A version is authorized once, so this run's release is not signed.")
+        elif entry.assets != assets:
+            problems.append(f"{state['tag']} is already authorized (in the {entry.where}) for this release manifest with "
+                            "other files than this run holds. A version is authorized once, so nothing new is signed.")
+        elif reuse is None:
+            reuse = entry
+    if problems or reuse is None:
+        raise Refused([*problems, ONE_AUTHORIZATION])
+    return reuse
+
+
+def kept_files(ekklesia: Ekklesia, files: dict[str, bytes], bundle: bytes) -> dict[str, bytes]:
+    return {ekklesia.bundle_name: bundle, **files}
+
+
+def kept_copy_problems(ekklesia: Ekklesia, version: str, kept: tuple[str, dict[str, bytes]], files: dict[str, bytes],
+                       bundle: bytes) -> list[str]:
+    """The kept copy holds exactly these files and this bundle, byte for byte."""
+    wanted = kept_files(ekklesia, files, bundle)
+    held = kept[1]
+    same = held.keys() == wanted.keys() and all(sha256_bytes(held[name]) == sha256_bytes(data) for name, data in wanted.items())
+    return [] if same else [f"{authorization_ref(version)} keeps another authorization, or other files, than this run's. "
+                            f"It is never changed, and nothing else is published for v{version}. {ONE_AUTHORIZATION}"]
+
+
+def this_runs_release(ekklesia: Ekklesia, state: dict, out: Path,
+                      kept: tuple[str, dict[str, bytes]] | None) -> dict[str, bytes]:
+    """The files this run's release carries: its own. A version kept from another run's release
+    manifest is refused, never published again from this run (ADR 0016 decision 5): re-run the failed
+    jobs of the run that authorized it."""
+    files = held_files(state, out)
+    if kept is not None and sha256_bytes(kept[1].get(RELEASE_MANIFEST, b"")) != state["releaseManifest"]["sha256"]:
+        raise Refused([f"{state['tag']} is already authorized and kept for another run's release manifest, and this run "
+                       "does not publish another run's release. Re-run the failed jobs of the run that authorized it. "
+                       f"{ONE_AUTHORIZATION}"])
+    return files
+
+
+def find_authorization(env: Environment, out: Path, sealed: str, *, bundle: Path, predicate: Path, subjects: Path,
+                       target: Path) -> dict:
+    """`authorize`'s read-only first step, with the job's own token: looks for an earlier authorization
+    of the version, in the kept copy and then in GitHub's attestation store. Writes the files the
+    release carries to `target`. With none found, writes the predicate and the subject checksums
+    `actions/attest` signs; with one of exactly this release, writes its bundle, and nothing is signed."""
+    state = read_state(env, out, sealed)
+    ekklesia = Ekklesia.load(env)
+    kept = read_kept_copy(env, state["version"])
+    files = this_runs_release(ekklesia, state, out, kept)
+    reuse = reused_authorization(state, files, earlier_authorizations(env, ekklesia, state, kept))
+    if target.exists():
+        shutil.rmtree(target)
+    target.mkdir(parents=True)
+    for name, data in files.items():
+        (target / name).write_bytes(data)
+    if reuse is not None:
+        bundle.parent.mkdir(parents=True, exist_ok=True)
+        bundle.write_bytes(reuse.bundle)
+        return {"found": True, "where": reuse.where, "manifestSha256": sha256_bytes(files[RELEASE_MANIFEST]),
+                "predicateType": ekklesia.predicate_type}
+
+    # The signature names the run's own commit, and Ekklesia's verifier requires that commit to be
+    # the release manifest's base: a run at any other commit would sign what no installer accepts.
+    run_commit = os.environ.get("GITHUB_SHA", "").strip()
+    if run_commit != state["base"]:
+        raise Refused([f"This run is at {run_commit[:8] or 'no commit'}, not {state['tag']}'s base {state['base'][:8]}: "
+                       "its signature would name another commit than the release manifest, so nothing is signed. "
+                       f"main has moved on since {state['tag']} was recorded: re-run the failed jobs of the run "
+                       "that recorded it, which runs at its base (docs/releasing.md)."])
+    run_id, attempt = os.environ.get("GITHUB_RUN_ID", "").strip(), os.environ.get("GITHUB_RUN_ATTEMPT", "").strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,19}", run_id) or not re.fullmatch(r"[1-9][0-9]{0,19}", attempt):
+        raise Refused(["GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT must name the run that signs."])
+    # Only the run that sealed the release manifest signs it: a rerun keeps the run's number.
+    sealed_by = str(json.loads(files[RELEASE_MANIFEST]).get("workflowRun"))
+    if sealed_by != run_id:
+        raise Refused([f"{RELEASE_MANIFEST} was sealed by workflow run {sealed_by}, not this run, {run_id}: "
+                       "only the run that sealed a release manifest signs it, so nothing is signed."])
+    built = ekklesia.call("statement", {
+        "manifest": base64.b64encode(files[RELEASE_MANIFEST]).decode(),
+        "assets": [{"name": name, "sha256": sha256_bytes(data)} for name, data in files.items() if name != RELEASE_MANIFEST],
+        "verification": [{"check": check, "result": "pass"} for check in VERIFY_CHECKS],
+        "run": {"id": run_id, "attempt": attempt},
+    })
+    statement = built.get("statement")
+    if not isinstance(statement, dict) or statement.get("predicateType") != ekklesia.predicate_type:
+        raise Refused(["Ekklesia's release authorization code built no statement."])
+    predicate.parent.mkdir(parents=True, exist_ok=True)
+    predicate.write_text(json.dumps(statement["predicate"], indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    subjects.parent.mkdir(parents=True, exist_ok=True)
+    subjects.write_text(str(built.get("subjects")), encoding="utf-8")
+    return {"found": False, "where": "", "manifestSha256": sha256_bytes(files[RELEASE_MANIFEST]),
+            "predicateType": ekklesia.predicate_type}
+
+
+def authorization_problems(env: Environment, ekklesia: Ekklesia, bundle: bytes, files: dict[str, bytes]) -> list[str]:
+    """The bundle's statement, read without its signature, covers exactly these files. `authorize`
+    verified the signature with Ekklesia's verifier before it handed the bundle on at the SHA-256 the
+    later job checks."""
+    statement = bundle_statement(bundle)
+    if statement is None:
+        return [f"{ekklesia.bundle_name} carries no statement."]
+    assets = [{"name": name, "sha256": sha256_bytes(data)} for name, data in files.items() if name != RELEASE_MANIFEST]
+    answer = ekklesia.call("problems", {"statement": statement, "repository": env.repository, "assets": assets,
+                                       "manifest": base64.b64encode(files[RELEASE_MANIFEST]).decode()})
+    problems = [f"{ekklesia.bundle_name}: {problem}." for problem in answer.get("problems") or [] if isinstance(problem, str)]
+    predicate = statement.get("predicate") if isinstance(statement.get("predicate"), dict) else {}
+    if len(predicate.get("assets") or []) != len(assets):
+        problems.append(f"{ekklesia.bundle_name}: the authorization lists other assets than these.")
+    return problems
+
+
+def handed_on_bundle(out_authorized: Path, ekklesia: Ekklesia) -> bytes:
+    """The bundle `authorize` handed on, trusted only at the SHA-256 it reported."""
+    expected = os.environ.get("AUTHORIZATION_SHA256", "").strip()
+    path = out_authorized / ekklesia.bundle_name
+    if not SHA256_HEX.fullmatch(expected) or not path.is_file() or sha256_file(path) != expected:
+        raise Refused([f"{ekklesia.bundle_name} is not the release authorization `authorize` verified and handed on."])
+    return path.read_bytes()
+
+
+def branch_rules(env: Environment, ref: str) -> list[dict]:
+    """The rules GitHub applies to a branch, each naming its ruleset."""
+    rules = github.api(env.github, "GET", f"/rules/branches/{ref.removeprefix('refs/heads/')}") or []
+    return [rule for rule in rules if isinstance(rule, dict)] if isinstance(rules, list) else []
+
+
+def verify_rulesets(env: Environment, app_id: int | None) -> tuple[list[dict], list[str]]:
+    """`release.py rulesets`, run by a repository administrator, the only credential GitHub shows who may
+    bypass a ruleset (the release App's sees only whether it may itself). Reads the rulesets that
+    protect `release-authorization/v*` and returns the record `finalize` trusts: each ruleset whose
+    creation rule only the release App bypasses, or whose update and deletion rules nobody bypasses, with
+    the time GitHub last changed it. Problems instead when they do not protect the kept copy as ADR 0016
+    decision 5 needs."""
+    if app_id is None:
+        return [], ["RELEASE_APP_ID must be the release App's numeric ID."]
+    ref = authorization_ref("*")
+    try:
+        rules = branch_rules(env, authorization_ref("0.0.0"))
+    except github.ServerError:
+        return [], [f"The rules that protect {ref} could not be read."]
+    record: list[dict] = []
+    problems: list[str] = []
+    kinds = {kind for kind, _ in KEPT_COPY_RULES}
+    for ruleset_id in dict.fromkeys(rule.get("ruleset_id") for rule in rules):
+        restricts = {rule.get("type") for rule in rules if rule.get("ruleset_id") == ruleset_id} & kinds
+        if type(ruleset_id) is not int or not restricts:
+            continue
+        try:
+            ruleset = github.api(env.github, "GET", f"/rulesets/{ruleset_id}")
+        except github.ServerError:
+            ruleset = None
+        if not isinstance(ruleset, dict):
+            problems.append(f"Ruleset {ruleset_id}, which protects {ref}, could not be read.")
+            continue
+        named = f'Ruleset "{ruleset.get("name")}"'
+        bypass = ruleset.get("bypass_actors")
+        if not isinstance(bypass, list):
+            problems.append(f"This credential is not shown who may bypass {named}: run this with a repository "
+                            "administrator's.")
+            continue
+        if not isinstance(ruleset.get("updated_at"), str) or not ruleset["updated_at"]:
+            problems.append(f"GitHub does not say when {named} was last changed.")
+            continue
+        only_app = len(bypass) == 1 and isinstance(bypass[0], dict) and bypass[0].get("actor_type") == "Integration" \
+            and bypass[0].get("actor_id") == app_id
+        holds = sorted(kind for kind in restricts if (only_app if kind == "creation" else not bypass))
+        if holds:
+            record.append({"id": ruleset_id, "updatedAt": ruleset["updated_at"], "holds": holds})
+    held = {kind for entry in record for kind in entry["holds"]}
+    if "creation" not in held:
+        problems.append(f"No ruleset stops anyone but the release App creating {ref}: one restricting creation, "
+                        "with the release App as its only bypass actor, is needed.")
+    for kind, what in KEPT_COPY_RULES[1:]:
+        if kind not in held:
+            problems.append(f"No ruleset that nobody may bypass stops anyone {what} {ref}.")
+    return record, problems
+
+
+def verified_rulesets() -> dict[int, dict] | None:
+    """The record `release.py rulesets` printed, as the release environment holds it, or None."""
+    raw = os.environ.get("RELEASE_AUTHORIZATION_RULESETS", "").strip()
+    try:
+        listed = json.loads(raw) if raw else None
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(listed, list) or not listed:
+        return None
+    kinds = {kind for kind, _ in KEPT_COPY_RULES}
+    record: dict[int, dict] = {}
+    for entry in listed:
+        if not isinstance(entry, dict) or type(entry.get("id")) is not int or not isinstance(entry.get("updatedAt"), str) \
+                or not isinstance(entry.get("holds"), list) or not set(entry["holds"]) <= kinds:
+            return None
+        record[entry["id"]] = entry
+    return record
+
+
+def kept_copy_rule_problems(env: Environment, version: str) -> list[str]:
+    """Whether the version's kept copy is protected as ADR 0016 decision 5 requires, before anything is
+    kept or published: rules a repository administrator verified stop anyone but the release App
+    creating it and stop anyone updating or deleting it, and each is unchanged since. Only an
+    administrator is shown who may bypass a ruleset, so the release trusts what the administrator
+    verified as long as GitHub says the ruleset has not changed since; the release App's own
+    credential is shown that it cannot bypass the update and deletion rules."""
+    ref = authorization_ref(version)
+    record = verified_rulesets()
+    if record is None:
+        return [f"No repository administrator has verified the rulesets that protect {ref}. {VERIFY_RULESETS}"]
+    try:
+        rules = branch_rules(env, ref)
+    except github.ServerError:
+        return [f"The rules that protect {ref} could not be read."]
+    views: dict[int, object] = {}
+    changed: list[str] = []
+    held: set[str] = set()
+    for rule in rules:
+        kind, ruleset_id = rule.get("type"), rule.get("ruleset_id")
+        entry = record.get(ruleset_id) if type(ruleset_id) is int else None
+        if entry is None or kind not in entry["holds"]:
+            continue
+        if ruleset_id not in views:
+            try:
+                views[ruleset_id] = github.api(env.github, "GET", f"/rulesets/{ruleset_id}")
+            except github.ServerError:
+                views[ruleset_id] = None
+        ruleset = views[ruleset_id]
+        if not isinstance(ruleset, dict):
+            continue
+        if ruleset.get("updated_at") != entry["updatedAt"]:
+            named = f'Ruleset "{ruleset.get("name")}" changed after a repository administrator verified it.'
+            if named not in changed:
+                changed.append(named)
+            continue
+        if kind != "creation" and ruleset.get("current_user_can_bypass") != "never":
+            continue
+        held.add(kind)
+    problems = list(changed)
+    if "creation" not in held:
+        problems.append(f"No verified ruleset stops anyone but the release App creating {ref} (ADR 0016 decision 5).")
+    for kind, what in KEPT_COPY_RULES[1:]:
+        if kind not in held:
+            problems.append(f"No verified ruleset that nobody may bypass stops anyone {what} {ref} (ADR 0016 decision 5).")
+    return [*problems, VERIFY_RULESETS] if problems else []
+
+
+def keep_authorization(env: Environment, ekklesia: Ekklesia, state: dict, files: dict[str, bytes], bundle: bytes) -> str:
+    """`finalize`, before anything is published: the bundle and every file it covers, in one parentless
+    commit on `release-authorization/v<version>`, which only the release App creates and nobody updates
+    or deletes. Its protection is checked first, whether the copy is kept now or was kept before, so
+    nothing is published from a copy that is no longer protected. A copy already kept must hold exactly
+    these files; it is never changed."""
+    version = state["version"]
+    ref = authorization_ref(version)
+    problems = kept_copy_rule_problems(env, version)
+    if problems:
+        raise Refused([*problems, "Nothing was kept or published."])
+    kept = read_kept_copy(env, version)
+    if kept is not None:
+        problems = kept_copy_problems(ekklesia, version, kept, files, bundle)
+        if problems:
+            raise Refused(problems)
+        return kept[0]
+    with tempfile.TemporaryDirectory() as scratch:
+        entries = []
+        for name, data in sorted(kept_files(ekklesia, files, bundle).items()):
+            path = Path(scratch) / name
+            path.write_bytes(data)
+            entries.append(f"100644 blob {git(env, 'hash-object', '-w', str(path))}\t{name}")
+    tree = git(env, "mktree", stdin="\n".join(entries) + "\n")
+    commit = git(env, "commit-tree", tree, "-m", f"Release authorization of {state['tag']}\n\n"
+                 f"{RELEASE_MANIFEST} sha256:{state['releaseManifest']['sha256']}", extra=RELEASE_AUTHOR)
+    try:
+        git(env, "push", "--quiet", env.remote, f"{commit}:{ref}", authenticated=True)
+    except RuntimeError:
+        pass  # kept already by an attempt GitHub had not finished answering, or refused: read what is there
+    kept = read_kept_copy(env, version)
+    if kept is None:
+        raise Refused([f"{ref} could not be created, so the authorization is not kept and nothing is published."])
+    problems = kept_copy_problems(ekklesia, version, kept, files, bundle)
+    if problems:
+        raise Refused(problems)
+    return kept[0]
+
+
 def make_latest(version: str, prerelease: bool, current_tag: str | None) -> str:
     """GitHub's latest release moves forward only, never to a pre-release."""
     if prerelease:
@@ -1060,10 +1600,11 @@ def make_latest(version: str, prerelease: bool, current_tag: str | None) -> str:
     return "true" if versions.parse(version) > current else "false"  # type: ignore[operator]
 
 
-def published_problems(env: Environment, seen: dict | None, state: dict, prerelease: bool) -> list[str]:
+def published_problems(env: Environment, seen: dict | None, state: dict, prerelease: bool, files: list[dict],
+                       save: Path | None = None) -> list[str]:
     """What is wrong with the release as anyone reads it, or nothing: published and immutable, the
-    release manifest's classification, and exactly the sealed files, read back byte for byte without a
-    credential."""
+    release manifest's classification, and exactly `files`, read back byte for byte without a
+    credential (and kept in `save`, as anyone read them)."""
     tag = state["tag"]
     if seen is None or seen.get("draft"):
         return [f"Release {tag} is not published."]
@@ -1072,7 +1613,6 @@ def published_problems(env: Environment, seen: dict | None, state: dict, prerele
         problems.append(f"Release {tag} is not immutable.")
     if bool(seen.get("prerelease")) != prerelease:
         problems.append(f"Release {tag}'s pre-release flag is not {prerelease}, which its {RELEASE_MANIFEST} states.")
-    files = release_files(state)
     attached = seen.get("assets") or []
     extra = sorted({asset.get("name") for asset in attached} - {asset["name"] for asset in files})
     if extra:
@@ -1088,16 +1628,20 @@ def published_problems(env: Environment, seen: dict | None, state: dict, prerele
         return problems  # nothing is downloaded until GitHub reports everything else settled
     for asset, url in downloads:
         try:
-            public = sha256_bytes(github.anonymous_bytes(env.github, url))
+            data = github.anonymous_bytes(env.github, url)
+            public = sha256_bytes(data)
         except github.ServerError as error:
             problems.append(f"{asset['name']} could not be downloaded as anyone would: {error}")
             continue
         if public != asset["sha256"]:
             problems.append(f"{asset['name']} as published has other bytes than the artifact.")
+        elif save is not None:
+            save.mkdir(parents=True, exist_ok=True)
+            (save / asset["name"]).write_bytes(data)
     return problems
 
 
-def finalize(env: Environment, out: Path, actors: Actors, settle: Settle, sealed: str) -> dict:
+def finalize(env: Environment, out: Path, actors: Actors, settle: Settle, sealed: str, authorized: Path) -> dict:
     if not env.token:
         raise Refused(["Finalizing a release needs a credential."])
     problems = actor_problems(env, actors)
@@ -1121,7 +1665,22 @@ def finalize(env: Environment, out: Path, actors: Actors, settle: Settle, sealed
     release = published or (drafts[0] if drafts else None)
     if release is None:
         raise Refused([f"There is no release prepared for {state['tag']}: run the release again, so `record` prepares it."])
-    ready = ensure_assets(env, release["id"], state, out)
+
+    # Before anything is published: the bundle `authorize` verified covers exactly this release, and it
+    # and every file it covers are kept where Write cannot reach them (ADR 0016 decision 5).
+    ekklesia = Ekklesia.load(env)
+    bundle = handed_on_bundle(authorized, ekklesia)
+    if os.environ.get("AUTHORIZED_MANIFEST_SHA256", "").strip() != state["releaseManifest"]["sha256"]:
+        raise Refused([f"`authorize` handed on an authorization of another {RELEASE_MANIFEST} than this run sealed."])
+    files = this_runs_release(ekklesia, state, out, read_kept_copy(env, state["version"]))
+    problems = authorization_problems(env, ekklesia, bundle, files)
+    if problems:
+        raise Refused(problems)
+    kept = keep_authorization(env, ekklesia, state, files, bundle)
+    (out / ASSETS_DIRECTORY / AUTHORIZATION_BUNDLE).write_bytes(bundle)
+    published_files = [*release_files(state),
+                       {"name": AUTHORIZATION_BUNDLE, "sha256": sha256_bytes(bundle), "size": len(bundle)}]
+    ready = ensure_assets(env, release["id"], state, out, files=published_files)
 
     # Publish it, moving GitHub's latest release forward only.
     if ready.get("draft"):
@@ -1133,21 +1692,32 @@ def finalize(env: Environment, out: Path, actors: Actors, settle: Settle, sealed
             "prerelease": prerelease,
         })
 
-    # Read it back as anyone would, until GitHub reports it published and immutable.
+    # Read it back as anyone would, until GitHub reports it published and immutable, then verify its
+    # authorization over what anyone downloads, as an installer does.
     verdict: list[str] = []
     seen: dict | None = None
-    for attempt in range(1, settle.attempts + 1):
-        try:
-            found = github.api(env.github.anonymous(), "GET", f"/releases/tags/{state['tag']}", accept_404=True)
-            seen = found if isinstance(found, dict) else None
-        except github.ServerError:
-            seen = None
-        verdict = published_problems(env, seen, state, prerelease)
-        if not verdict or attempt == settle.attempts:
-            break
-        time.sleep(settle.interval)
-    if verdict:
-        raise Refused(verdict)
+    with tempfile.TemporaryDirectory() as scratch:
+        public = Path(scratch) / "published"
+        for attempt in range(1, settle.attempts + 1):
+            try:
+                found = github.api(env.github.anonymous(), "GET", f"/releases/tags/{state['tag']}", accept_404=True)
+                seen = found if isinstance(found, dict) else None
+            except github.ServerError:
+                seen = None
+            if public.exists():
+                shutil.rmtree(public)
+            verdict = published_problems(env, seen, state, prerelease, published_files, save=public)
+            if not verdict or attempt == settle.attempts:
+                break
+            time.sleep(settle.interval)
+        if verdict:
+            raise Refused(verdict)
+        downloaded_bundle = public / AUTHORIZATION_BUNDLE
+        covered = Path(scratch) / "covered"
+        covered.mkdir()
+        for name in files:
+            shutil.copyfile(public / name, covered / name)
+        ekklesia.verify(env, state["version"], downloaded_bundle, covered)
     return {
         "status": "released",
         "version": state["version"],
@@ -1155,8 +1725,10 @@ def finalize(env: Environment, out: Path, actors: Actors, settle: Settle, sealed
         "commit": state["commit"],
         "branch": state["branch"],
         "prerelease": prerelease,
-        "assets": [asset["name"] for asset in release_files(state)],
+        "assets": [asset["name"] for asset in published_files],
         "releaseManifestSha256": state["releaseManifest"]["sha256"],
+        "authorizationSha256": sha256_bytes(bundle),
+        "keptCopy": f"{authorization_ref(state['version'])}@{kept}",
         "releaseUrl": f"{env.server}/{env.repository}/releases/tag/{state['tag']}",
     }
 
@@ -1174,13 +1746,30 @@ def write_outputs(values: dict[str, str]) -> None:
                 handle.write(f"{key}={value}\n")
 
 
-COMMANDS = {"actors", "plan", "commit", "check", "seal", "record", "verify", "finalize"}
+COMMANDS = {"actors", "plan", "commit", "check", "seal", "record", "verify", "authorization", "finalize", "rulesets"}
+AUTHORIZATION_USAGE = ("usage: release.py authorization find --bundle FILE --predicate FILE --subjects FILE --files DIR"
+                       " | authorization verify --bundle FILE --files DIR")
+
+
+def options(argv: list[str], required: tuple[str, ...]) -> dict[str, Path]:
+    """`--name value` pairs: exactly the required ones, each once."""
+    found: dict[str, Path] = {}
+    if len(argv) % 2 != 0:
+        raise Refused([AUTHORIZATION_USAGE])
+    for flag, value in zip(argv[::2], argv[1::2]):
+        name = flag.removeprefix("--")
+        if not flag.startswith("--") or name not in required or name in found or not value:
+            raise Refused([AUTHORIZATION_USAGE])
+        found[name] = Path(value)
+    if set(found) != set(required):
+        raise Refused([AUTHORIZATION_USAGE])
+    return found
 
 
 def main(argv: list[str]) -> int:
     try:
         if not argv or argv[0] not in COMMANDS:
-            raise Refused(["usage: release.py <actors|plan|commit|check|seal ASSETS|record|verify|finalize> (inputs come from the environment)"])
+            raise Refused(["usage: release.py <actors|plan|commit|check|seal ASSETS|record|verify|authorization find|authorization verify|finalize|rulesets> (inputs come from the environment)"])
         command = argv[0]
         if command == "actors":
             # Before any credential is used: a writer who re-runs a maintainer's run is refused here.
@@ -1193,6 +1782,7 @@ def main(argv: list[str]) -> int:
         out = env.workdir / os.environ.get("RELEASE_PREPARED", OUTPUT_DIRECTORY)
         recorded = env.workdir / os.environ.get("RELEASE_RECORDED", RECORDED_DIRECTORY)
         sealed = os.environ.get("RELEASE_MANIFEST_SHA256", "").strip()
+        authorized = env.workdir / os.environ.get("RELEASE_AUTHORIZED", AUTHORIZED_DIRECTORY)
         if command == "plan":
             planned = plan(env)
             out.mkdir(parents=True, exist_ok=True)
@@ -1230,8 +1820,37 @@ def main(argv: list[str]) -> int:
             verified = verify(env, out, recorded, sealed)
             print(f"Verified {verified['tag']} at {verified['commit']}: the draft's {len(verified['files'])} files are the sealed release manifest's, "
                   "and the tag, the branch, the release commit and the package hold.")
+        elif command == "authorization" and argv[1:2] == ["find"]:
+            given = options(argv[2:], ("bundle", "predicate", "subjects", "files"))
+            found = find_authorization(env, out, sealed, bundle=given["bundle"], predicate=given["predicate"],
+                                       subjects=given["subjects"], target=given["files"])
+            print(f"An authorization of this release was found in the {found['where']}: it is handed on, and nothing is signed."
+                  if found["found"] else "No authorization of this version exists: the statement to sign is written.")
+            # The predicate type `actions/attest` signs under is Ekklesia's, as its code states it.
+            write_outputs({"found": "true" if found["found"] else "false", "manifest_sha256": found["manifestSha256"],
+                           "predicate_type": found["predicateType"]})
+        elif command == "authorization" and argv[1:2] == ["verify"]:
+            given = options(argv[2:], ("bundle", "files"))
+            state = read_state(env, out, sealed)
+            verified = Ekklesia.load(env).verify(env, state["version"], given["bundle"], given["files"])
+            digest = sha256_file(given["bundle"])
+            print(f"The release authorization of {verified.get('tag')} verifies with Ekklesia's pinned verifier "
+                  f"over {RELEASE_MANIFEST} (SHA-256 {verified.get('manifest-sha256')}) and every other file.")
+            write_outputs({"authorization_sha256": digest})
+        elif command == "authorization":
+            raise Refused([AUTHORIZATION_USAGE])
+        elif command == "rulesets":
+            # A repository administrator's step, never the workflow's: only the value goes to stdout.
+            verified, problems = verify_rulesets(env, app_id_from_process())
+            if problems:
+                raise Refused(problems)
+            for entry in verified:
+                print(f"Ruleset {entry['id']} stops {', '.join(entry['holds'])} as ADR 0016 decision 5 needs "
+                      f"(last changed {entry['updatedAt']}).", file=sys.stderr)
+            print(f"Set the release environment's variable {VERIFIED_RULESETS_SETTING} to the line below.", file=sys.stderr)
+            print(json.dumps(verified, separators=(",", ":")))
         else:
-            report = finalize(env, out, Actors.from_process(), Settle.from_process(12, 5000), sealed)
+            report = finalize(env, out, Actors.from_process(), Settle.from_process(12, 5000), sealed, authorized)
             (out / "release-report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
             print(f"Released {report['tag']} at {report['commit']}.\nRelease: {report['releaseUrl']}")
         return 0

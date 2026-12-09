@@ -81,11 +81,13 @@ check 'grep -q "needs.package.outputs.sha256" <<<"$job" && grep -q "GITHUB_OUTPU
 # Releasing is an explicit maintainer action, one workflow (docs/releasing.md, ADR 0016). `prepare`
 # decides whether the release may happen, makes the release commit, checks its versions, gates it as CI
 # does, packages it once, and integration-tests that package; only then may `record` and `finalize`,
-# the jobs that hold the release App's token, record and publish exactly that.
+# the jobs that hold the release App's token, record and publish exactly that, and `authorize`, the
+# only job that can sign, sign Ekklesia's release authorization of it.
 prepare_job="$(awk '/^  prepare:$/ { inside = 1; print; next } inside && /^  [a-z][a-z-]*:$/ { exit } inside { print }' "$release_workflow")"
 record_job="$(awk '/^  record:$/ { inside = 1; print; next } inside && /^  [a-z][a-z-]*:$/ { exit } inside { print }' "$release_workflow")"
 finalize_job="$(awk '/^  finalize:$/ { inside = 1; print; next } inside && /^  [a-z][a-z-]*:$/ { exit } inside { print }' "$release_workflow")"
 verify_job="$(awk '/^  verify:$/ { inside = 1; print; next } inside && /^  [a-z][a-z-]*:$/ { exit } inside { print }' "$release_workflow")"
+authorize_job="$(awk '/^  authorize:$/ { inside = 1; print; next } inside && /^  [a-z][a-z-]*:$/ { exit } inside { print }' "$release_workflow")"
 step_line() { grep -n -F -- "$2" <<<"$1" | head -1 | cut -d: -f1 || true; }
 check '[[ ! -e "$root/.github/workflows/publish-release.yml" ]] && [[ "$(grep -l "workflow_dispatch:" "$root"/.github/workflows/*.yml)" == "$release_workflow" ]]' \
   "Release Signage is the only manual workflow; there is no second publishing path"
@@ -112,20 +114,20 @@ check '[[ "$(grep -c "bash ci/package.sh" "$release_workflow")" -eq 1 ]] && grep
   "the release builds its Module Package exactly once, from the release commit"
 check 'grep -q "release-assets.py verify-package" <<<"$prepare_job" && grep -q "ekklesia-corresponding-source verify" <<<"$prepare_job" && grep -q "ci/integration.sh.*build/release-assets" <<<"$prepare_job"' \
   "the package is verified, installed into Ekklesia, and given verified corresponding source"
-check 'grep -q "name: release-prepared" <<<"$prepare_job" && grep -q "name: release-prepared" <<<"$record_job" && grep -q "name: release-prepared" <<<"$finalize_job" && grep -q "needs: prepare$" <<<"$record_job" && grep -q "needs: \[prepare, record\]" <<<"$verify_job" && grep -q "needs: \[prepare, record, verify\]" <<<"$finalize_job"' \
-  "record and finalize receive only what prepare proved, and finalize only after record and verify"
+check 'grep -q "name: release-prepared" <<<"$prepare_job" && grep -q "name: release-prepared" <<<"$record_job" && grep -q "name: release-prepared" <<<"$authorize_job" && grep -q "name: release-prepared" <<<"$finalize_job" && grep -q "needs: prepare$" <<<"$record_job" && grep -q "needs: \[prepare, record\]" <<<"$verify_job" && grep -q "needs: \[prepare, record, verify\]" <<<"$authorize_job" && grep -q "needs: \[prepare, record, verify, authorize\]" <<<"$finalize_job"' \
+  "record, authorize and finalize receive only what prepare proved; authorize signs only after verify, and finalize publishes only after authorize"
 check 'grep -qF "if: needs.prepare.outputs.mode == '"'"'release'"'"' && github.ref == '"'"'refs/heads/main'"'"'" <<<"$record_job"' \
   "a dry run, or a run off main, never reaches the jobs that write"
-check 'grep -qF "release_manifest_sha256: \${{ steps.seal.outputs.release_manifest_sha256 }}" <<<"$prepare_job" && grep -qF "RELEASE_MANIFEST_SHA256: \${{ needs.prepare.outputs.release_manifest_sha256 }}" <<<"$record_job" && grep -qF "RELEASE_MANIFEST_SHA256: \${{ needs.prepare.outputs.release_manifest_sha256 }}" <<<"$finalize_job"' \
-  "record and finalize trust the artifact only at the release manifest digest prepare sealed"
+check 'grep -qF "release_manifest_sha256: \${{ steps.seal.outputs.release_manifest_sha256 }}" <<<"$prepare_job" && grep -qF "RELEASE_MANIFEST_SHA256: \${{ needs.prepare.outputs.release_manifest_sha256 }}" <<<"$record_job" && [[ "$(grep -cF "RELEASE_MANIFEST_SHA256: \${{ needs.prepare.outputs.release_manifest_sha256 }}" <<<"$authorize_job")" -eq 2 ]] && grep -qF "RELEASE_MANIFEST_SHA256: \${{ needs.prepare.outputs.release_manifest_sha256 }}" <<<"$finalize_job"' \
+  "record, authorize and finalize trust the artifact only at the release manifest digest prepare sealed"
 check 'grep -q "name: release-recorded" <<<"$record_job" && grep -q "name: release-recorded" <<<"$verify_job" && grep -q "name: release-prepared" <<<"$verify_job" && grep -q "ci/release.py verify$" <<<"$verify_job" && grep -qF "RELEASE_MANIFEST_SHA256: \${{ needs.prepare.outputs.release_manifest_sha256 }}" <<<"$verify_job" && grep -q "ekklesia-corresponding-source verify" <<<"$verify_job"' \
   "verify checks what record read back from the draft, and the corresponding source again (ADR 0017)"
 check 'grep -qF "RELEASE_TOKEN: \${{ github.token }}" <<<"$verify_job" && ! grep -Eq "secrets\.|create-github-app-token|id-token|attestations" <<<"$verify_job" && [[ "$(grep -A 2 "^    permissions:" <<<"$verify_job" | tail -n 2 | tr -d " " | paste -sd ,)" == "contents:read,steps:" ]]' \
   "verify holds only the job's read-only token: no secret, App token, environment or signing permission"
 check 'grep -q "^permissions: {}$" "$release_workflow" && ! grep -Eq "^ +contents: write" "$release_workflow" && ! grep -q "secrets\." <<<"$prepare_job"' \
   "no job can write with its own token, and prepare has no secret"
-check 'grep -q "environment: release" <<<"$record_job" && grep -q "environment: release" <<<"$finalize_job" && ! grep -q "environment:" <<<"$prepare_job" && ! grep -q "environment:" <<<"$verify_job"' \
-  "the jobs that hold the release App's token run in the release environment, and only they do"
+check 'grep -q "environment: release" <<<"$record_job" && grep -q "environment: release" <<<"$authorize_job" && grep -q "environment: release" <<<"$finalize_job" && ! grep -q "environment:" <<<"$prepare_job" && ! grep -q "environment:" <<<"$verify_job"' \
+  "the jobs that hold the release App's token or sign run in the release environment, and only they do"
 check '[[ "$(grep -c "actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc" "$release_workflow")" -eq 2 ]] && [[ "$(grep -c "permission-contents: write" "$release_workflow")" -eq 2 ]] && [[ "$(grep -c "RELEASE_TOKEN: \${{ steps.app.outputs.token }}" <<<"$record_job")" -eq 1 ]] && [[ "$(grep -c "RELEASE_TOKEN: \${{ steps.app.outputs.token }}" <<<"$finalize_job")" -eq 1 ]] && ! grep -q "EKKLESIA_RELEASE_TOKEN" "$release_workflow"' \
   "record and finalize write with Signage's own release App's token, never a shared one"
 for job in record_job finalize_job; do
@@ -134,6 +136,32 @@ for job in record_job finalize_job; do
   check '[[ -n "$actors" && -n "$mint" ]] && ((actors < mint))' \
     "${job%_job} checks who started the attempt before it holds a credential"
 done
+# `authorize` (ADR 0016 decisions 4 and 5) signs with the job's own ID token and nothing else: no
+# secret, no App token, and it alone may sign or write attestations. Ekklesia's code is the released
+# Core's that ci/platform.env pins, never another path, and it looks for an earlier authorization before
+# it signs, signs only when there is none, and hands nothing on that Ekklesia's verifier refuses.
+authorize_permissions="$(awk '/^    permissions:$/ { inside = 1; next } inside && /^      #/ { next } inside && /^      [^ ]/ { print; next } inside { exit }' <<<"$authorize_job" | tr -d " " | paste -sd ,)"
+check '[[ "$authorize_permissions" == "contents:read,id-token:write,attestations:write" ]] && ! grep -Eq "secrets\.|create-github-app-token|steps\.app\." <<<"$authorize_job" && grep -qF "RELEASE_TOKEN: \${{ github.token }}" <<<"$authorize_job"' \
+  "authorize holds only its read token and its ID token: no secret and no App token"
+check '[[ "$(grep -c "id-token: write" "$release_workflow")" -eq 1 && "$(grep -c "attestations: write" "$release_workflow")" -eq 1 ]] && [[ "$(grep -c "uses: actions/attest@" "$release_workflow")" -eq 1 ]] && grep -q "uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2" <<<"$authorize_job"' \
+  "only authorize can sign, with actions/attest pinned by commit"
+check '! grep -q "RELEASE_AUTHORIZATION_SCRIPT" "$release_workflow" && ! grep -q "EKKLESIA_PLATFORM_PIN" "$release_workflow" && [[ "$(grep -c "bash ci/fetch-platform.sh" <<<"$authorize_job")" -eq 1 ]] && [[ "$(grep -c "bash ci/fetch-platform.sh" <<<"$finalize_job")" -eq 1 ]]' \
+  "authorize and finalize take Ekklesia's code only from the released Core ci/platform.env pins"
+authorize_actors="$(step_line "$authorize_job" "ci/release.py actors")"
+find="$(step_line "$authorize_job" "ci/release.py authorization find")"
+attest="$(step_line "$authorize_job" "uses: actions/attest@")"
+authorization_verify="$(step_line "$authorize_job" "ci/release.py authorization verify")"
+handed="$(step_line "$authorize_job" "name: release-authorized")"
+check '[[ -n "$authorize_actors" && -n "$find" && -n "$attest" && -n "$authorization_verify" && -n "$handed" ]] && ((authorize_actors < find && find < attest && attest < authorization_verify && authorization_verify < handed))' \
+  "authorize checks who started the attempt, looks for an earlier authorization, signs, verifies, then hands on"
+check 'grep -qF "if: steps.earlier.outputs.found == '"'"'false'"'"'" <<<"$(sed -n "$((attest - 3)),$((attest))p" <<<"$authorize_job")" && grep -qF "predicate-type: \${{ steps.earlier.outputs.predicate_type }}" <<<"$authorize_job" && grep -qF "authorization_sha256: \${{ steps.authorized.outputs.authorization_sha256 }}" <<<"$authorize_job" && grep -qF "authorized_manifest_sha256: \${{ steps.earlier.outputs.manifest_sha256 }}" <<<"$authorize_job"' \
+  "a version is signed only when no authorization of it exists, under Ekklesia's predicate type"
+finalize_verifier="$(step_line "$finalize_job" "release-authorization.mjs acquire")"
+finalize_mint="$(step_line "$finalize_job" "create-github-app-token")"
+check 'grep -q "name: release-authorized" <<<"$finalize_job" && grep -qF "AUTHORIZATION_SHA256: \${{ needs.authorize.outputs.authorization_sha256 }}" <<<"$finalize_job" && grep -qF "AUTHORIZED_MANIFEST_SHA256: \${{ needs.authorize.outputs.authorized_manifest_sha256 }}" <<<"$finalize_job" && grep -qF "RELEASE_VERIFIER_ARCHIVE: \${{ runner.temp }}/verifier.tar.gz" <<<"$finalize_job" && [[ -n "$finalize_verifier" && -n "$finalize_mint" ]] && ((finalize_verifier < finalize_mint))' \
+  "finalize takes the authorization only at the digests authorize reported, and fetches the verifier before it holds the App token"
+check '[[ "$(grep -c "SIGNAGE_RELEASE_AUTHORIZATION_RULESETS" <<<"$finalize_job")" -eq 1 ]] && grep -qF "RELEASE_AUTHORIZATION_RULESETS: \${{ vars.SIGNAGE_RELEASE_AUTHORIZATION_RULESETS }}" <<<"$finalize_job" && [[ "$(grep -c "SIGNAGE_RELEASE_AUTHORIZATION_RULESETS" "$release_workflow")" -eq 2 ]]' \
+  "finalize, and only finalize, reads the rulesets an administrator verified for the kept authorization"
 record="$(step_line "$record_job" "ci/release.py record")"
 finalize="$(step_line "$finalize_job" "ci/release.py finalize")"
 check '[[ -n "$record" && -n "$finalize" ]] && ! grep -Eq "git push|git tag|release-assets.py publish" "$release_workflow"' \
