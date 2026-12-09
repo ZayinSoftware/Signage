@@ -37,7 +37,7 @@ GitHub; [ADR 0010](architecture/decisions/0010-versions-come-from-releases-not-m
    | **Notes** | Optional. Empty: the draft's notes, or notes generated from the pull requests merged since the last release. Markdown; `\n` starts a new line |
    | **Pre-release** | Ticked (the default before 1.0) |
    | **Dry run** | Tick it to rehearse: everything below is checked and built, nothing is changed |
-   | **Abandon** | Leave it unticked. It deletes a resolved version's draft instead of releasing ([Abandon a version](#abandon-a-version)) |
+   | **Abandon** | Leave it unticked. It deletes a resolved version's draft instead of releasing ([Abandon a version](#abandon-a-version)), and is refused with **Dry run** |
 
 4. Approve the `record` job, then the `authorize` job, then the `finalize` job, when GitHub asks: they
    run in the `release` environment, which waits for the maintainer's approval (ADR 0016 decision 2).
@@ -229,8 +229,9 @@ Once `main`'s record resolves a version, its draft release is a leftover. **Aban
 
 1. Record the version in `.github/unfinished-releases.txt` through a reviewed pull request, as above,
    and merge it.
-2. **Actions → Release Signage → Run workflow**, on `main`, with the version and **Abandon** ticked.
-   Nothing else runs: no `prepare`, no release.
+2. **Actions → Release Signage → Run workflow**, on `main`, with the version and **Abandon** ticked,
+   and **Dry run** not ticked: abandon deletes, so a run with both is refused before any credential
+   exists. Nothing else runs: no `prepare`, no release.
 3. Approve the `abandon` job when GitHub asks. It runs in the `release` environment with the release
    App's token.
 

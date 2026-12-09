@@ -67,7 +67,8 @@ name: Release Signage
 #   Dry run        checks and builds everything, changes nothing.
 #   Abandon        instead of a release: once main's .github/unfinished-releases.txt records the
 #                  version, deletes its draft release. Its tag and release branch stay, and the version
-#                  is spent (docs/releasing.md, "One release at a time"). Nothing else runs.
+#                  is spent (docs/releasing.md, "Abandon a version"). Nothing else runs. Never with
+#                  Dry run: that combination is refused.
 #
 # Settings the release needs (docs/releasing.md, "Settings the release needs"):
 #   vars.SIGNAGE_RELEASE_APP_ID      the release App's numeric ID, by which `plan` and `record` find it
@@ -672,6 +673,14 @@ jobs:
           echo "::error::publishing is not enabled on GitHub yet (see the note at the top of release.yml)"
           exit 1
 
+      # Abandon deletes, and a dry run changes nothing: the two inputs are never combined. Refused
+      # before anything else, so no credential exists (`release.py abandon` refuses it too).
+      - name: Refuse a dry run
+        if: ${{ inputs.dry_run }}
+        run: |
+          echo "::error::Abandon deletes the version's draft release, and a dry run changes nothing: run Abandon without Dry run."
+          exit 1
+
       - name: Check out repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -714,6 +723,7 @@ jobs:
         env:
           RELEASE_TOKEN: ${{ steps.app.outputs.token }}
           RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_DRY_RUN: ${{ inputs.dry_run }}
           RELEASE_ACTOR: ${{ github.actor }}
           RELEASE_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
           RELEASE_VERIFIER_ARCHIVE: ${{ runner.temp }}/verifier.tar.gz

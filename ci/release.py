@@ -2158,13 +2158,16 @@ def finalize(env: Environment, out: Path, actors: Actors, settle: Settle, sealed
 # ---------------------------------------------------------------------------------------------------
 
 
-def abandon(env: Environment, actors: Actors, version: str) -> dict:
+def abandon(env: Environment, actors: Actors, version: str, *, dry_run: bool) -> dict:
     """Deletes the drafts of a version main's record resolves, with the release App's token (ADR 0016
     decisions 3 and 7). Refused unless main's record lists the version and every line of it holds,
     with the drafts this token sees: no published release names a recorded version, and an `abandoned`
     one has no authorization anywhere. The tag, the release branch and any kept copy stay, so the
     version stays spent. Deleting a draft resolves nothing by itself: the record does, and an
-    `unavailable` version's record holds on main alone, so its draft can go."""
+    `unavailable` version's record holds on main alone, so its draft can go. It deletes, so it is never
+    a dry run."""
+    if dry_run:
+        raise Refused(["Abandon deletes the version's draft release, and a dry run changes nothing: run Abandon without Dry run."])
     if not env.token:
         raise Refused(["Abandoning a release needs a credential."])
     problems = actor_problems(env, actors)
@@ -2306,7 +2309,8 @@ def main(argv: list[str]) -> int:
         elif command == "authorization":
             raise Refused([AUTHORIZATION_USAGE])
         elif command == "abandon":
-            result = abandon(env, Actors.from_process(), os.environ.get("RELEASE_VERSION", "").strip())
+            result = abandon(env, Actors.from_process(), os.environ.get("RELEASE_VERSION", "").strip(),
+                             dry_run=os.environ.get("RELEASE_DRY_RUN", "").strip().lower() in ("true", "1", "yes"))
             deleted = result["deleted"]
             print(f"{result['tag']} is recorded {result['resolution']} ({UNFINISHED_RELEASES_FILE}): {deleted} draft "
                   f"release{'' if deleted == 1 else 's'} deleted. Its tag and release branch stay, and the version is "

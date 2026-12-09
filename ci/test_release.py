@@ -2033,6 +2033,8 @@ class ReleaseTest(unittest.TestCase):
         self.fixture.record("0.3.0 abandoned 2026-12-09 started by mistake")
         self.assertIn('triggered by "a-writer", who is not listed',
                       self.abandon(ok=False, RELEASE_TRIGGERING_ACTOR="a-writer").stderr)
+        # It deletes, so it is never a dry run.
+        self.assertIn("Abandon deletes the version's draft release, and a dry run changes nothing: run Abandon without Dry run.", self.abandon(ok=False, RELEASE_DRY_RUN="true").stderr)
         # Every line of the record must hold, not only this version's: no published release is abandoned.
         self.fixture.record("0.3.0 abandoned 2026-12-09 started by mistake", "0.2.0 abandoned 2026-12-09 by mistake")
         self.assertIn(f"{UNFINISHED} records 0.2.0 as abandoned, but a published release names v0.2.0.",
