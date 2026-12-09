@@ -1001,8 +1001,16 @@ def record(env: Environment, out: Path, actors: Actors, app_id: int | None, sett
     if problems:
         raise Refused(problems)
     if len(drafts) == 1:
-        # another release's manifest stops the run here
-        earlier_manifest(env, drafts[0], state, (out / ASSETS_DIRECTORY / RELEASE_MANIFEST).read_bytes())
+        # Another release's manifest stops the run here.
+        replaced = earlier_manifest(env, drafts[0], state, (out / ASSETS_DIRECTORY / RELEASE_MANIFEST).read_bytes())
+        # An earlier run's manifest that an authorization signed, while nothing is kept, may be the
+        # only copy of what was authorized: it is never replaced (ADR 0016 decision 5). Any attestation
+        # of its digest counts as one; a kept copy holds the files a new run publishes instead.
+        if replaced is not None and read_kept_copy(env, state["version"]) is None \
+                and store_listing(env, asset_sha256(env, replaced)):
+            raise Refused([f"The draft release of {state['tag']} holds the {RELEASE_MANIFEST} that {state['tag']}'s release "
+                           "authorization signed, and the files it signed are not kept, so a new run cannot finish "
+                           f"{state['tag']}: re-run the failed jobs of the run that authorized it. {ONE_AUTHORIZATION}"])
 
     # A ruleset that would stop the App is found before anything is written.
     needed = [ref for ref in (branch_ref, tag_ref) if refs.get(ref) is None]

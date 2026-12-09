@@ -143,7 +143,9 @@ So once a run's `authorize` has signed, **finish that run by re-running its fail
 keeps the run's own inputs, commit, and run number, and hands on what it signed. A new run of an
 authorized version is refused until `finalize` has kept the authorization.
 
-Once it is kept, a new run of the same version may also finish it. The new run seals its own release
+Until then, a new run's `record` never replaces the signed release manifest on the draft, which may be
+the only copy of what was signed outside the signing run's artifact. Once it is kept, a new run of the
+same version may also finish it. The new run seals its own release
 manifest, which names its own run, but it publishes the kept files instead: the kept release manifest,
 the six files, and the authorization, and it signs nothing. It takes them only when the kept copy is
 exactly this release: a release manifest that differs from its own only in the run and what that run
@@ -199,6 +201,7 @@ reads what exists and finishes the release. The run's log says where it stopped.
 | **Verify**: "lists no digest" | a draft file GitHub records no digest for | Delete that file from the draft and run again: the new run uploads it, and GitHub records its digest |
 | **Authorize**: "fetch-platform: cannot fetch the pinned platform ref", or "Ekklesia's release authorization code ... is not here" | a draft, nothing signed | `ci/platform.env` does not yet name a Core released on GitHub. Nothing can be signed until it does; the draft waits |
 | **Authorize**: "This run is at ..., not v<version>'s base" | a draft, nothing signed | `main` moved on after the release was recorded. Re-run the failed jobs of the run that recorded it: it runs at the base |
+| **Record**: "holds the ekklesia-release-manifest.json that v<version>'s release authorization signed, and the files it signed are not kept" | a draft holding an earlier run's signed release manifest | The new run leaves the draft alone, so the signed manifest survives. Re-run the failed jobs of the run that signed it ([One authorization per version](#one-authorization-per-version)) |
 | **Authorize**: "already authorized ... for another release manifest", or "with other files" | an authorization signed by another run, not yet kept | Re-run the failed jobs of the run that signed it ([One authorization per version](#one-authorization-per-version)). Never sign again |
 | **Authorize** or **Finalize**: "release-authorization/v<version> keeps another release", "holds other files than this release carries", "keeps another ... than the one this run sealed", or "holds no ekklesia-release-manifest.json" | a kept authorization of a release other than this run's | Nothing more is published for that version. Run the release again exactly as the kept release manifest describes it, or tell the maintainer ([One authorization per version](#one-authorization-per-version)) |
 | **Authorize**: signing or verifying (network, Sigstore) | a draft; perhaps an authorization in GitHub's store | Re-run this run's failed jobs: it hands on what this run signed |

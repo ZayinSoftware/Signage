@@ -1338,8 +1338,15 @@ class ReleaseTest(unittest.TestCase):
         publish = self.publish(prepared, finalize=False)
         self.verify(prepared, publish)
         self.authorize(prepared, publish)
+        signed = (prepared / "build/release-prepared/assets" / RELEASE_MANIFEST).read_bytes()
         again, _ = self.prepare("0.3.0", GITHUB_RUN_ID="4343")
-        recorded = self.publish(again, finalize=False, GITHUB_RUN_ID="4343")
+        # The draft's manifest is the only copy of what was signed outside the first run's artifact:
+        # the new run's `record` never replaces it while nothing is kept.
+        recorded = self.handed_on(again, "record-again")
+        refused = self.phase(recorded, "record", ok=False, GITHUB_RUN_ID="4343")
+        self.assertIn(f"holds the {RELEASE_MANIFEST} that v0.3.0's release authorization signed, and the files it "
+                      "signed are not kept", refused.stderr)
+        self.assertEqual(self.published_file("v0.3.0", RELEASE_MANIFEST), signed)
         refused = self.authorize(again, recorded, ok=False, GITHUB_RUN_ID="4343")
         self.assertIn("already authorized (in the attestation store) for another release manifest", refused.stderr)
         self.assertIn("One authorization per version", refused.stderr)
