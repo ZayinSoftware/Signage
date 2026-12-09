@@ -1,0 +1,13 @@
+# Versions resolved without being finished (ADR 0016 decision 7), one a line:
+#   <version> abandoned <YYYY-MM-DD> <reason>
+# for a version that was never authorized, or
+#   <version> unavailable <YYYY-MM-DD> sha256:<release manifest digest> <reason>
+# for an authorized version that can no longer be published. An `unavailable` line comes with two
+# files in the same pull request: its authorization bundle, as
+# .github/release-authorizations/v<version>.sigstore.json, and the release manifest that bundle
+# authorizes, byte for byte, as .github/release-authorizations/v<version>.manifest.json.
+#
+# A version listed here is spent: no run releases it again, and it no longer stops other releases.
+# Release Signage checks every line on every run. Changed only in a reviewed pull request, as
+# docs/releasing.md ("One release at a time") describes. Never a finished release. A reason cannot
+# contain "#".

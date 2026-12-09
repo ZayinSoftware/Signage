@@ -9,14 +9,17 @@ running it again with the same version.
   actors    Who started the run and who triggered this attempt must both be listed maintainers. Every
             job that is handed a credential checks this first.
   plan      Read-only. Authorizes the caller, validates the version, reads every tag, release, branch,
-            CI check and ruleset it depends on, and decides `fresh` or `resume`.
+            CI check and ruleset it depends on, and decides `fresh` or `resume`. One release at a time
+            (ADR 0016 decision 7): another version that is neither finished nor resolved in main's
+            `.github/unfinished-releases.txt` stops it, and every line of that record is checked.
   commit    Builds (or, on resume, re-verifies) the release commit: main's tip with only the version
             edit applied (`ci/release_version.py`). Nothing is pushed. Writes a bundle holding it.
   check     Run in a checkout of the release commit: every versioned file states the version.
   seal      Checks the release bundle the gate built from that commit (six files, the package naming
             the version and that commit, its manifest exactly the commit's), and seals the release
             manifest: what the release is, which every later job checks against its SHA-256.
-  record    The release App's token. Re-verifies everything, then prepares a DRAFT GitHub release and
+  record    The release App's token. Re-verifies everything, main's record of unfinished versions
+            included, with the drafts this token sees, then prepares a DRAFT GitHub release and
             pushes `release/v<version>` and the tag `v<version>` at the release commit, and attaches
             every asset and the release manifest, reading each back. Hands on the bytes it read back.
   verify    Read-only (ADR 0017). Checks the bytes `record` read back from the draft against the sealed
@@ -45,6 +48,7 @@ or overwrites a ref, a release asset, or a tag. Inputs arrive as environment var
 from __future__ import annotations
 
 import base64
+import datetime
 import hashlib
 import importlib.util
 import json
@@ -106,6 +110,11 @@ VERIFY_CHECKS = ("release-commit", "module-package", "integration", "correspondi
 # is a refusal, never a listing silently cut short.
 STORE_PAGE = 100
 ONE_AUTHORIZATION = 'See docs/releasing.md, "One authorization per version".'
+# The maintainer's record of versions resolved without being finished, and where main keeps an
+# `unavailable` version's authorization and the release manifest it signed (ADR 0016 decision 7).
+UNFINISHED_RELEASES_FILE = ".github/unfinished-releases.txt"
+RECORDED_AUTHORIZATIONS = ".github/release-authorizations"
+ONE_RELEASE_AT_A_TIME = 'See docs/releasing.md, "One release at a time".'
 # The rulesets a repository administrator verified, which only an administrator is shown who may bypass:
 # the release environment's variable, set to what `release.py rulesets` prints (ADR 0016 decision 5).
 VERIFIED_RULESETS_SETTING = "SIGNAGE_RELEASE_AUTHORIZATION_RULESETS"
@@ -355,16 +364,24 @@ def release_commit_problems(env: Environment, commit: str, version: str, main_ti
 # ---------------------------------------------------------------------------------------------------
 
 
-def maintainers(text: str) -> list[str]:
+def listed_lines(text: str) -> list[str]:
+    """One entry a line; `#` starts a comment, so no entry holds one."""
     return [line.split("#", 1)[0].strip() for line in text.splitlines() if line.split("#", 1)[0].strip()]
 
 
+def maintainers(text: str) -> list[str]:
+    return listed_lines(text)
+
+
 def classify(version: str, tag_commit: str | None, branch_commit: str | None,
-             published: dict | None) -> tuple[str, list[str]]:
+             published: dict | None, recorded: "Resolved | None" = None) -> tuple[str, list[str]]:
     """A version is only ever `fresh` (nothing of it exists) or a `resume` of a release this automation
     began (its `release/v<version>` branch exists, and everything else agrees with it). Anything else is
     a version someone else used: refused, never overwritten. `published` is the tag's published
-    release, if any."""
+    release, if any. A version main's record resolves is spent (ADR 0016 decision 7)."""
+    if recorded is not None:
+        how = "is recorded unavailable" if recorded.resolution == "unavailable" else f"was {recorded.resolution}"
+        return "fresh", [f"Version {version} {how} ({UNFINISHED_RELEASES_FILE}). The version is spent: release the next one."]
     if branch_commit is None:
         problems = []
         if tag_commit is not None:
@@ -418,6 +435,265 @@ def tree_of(env: Environment, commit: str) -> str | None:
         return github.api_tree_of(env.github, commit)
 
 
+# ---------------------------------------------------------------------------------------------------
+# One release at a time, and the maintainer's record of unfinished versions (ADR 0016 decision 7)
+# ---------------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Resolved:
+    """One line of the maintainer's record: a version resolved without being finished."""
+    version: str
+    resolution: str  # "abandoned" or "unavailable"
+    date: str
+    reason: str
+    # For an `unavailable` version: the SHA-256 of the release manifest its authorization signed.
+    manifest_sha256: str | None = None
+
+
+def unfinished_releases(text: str) -> tuple[list[Resolved], list[str]]:
+    """The maintainer's record, `<version> abandoned <YYYY-MM-DD> <reason>` or `<version> unavailable
+    <YYYY-MM-DD> sha256:<release manifest digest> <reason>` a line, and what is wrong with it. Only a
+    reviewed pull request to main changes it, with the maintainer's code-owner review: main's
+    protection is what authenticates it. Signage has no `withdrawn`: nothing of it is on npm."""
+    records: list[Resolved] = []
+    problems: list[str] = []
+    for line in listed_lines(text):
+        unavailable = re.match(r"\S+\s+unavailable(?:\s|$)", line) is not None
+        match = (re.fullmatch(r"(\S+)\s+(unavailable)\s+(\d{4}-\d{2}-\d{2})\s+sha256:([0-9a-f]{64})\s+(\S.*)", line)
+                 if unavailable else re.fullmatch(r"(\S+)\s+(abandoned)\s+(\d{4}-\d{2}-\d{2})\s+()(\S.*)", line))
+        try:
+            dated = match is not None and bool(datetime.date.fromisoformat(match.group(3)))
+        except ValueError:
+            dated = False
+        if match is None or not dated or versions.parse(match.group(1)) is None:
+            form = ("<version> unavailable <YYYY-MM-DD> sha256:<release manifest digest> <reason>" if unavailable
+                    else "<version> abandoned <YYYY-MM-DD> <reason>")
+            problems.append(f'{UNFINISHED_RELEASES_FILE} has "{line}", which is not "{form}".')
+            continue
+        version = match.group(1)
+        if any(entry.version == version for entry in records):
+            problems.append(f"{UNFINISHED_RELEASES_FILE} lists {version} twice.")
+            continue
+        records.append(Resolved(version, match.group(2), match.group(3), match.group(5).strip(), match.group(4) or None))
+    return records, problems
+
+
+def recorded_as(records: list[Resolved], version: str) -> Resolved | None:
+    return next((entry for entry in records if entry.version == version), None)
+
+
+def recorded_bundle_path(version: str) -> str:
+    """Where main keeps an `unavailable` version's authorization bundle, for good."""
+    return f"{RECORDED_AUTHORIZATIONS}/v{version}.sigstore.json"
+
+
+def recorded_manifest_path(version: str) -> str:
+    """Where main keeps the release manifest an `unavailable` version's authorization signed, byte for byte."""
+    return f"{RECORDED_AUTHORIZATIONS}/v{version}.manifest.json"
+
+
+def file_at(env: Environment, commit: str, path: str) -> bytes | None:
+    """A file's exact bytes as `commit` holds it, or None when it holds none."""
+    try:
+        return git_bytes(env, "show", f"{commit}:{path}")
+    except RuntimeError:
+        return None
+
+
+def record_at(env: Environment, commit: str) -> tuple[list[Resolved], list[str]]:
+    """The maintainer's record as `commit` holds it. None lists nothing, which only leaves more versions
+    unresolved: it can never let a release through."""
+    return unfinished_releases((file_at(env, commit, UNFINISHED_RELEASES_FILE) or b"").decode("utf-8", "replace"))
+
+
+def main_commit(env: Environment) -> str:
+    """main's tip as the server holds it now."""
+    git(env, "fetch", "--quiet", "--no-tags", env.remote, "refs/heads/main", authenticated=True)
+    return git(env, "rev-parse", "FETCH_HEAD")
+
+
+def spent_problems(env: Environment, version: str) -> list[str]:
+    """A version main's record resolves is spent: no run authorizes, keeps or publishes it."""
+    found = recorded_as(record_at(env, main_commit(env))[0], version)
+    return [] if found is None else [
+        f"{UNFINISHED_RELEASES_FILE} on main records {version} as {found.resolution}: the version is spent, and no run "
+        f"authorizes or publishes it (ADR 0016 decision 7). {ONE_RELEASE_AT_A_TIME}"]
+
+
+class Code:
+    """Ekklesia's release authorization code, loaded the first time a check needs it."""
+
+    def __init__(self, env: Environment) -> None:
+        self.env = env
+        self.loaded: Ekklesia | None = None
+
+    def __call__(self) -> "Ekklesia":
+        if self.loaded is None:
+            self.loaded = Ekklesia.load(self.env)
+        return self.loaded
+
+
+def verified_over(env: Environment, code: Code, version: str, bundle: bytes, manifest: bytes) -> list[str]:
+    """Why `bundle` does not verify over `manifest` as an authorization of `version` with Ekklesia's
+    pinned verifier, as an installer verifies it, or nothing."""
+    with tempfile.TemporaryDirectory() as scratch:
+        covered = Path(scratch) / "covered"
+        covered.mkdir()
+        (covered / RELEASE_MANIFEST).write_bytes(manifest)
+        path = Path(scratch) / AUTHORIZATION_BUNDLE
+        path.write_bytes(bundle)
+        try:
+            code().verify(env, version, path, covered)
+        except Refused as refusal:
+            return refusal.problems
+    return []
+
+
+def finished_problems(env: Environment, code: Code, release: dict) -> list[str]:
+    """Why a published release does not finish its version, or nothing (ADR 0016 decision 7). It is
+    immutable; it holds its release manifest, its authorization bundle and exactly the files that
+    manifest names, each with the SHA-256 the manifest gives it; and the bundle, read as anyone reads
+    it, verifies over that manifest with Ekklesia's pinned verifier. A published release alone does not
+    finish a version."""
+    tag = str(release.get("tag_name"))
+    if release.get("immutable") is not True:
+        return ["it is not immutable"]
+    attached = [asset for asset in release.get("assets") or [] if isinstance(asset, dict)]
+    manifest_asset = [asset for asset in attached if asset.get("name") == RELEASE_MANIFEST]
+    bundle_asset = [asset for asset in attached if asset.get("name") == AUTHORIZATION_BUNDLE]
+    if len(manifest_asset) != 1 or len(bundle_asset) != 1:
+        return [f"it does not carry one {RELEASE_MANIFEST} and one {AUTHORIZATION_BUNDLE}"]
+    try:
+        manifest_bytes = github.anonymous_bytes(env.github, str(manifest_asset[0].get("browser_download_url")))
+        bundle_bytes = github.anonymous_bytes(env.github, str(bundle_asset[0].get("browser_download_url")))
+    except github.ServerError as error:
+        return [f"its {RELEASE_MANIFEST} and {AUTHORIZATION_BUNDLE} could not be downloaded as anyone would: {error}"]
+    manifest = parse_manifest(manifest_bytes)
+    if manifest is None or manifest.get("version") != tag.removeprefix("v") or manifest.get("tag") != tag:
+        return [f"its {RELEASE_MANIFEST} is not a release manifest of {tag}"]
+    sealed = {str(asset.get("name")): str(asset.get("sha256")) for asset in manifest.get("assets") or []
+              if isinstance(asset, dict)}
+    names = [str(asset.get("name")) for asset in attached]
+    if sorted(names) != sorted([*sealed, RELEASE_MANIFEST, AUTHORIZATION_BUNDLE]):
+        return [f"it holds other files than its {RELEASE_MANIFEST} names"]
+    for asset in attached:
+        name = str(asset.get("name"))
+        if name in sealed and asset_sha256(env, asset) != sealed[name]:
+            return [f"its {name} is not the file its {RELEASE_MANIFEST} names"]
+    return verified_over(env, code, tag.removeprefix("v"), bundle_bytes, manifest_bytes)
+
+
+def stored_bundle(entry: object) -> bytes | None:
+    """A bundle GitHub's attestation store lists, as one line of compact JSON, as `actions/attest` writes it."""
+    stored = entry.get("bundle") if isinstance(entry, dict) else None
+    if not isinstance(stored, dict):
+        return None
+    return (json.dumps(stored, separators=(",", ":"), ensure_ascii=False) + "\n").encode()
+
+
+def held_authorizations(env: Environment, code: Code, version: str, drafts: list[dict]) -> list[str]:
+    """Where the version's drafts show an authorization of it: one carries the bundle, or GitHub's
+    attestation store, read as anyone reads it, holds one by the SHA-256 of a file on them. A full
+    page of the store counts as one, never as none."""
+    tag = f"v{version}"
+    attached = [asset for draft in drafts for asset in draft.get("assets") or [] if isinstance(asset, dict)]
+    held = []
+    if any(asset.get("name") == AUTHORIZATION_BUNDLE for asset in attached):
+        held.append(f"The draft release of {tag} carries {AUTHORIZATION_BUNDLE}.")
+    for digest in dict.fromkeys(asset_sha256(env, asset) for asset in attached):
+        listed = store_listing(env, digest, anonymous=True)
+        claims = (claim_of(code(), data, version, "attestation store") for data in map(stored_bundle, listed) if data)
+        if len(listed) >= STORE_PAGE or any(claim is not None for claim in claims):
+            held.append(f"GitHub's attestation store holds one for a file on the draft release of {tag}.")
+            break
+    return held
+
+
+def unavailable_problems(env: Environment, code: Code, entry: Resolved, read_main) -> list[str]:
+    """An `unavailable` record checked against main alone: main holds the release manifest the record
+    names, byte for byte, and the authorization bundle, which verifies over it with Ekklesia's pinned
+    verifier. Nothing is read from a draft, a branch or the kept copy, so deleting any of them never
+    reopens the version."""
+    where = f"{UNFINISHED_RELEASES_FILE} records {entry.version} as unavailable"
+    bundle_path, manifest_path = recorded_bundle_path(entry.version), recorded_manifest_path(entry.version)
+    bundle = read_main(bundle_path)
+    if not bundle:
+        return [f"{where}, but main has no {bundle_path}: add its authorization bundle there in the same pull request, "
+                "so it resolves nothing yet."]
+    manifest = read_main(manifest_path)
+    if not manifest:
+        return [f"{where}, but main has no {manifest_path}: add the {RELEASE_MANIFEST} its authorization signed there, "
+                "byte for byte, in the same pull request, so it resolves nothing yet."]
+    if sha256_bytes(manifest) != entry.manifest_sha256:
+        return [f"{where}, but {manifest_path} on main is not the release manifest it names "
+                f"(sha256:{entry.manifest_sha256}), so it resolves nothing."]
+    problems = verified_over(env, code, entry.version, bundle, manifest)
+    if problems:
+        return [f"{where}, but {bundle_path} does not verify over {manifest_path}, so it resolves nothing.", *problems]
+    return []
+
+
+def unresolved_problem(found: list[str]) -> str:
+    one = len(found) == 1
+    return (f"{', '.join(f'v{version}' for version in found)} {'is' if one else 'are'} still unresolved: "
+            f"{'its' if one else 'their'} tag or release branch exists, and {'it is' if one else 'they are'} neither finished "
+            f"nor recorded in {UNFINISHED_RELEASES_FILE}. Finish {'it' if one else 'them'} by running the release again with "
+            f"that version, or resolve {'it' if one else 'them'} in that record through a reviewed pull request, before "
+            f"starting another. {ONE_RELEASE_AT_A_TIME}")
+
+
+def one_release_at_a_time(env: Environment, version: str, refs: dict[str, str], releases: list[dict],
+                          records: list[Resolved], read_main, *, drafts_visible: bool) -> list[str]:
+    """What stops a release of `version` (ADR 0016 decision 7). Every other version whose tag or release
+    branch exists is unresolved until its release is finished (published, immutable, and its
+    authorization verifies) or main's record resolves it; any unresolved version stops this one. Every
+    line of the record is checked on every run:
+
+    - no published release names a recorded version: none was made by a release run;
+    - an `abandoned` version was never authorized: no kept copy holds an authorization of it, and,
+      where this credential sees drafts, none of its drafts carries one and GitHub's attestation store
+      holds none by the SHA-256 of a file on them;
+    - an `unavailable` version's record holds on main alone (`unavailable_problems`).
+
+    `refs` are the server's tags, release branches and kept copies; `read_main` reads a file of main."""
+    problems: list[str] = []
+    code = Code(env)
+    for entry in records:
+        tag = f"v{entry.version}"
+        where = f"{UNFINISHED_RELEASES_FILE} records {entry.version} as {entry.resolution}"
+        published, drafts = releases_for_tag(releases, tag)
+        if published is not None:
+            problems.append(f"{where}, but a published release names {tag}. No release run publishes a recorded version: "
+                            "look at that release before running again.")
+        if entry.resolution == "abandoned":
+            held = [f"{authorization_ref(entry.version)} keeps one."] if authorization_ref(entry.version) in refs else []
+            if drafts_visible:
+                held.extend(held_authorizations(env, code, entry.version, drafts))
+            if held:
+                problems.extend([f"{where}, but it has a release authorization, and an authorized version is never "
+                                 f"abandoned: finish it, or record it unavailable. {ONE_RELEASE_AT_A_TIME}", *held])
+        else:
+            problems.extend(unavailable_problems(env, code, entry, read_main))
+    traced = {name.removeprefix(prefix) for name in refs for prefix in ("refs/tags/v", "refs/heads/release/v")
+              if name.startswith(prefix)}
+    unresolved: list[str] = []
+    reasons: list[str] = []
+    for other in sorted((value for value in traced if versions.parse(value)), key=versions.parse):  # type: ignore[arg-type]
+        if other == version or recorded_as(records, other) is not None:
+            continue
+        published, _ = releases_for_tag(releases, f"v{other}")
+        why = ["it has no published release"] if published is None else finished_problems(env, code, published)
+        if why:
+            unresolved.append(other)
+            if published is not None:
+                reasons.append(f"v{other}'s published release does not finish it: {why[0]}")
+                reasons.extend(why[1:])
+    if unresolved:
+        problems.extend([unresolved_problem(unresolved), *reasons])
+    return problems
+
+
 def plan(env: Environment) -> dict:
     version = os.environ.get("RELEASE_VERSION", "").strip()
     actors = Actors.from_process()
@@ -438,15 +714,24 @@ def plan(env: Environment) -> dict:
 
     # 2. Facts, read once. Releases that cannot be read stop the run: whether the version exists
     #    cannot be told without them. This job's read-only credential sees no drafts.
-    refs = remote_refs(env, "refs/tags/v*", f"refs/heads/{branch}", "refs/heads/main")
+    refs = remote_refs(env, "refs/tags/v*", "refs/heads/release/v*", "refs/heads/release-authorization/v*",
+                       "refs/heads/main")
     tags = [name.removeprefix("refs/tags/v") for name in refs if name.startswith("refs/tags/v")]
     tag_commit = refs.get(f"refs/tags/{tag}")
     branch_commit = refs.get(f"refs/heads/{branch}")
     main_tip = refs.get("refs/heads/main")
     releases = github.list_releases(env.github)
     published, drafts = releases_for_tag(releases, tag)
-    mode, state_problems = classify(version, tag_commit, branch_commit, published)
+    records, record_problems = record_at(env, sha)
+    problems.extend(record_problems)
+    mode, state_problems = classify(version, tag_commit, branch_commit, published, recorded_as(records, version))
     problems.extend(state_problems)
+
+    # One release at a time (ADR 0016 decision 7): another unresolved version stops this one, and every
+    # line of the maintainer's record must hold. Only durable evidence decides it, never a draft: this
+    # credential sees none. `record` checks again, against main as it is then, before anything is written.
+    problems.extend(one_release_at_a_time(env, version, refs, releases, records, lambda path: file_at(env, sha, path),
+                                          drafts_visible=False))
 
     # 3. What is released: main's tip, or on resume the recorded commit's parent.
     base, existing = sha, None
@@ -932,7 +1217,8 @@ def ensure_draft(env: Environment, state: dict, settle: Settle) -> dict:
 
 
 def verified_against_main(env: Environment, state: dict, out: Path) -> dict[str, str]:
-    refs = remote_refs(env, "refs/heads/main", "refs/heads/release/v*", "refs/tags/v*")
+    refs = remote_refs(env, "refs/heads/main", "refs/heads/release/v*", "refs/tags/v*",
+                       "refs/heads/release-authorization/v*")
     if "refs/heads/main" not in refs:
         raise Refused(["main could not be read."])
     git(env, "fetch", "--quiet", env.remote, "refs/heads/main", authenticated=True)
@@ -993,11 +1279,20 @@ def record(env: Environment, out: Path, actors: Actors, app_id: int | None, sett
     branch_ref, tag_ref = f"refs/heads/{state['branch']}", f"refs/tags/{state['tag']}"
     if refs.get(branch_ref) is None and refs.get("refs/heads/main") != state["base"]:
         problems.append(f"main has moved to {refs['refs/heads/main'][:8]} since {state['base'][:8]} was planned. Run the release again.")
-    published, drafts = releases_for_tag(github.list_releases(env.github), state["tag"])
-    _, state_problems = classify(state["version"], refs.get(tag_ref), refs.get(branch_ref), published)
+    releases = github.list_releases(env.github)
+    published, drafts = releases_for_tag(releases, state["tag"])
+    # One release at a time, and never a version main's record resolves (ADR 0016 decision 7), checked
+    # again against main as it is now, with the drafts this token sees, before anything is written.
+    main = main_commit(env)
+    records, record_problems = record_at(env, main)
+    problems.extend(record_problems)
+    _, state_problems = classify(state["version"], refs.get(tag_ref), refs.get(branch_ref), published,
+                                 recorded_as(records, state["version"]))
     problems.extend(state_problems)
     if published is not None and not state_problems:
         problems.append(f"Release {state['tag']} is already published, so it is not this run's draft.")
+    problems.extend(one_release_at_a_time(env, state["version"], refs, releases, records,
+                                          lambda path: file_at(env, main, path), drafts_visible=True))
     if problems:
         raise Refused(problems)
     if len(drafts) == 1:
@@ -1308,10 +1603,9 @@ def earlier_authorizations(env: Environment, ekklesia: Ekklesia, state: dict,
         if len(listed) >= STORE_PAGE:
             raise Refused([f"GitHub's attestation store holds more attestations of one of {state['tag']}'s files than one page shows."])
         for entry in listed:
-            stored = entry.get("bundle") if isinstance(entry, dict) else None
-            if not isinstance(stored, dict):
+            data = stored_bundle(entry)
+            if data is None:
                 continue
-            data = (json.dumps(stored, separators=(",", ":"), ensure_ascii=False) + "\n").encode()
             claim = claim_of(ekklesia, data, state["version"], "attestation store")
             if claim is None or sha256_bytes(data) in seen:
                 continue
@@ -1399,6 +1693,10 @@ def find_authorization(env: Environment, out: Path, sealed: str, *, bundle: Path
     release carries to `target`. With none found, writes the predicate and the subject checksums
     `actions/attest` signs; with one of exactly this release, writes its bundle, and nothing is signed."""
     state = read_state(env, out, sealed)
+    # A version main's record resolves is never authorized (ADR 0016 decision 7).
+    spent = spent_problems(env, state["version"])
+    if spent:
+        raise Refused(spent)
     ekklesia = Ekklesia.load(env)
     kept = read_kept_copy(env, state["version"])
     files = this_runs_release(ekklesia, state, out, kept)
@@ -1695,6 +1993,10 @@ def finalize(env: Environment, out: Path, actors: Actors, settle: Settle, sealed
     if problems:
         raise Refused(problems)
     state = read_state(env, out, sealed)
+    # A version main's record resolves is never kept or published (ADR 0016 decision 7).
+    spent = spent_problems(env, state["version"])
+    if spent:
+        raise Refused(spent)
     # The classification is the release manifest's, never an input or a later edit of the draft.
     prerelease = sealed_manifest(out)["prerelease"] is True
     refs = verified_against_main(env, state, out)

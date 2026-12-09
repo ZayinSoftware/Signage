@@ -18,3 +18,8 @@
 /ci/release_version.py @jpeet1218
 /ci/release-assets.py @jpeet1218
 /ci/package.sh @jpeet1218
+
+# The maintainer's record of unfinished versions, and the authorizations main keeps for them
+# (ADR 0016 decision 7).
+/.github/unfinished-releases.txt @jpeet1218
+/.github/release-authorizations/ @jpeet1218

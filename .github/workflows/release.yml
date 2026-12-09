@@ -3,8 +3,8 @@ name: Release Signage
 # PUBLISHING IS NOT ENABLED YET (Ekklesia ADR 0105 §3, Signage ADR 0016 decision 8). The first step of
 # `prepare` stops every run, dry runs included, until the maintainer enables publishing. The release
 # lands in reviewed slices: the calls to GitHub and Signage's own release App, the release manifest
-# and `verify`, then the release authorization (`authorize`, and `finalize` keeping and verifying it);
-# the maintainer's record of unfinished versions (`abandon`) follows.
+# and `verify`, then the release authorization (`authorize`, and `finalize` keeping and verifying it),
+# then the maintainer's record of unfinished versions; `abandon` follows.
 
 # One manually started workflow makes a whole Signage release (docs/releasing.md, ADR 0009, ADR 0010,
 # ADR 0016), modelled on Ekklesia's "Release Ekklesia": it checks the version against the release tags
@@ -23,6 +23,11 @@ name: Release Signage
 #     each attempt must be listed too, so a writer who re-runs a maintainer's run is refused.
 #   * The version must be the next patch, minor, or major after every tag and every published release.
 #     An existing version is never reused, a tag is never moved.
+#   * One release at a time (ADR 0016 decision 7): every other version whose tag or release branch
+#     exists must be finished (published, immutable, and its authorization verifies with Ekklesia's
+#     pinned verifier) or resolved in main's .github/unfinished-releases.txt, and every line of that
+#     record must hold. A version it records is spent. `plan` checks it, and `record` again before it
+#     writes anything; `authorize` and `finalize` never authorize or publish a version it records.
 #   * The main commit being released must have passed all the checks main requires, run by the GitHub
 #     Actions app for ci.yml on that commit (Ekklesia ADR 0108 §3).
 #   * `prepare` has a read-only token. It builds the release commit (main's tip plus the version edit
@@ -138,6 +143,21 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # One release at a time (ADR 0016 decision 7): `plan` verifies every other version's published
+      # release, and every `unavailable` record on main, with Ekklesia's code from the released Core
+      # ci/platform.env pins and its pinned verifier. Until that is a Core released on GitHub, this
+      # fails and nothing runs.
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .node-version
+
+      - name: Fetch Ekklesia's release authorization code
+        run: bash ci/fetch-platform.sh
+
+      - name: Fetch the pinned verifier
+        run: node build/platform/deploy/scripts/release-authorization.mjs acquire "$RUNNER_TEMP/verifier.tar.gz"
+
       # Read-only: who, where, which version, and what already exists. Inputs reach the script as
       # environment variables, never as shell text.
       - name: Check the release is allowed
@@ -152,6 +172,8 @@ jobs:
           RELEASE_ACTOR: ${{ github.actor }}
           RELEASE_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
           RELEASE_APP_ID: ${{ vars.SIGNAGE_RELEASE_APP_ID }}
+          RELEASE_VERIFIER_ARCHIVE: ${{ runner.temp }}/verifier.tar.gz
+          RELEASE_TRUST_STATE: ${{ runner.temp }}/sigstore-trust
         run: python3 ci/release.py plan
 
       # main's tip plus the version edit and nothing else. Nothing is pushed.
@@ -299,6 +321,19 @@ jobs:
           name: release-prepared
           path: build/release-prepared/
 
+      # Before the App's token exists: Ekklesia's code from the released Core ci/platform.env pins, and
+      # its pinned verifier, to check main's record of unfinished versions again (ADR 0016 decision 7).
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .node-version
+
+      - name: Fetch Ekklesia's release authorization code
+        run: bash ci/fetch-platform.sh
+
+      - name: Fetch the pinned verifier
+        run: node build/platform/deploy/scripts/release-authorization.mjs acquire "$RUNNER_TEMP/verifier.tar.gz"
+
       # The only write credential: the release App's token, for this repository's contents only,
       # revoked when the job ends.
       - name: Mint the release App's token
@@ -309,9 +344,9 @@ jobs:
           private-key: ${{ secrets.SIGNAGE_RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
 
-      # Revalidates the actors, the artifact, main and the version, then prepares the draft release
-      # with every file, and pushes release/v<version> and the tag at the release commit. Nothing is
-      # published.
+      # Revalidates the actors, the artifact, main, the version and main's record of unfinished
+      # versions, then prepares the draft release with every file, and pushes release/v<version> and
+      # the tag at the release commit. Nothing is published.
       - name: Record the release on GitHub
         env:
           RELEASE_TOKEN: ${{ steps.app.outputs.token }}
@@ -319,6 +354,8 @@ jobs:
           RELEASE_ACTOR: ${{ github.actor }}
           RELEASE_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
           RELEASE_MANIFEST_SHA256: ${{ needs.prepare.outputs.release_manifest_sha256 }}
+          RELEASE_VERIFIER_ARCHIVE: ${{ runner.temp }}/verifier.tar.gz
+          RELEASE_TRUST_STATE: ${{ runner.temp }}/sigstore-trust
         run: python3 ci/release.py record
 
       # What `record` read back from the draft, for `verify`, whose read-only token cannot see a
