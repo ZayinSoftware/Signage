@@ -67,6 +67,11 @@ name: Release Signage
 #   SIGNAGE_RELEASE_APP_PRIVATE_KEY  a secret of the `release` environment: the App's private key. Its
 #                                    token may write this repository's contents and nothing else, and
 #                                    is never given push access to main: the workflow never writes main.
+#   SIGNAGE_RELEASE_AUTHORIZATION_RULESETS
+#                                    a variable of the `release` environment: the rulesets that protect
+#                                    release-authorization/v*, as a repository administrator verified
+#                                    them with `release.py rulesets`. `finalize` keeps and publishes
+#                                    nothing unless they are unchanged since.
 
 on:
   workflow_dispatch:
@@ -583,6 +588,7 @@ jobs:
           RELEASE_MANIFEST_SHA256: ${{ needs.prepare.outputs.release_manifest_sha256 }}
           AUTHORIZATION_SHA256: ${{ needs.authorize.outputs.authorization_sha256 }}
           AUTHORIZED_MANIFEST_SHA256: ${{ needs.authorize.outputs.authorized_manifest_sha256 }}
+          RELEASE_AUTHORIZATION_RULESETS: ${{ vars.SIGNAGE_RELEASE_AUTHORIZATION_RULESETS }}
           RELEASE_VERIFIER_ARCHIVE: ${{ runner.temp }}/verifier.tar.gz
           RELEASE_TRUST_STATE: ${{ runner.temp }}/sigstore-trust
         run: python3 ci/release.py finalize

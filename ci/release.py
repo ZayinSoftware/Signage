@@ -106,6 +106,13 @@ VERIFY_CHECKS = ("release-commit", "module-package", "integration", "correspondi
 # is a refusal, never a listing silently cut short.
 STORE_PAGE = 100
 ONE_AUTHORIZATION = 'See docs/releasing.md, "One authorization per version".'
+# The rulesets a repository administrator verified, which only an administrator is shown who may bypass:
+# the release environment's variable, set to what `release.py rulesets` prints (ADR 0016 decision 5).
+VERIFIED_RULESETS_SETTING = "SIGNAGE_RELEASE_AUTHORIZATION_RULESETS"
+VERIFY_RULESETS = ("A repository administrator verifies them with `release.py rulesets` and sets the release environment's "
+                   f'variable {VERIFIED_RULESETS_SETTING} to what it prints: see docs/releasing.md, "Verifying the rulesets".')
+# What protects a kept copy, and what each stops anyone doing to it.
+KEPT_COPY_RULES = (("creation", "creating"), ("update", "moving"), ("deletion", "deleting"))
 # Bounds on Ekklesia's code: its statement building answers at once, and its verifier bounds gh itself.
 BRIDGE_SECONDS = 60
 VERIFY_SECONDS = 300
@@ -1147,7 +1154,8 @@ class Ekklesia:
             for asset in assets:
                 command += ["--asset", str(asset)]
             try:
-                result = subprocess.run(command, capture_output=True, text=True, timeout=VERIFY_SECONDS)
+                result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                        timeout=VERIFY_SECONDS)
             except subprocess.TimeoutExpired:
                 raise Refused([f"Ekklesia's pinned verifier gave no answer in {VERIFY_SECONDS} s, so the release "
                                f"authorization of v{version} is not verified."]) from None
@@ -1230,6 +1238,10 @@ def read_kept_copy(env: Environment, version: str) -> tuple[str, dict[str, bytes
     commit = git(env, "rev-parse", "FETCH_HEAD")
     if commit != at:
         raise Refused([f"What was fetched of {ref} is not the commit the server lists for it."])
+    # This tool keeps one parentless commit: anything with history is not a copy it kept.
+    if git(env, "rev-list", "--parents", "-n", "1", commit).split() != [commit]:
+        raise Refused([f"{ref} is not one parentless commit, so it is not a copy this tool kept. "
+                       f"It is never changed. {ONE_AUTHORIZATION}"])
     files: dict[str, bytes] = {}
     for entry in git_bytes(env, "ls-tree", "-z", commit).decode().split("\0"):
         if not entry:
@@ -1414,50 +1426,148 @@ def handed_on_bundle(out_authorized: Path, ekklesia: Ekklesia) -> bytes:
     return path.read_bytes()
 
 
-def kept_copy_rule_problems(env: Environment, version: str) -> list[str]:
-    """Whether the version's kept copy is protected as ADR 0016 decision 5 requires: a rule stops anyone
-    without bypass creating it, and rules that this credential, the release App's own, cannot bypass
-    stop it being updated or deleted. That only the App can create it is proved by creating it."""
-    ref = authorization_ref(version)
+def branch_rules(env: Environment, ref: str) -> list[dict]:
+    """The rules GitHub applies to a branch, each naming its ruleset."""
+    rules = github.api(env.github, "GET", f"/rules/branches/{ref.removeprefix('refs/heads/')}") or []
+    return [rule for rule in rules if isinstance(rule, dict)] if isinstance(rules, list) else []
+
+
+def verify_rulesets(env: Environment, app_id: int | None) -> tuple[list[dict], list[str]]:
+    """`release.py rulesets`, run by a repository administrator, the only credential GitHub shows who may
+    bypass a ruleset (the release App's sees only whether it may itself). Reads the rulesets that
+    protect `release-authorization/v*` and returns the record `finalize` trusts: each ruleset whose
+    creation rule only the release App bypasses, or whose update and deletion rules nobody bypasses, with
+    the time GitHub last changed it. Problems instead when they do not protect the kept copy as ADR 0016
+    decision 5 needs."""
+    if app_id is None:
+        return [], ["RELEASE_APP_ID must be the release App's numeric ID."]
+    ref = authorization_ref("*")
     try:
-        rules = github.api(env.github, "GET", f"/rules/branches/{ref.removeprefix('refs/heads/')}") or []
+        rules = branch_rules(env, authorization_ref("0.0.0"))
+    except github.ServerError:
+        return [], [f"The rules that protect {ref} could not be read."]
+    record: list[dict] = []
+    problems: list[str] = []
+    kinds = {kind for kind, _ in KEPT_COPY_RULES}
+    for ruleset_id in dict.fromkeys(rule.get("ruleset_id") for rule in rules):
+        restricts = {rule.get("type") for rule in rules if rule.get("ruleset_id") == ruleset_id} & kinds
+        if type(ruleset_id) is not int or not restricts:
+            continue
+        try:
+            ruleset = github.api(env.github, "GET", f"/rulesets/{ruleset_id}")
+        except github.ServerError:
+            ruleset = None
+        if not isinstance(ruleset, dict):
+            problems.append(f"Ruleset {ruleset_id}, which protects {ref}, could not be read.")
+            continue
+        named = f'Ruleset "{ruleset.get("name")}"'
+        bypass = ruleset.get("bypass_actors")
+        if not isinstance(bypass, list):
+            problems.append(f"This credential is not shown who may bypass {named}: run this with a repository "
+                            "administrator's.")
+            continue
+        if not isinstance(ruleset.get("updated_at"), str) or not ruleset["updated_at"]:
+            problems.append(f"GitHub does not say when {named} was last changed.")
+            continue
+        only_app = len(bypass) == 1 and isinstance(bypass[0], dict) and bypass[0].get("actor_type") == "Integration" \
+            and bypass[0].get("actor_id") == app_id
+        holds = sorted(kind for kind in restricts if (only_app if kind == "creation" else not bypass))
+        if holds:
+            record.append({"id": ruleset_id, "updatedAt": ruleset["updated_at"], "holds": holds})
+    held = {kind for entry in record for kind in entry["holds"]}
+    if "creation" not in held:
+        problems.append(f"No ruleset stops anyone but the release App creating {ref}: one restricting creation, "
+                        "with the release App as its only bypass actor, is needed.")
+    for kind, what in KEPT_COPY_RULES[1:]:
+        if kind not in held:
+            problems.append(f"No ruleset that nobody may bypass stops anyone {what} {ref}.")
+    return record, problems
+
+
+def verified_rulesets() -> dict[int, dict] | None:
+    """The record `release.py rulesets` printed, as the release environment holds it, or None."""
+    raw = os.environ.get("RELEASE_AUTHORIZATION_RULESETS", "").strip()
+    try:
+        listed = json.loads(raw) if raw else None
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(listed, list) or not listed:
+        return None
+    kinds = {kind for kind, _ in KEPT_COPY_RULES}
+    record: dict[int, dict] = {}
+    for entry in listed:
+        if not isinstance(entry, dict) or type(entry.get("id")) is not int or not isinstance(entry.get("updatedAt"), str) \
+                or not isinstance(entry.get("holds"), list) or not set(entry["holds"]) <= kinds:
+            return None
+        record[entry["id"]] = entry
+    return record
+
+
+def kept_copy_rule_problems(env: Environment, version: str) -> list[str]:
+    """Whether the version's kept copy is protected as ADR 0016 decision 5 requires, before anything is
+    kept or published: rules a repository administrator verified stop anyone but the release App
+    creating it and stop anyone updating or deleting it, and each is unchanged since. Only an
+    administrator is shown who may bypass a ruleset, so the release trusts what the administrator
+    verified as long as GitHub says the ruleset has not changed since; the release App's own
+    credential is shown that it cannot bypass the update and deletion rules."""
+    ref = authorization_ref(version)
+    record = verified_rulesets()
+    if record is None:
+        return [f"No repository administrator has verified the rulesets that protect {ref}. {VERIFY_RULESETS}"]
+    try:
+        rules = branch_rules(env, ref)
     except github.ServerError:
         return [f"The rules that protect {ref} could not be read."]
-    rules = [rule for rule in rules if isinstance(rule, dict)] if isinstance(rules, list) else []
-    problems = []
-    if not any(rule.get("type") == "creation" for rule in rules):
-        problems.append(f"No rule stops anyone but the release App creating {ref}.")
-    for kind, what in (("update", "moving"), ("deletion", "deleting")):
-        holds = False
-        for rule in rules:
-            if rule.get("type") != kind or not isinstance(rule.get("ruleset_id"), int):
-                continue
+    views: dict[int, object] = {}
+    changed: list[str] = []
+    held: set[str] = set()
+    for rule in rules:
+        kind, ruleset_id = rule.get("type"), rule.get("ruleset_id")
+        entry = record.get(ruleset_id) if type(ruleset_id) is int else None
+        if entry is None or kind not in entry["holds"]:
+            continue
+        if ruleset_id not in views:
             try:
-                ruleset = github.api(env.github, "GET", f"/rulesets/{rule['ruleset_id']}")
+                views[ruleset_id] = github.api(env.github, "GET", f"/rulesets/{ruleset_id}")
             except github.ServerError:
-                ruleset = None
-            if isinstance(ruleset, dict) and ruleset.get("current_user_can_bypass") == "never":
-                holds = True
-        if not holds:
-            problems.append(f"No rule that the release App cannot bypass stops anyone {what} {ref} (ADR 0016 decision 5).")
-    return problems
+                views[ruleset_id] = None
+        ruleset = views[ruleset_id]
+        if not isinstance(ruleset, dict):
+            continue
+        if ruleset.get("updated_at") != entry["updatedAt"]:
+            named = f'Ruleset "{ruleset.get("name")}" changed after a repository administrator verified it.'
+            if named not in changed:
+                changed.append(named)
+            continue
+        if kind != "creation" and ruleset.get("current_user_can_bypass") != "never":
+            continue
+        held.add(kind)
+    problems = list(changed)
+    if "creation" not in held:
+        problems.append(f"No verified ruleset stops anyone but the release App creating {ref} (ADR 0016 decision 5).")
+    for kind, what in KEPT_COPY_RULES[1:]:
+        if kind not in held:
+            problems.append(f"No verified ruleset that nobody may bypass stops anyone {what} {ref} (ADR 0016 decision 5).")
+    return [*problems, VERIFY_RULESETS] if problems else []
 
 
 def keep_authorization(env: Environment, ekklesia: Ekklesia, state: dict, files: dict[str, bytes], bundle: bytes) -> str:
     """`finalize`, before anything is published: the bundle and every file it covers, in one parentless
     commit on `release-authorization/v<version>`, which only the release App creates and nobody updates
-    or deletes. A copy already kept must hold exactly these files; it is never changed."""
+    or deletes. Its protection is checked first, whether the copy is kept now or was kept before, so
+    nothing is published from a copy that is no longer protected. A copy already kept must hold exactly
+    these files; it is never changed."""
     version = state["version"]
     ref = authorization_ref(version)
+    problems = kept_copy_rule_problems(env, version)
+    if problems:
+        raise Refused([*problems, "Nothing was kept or published."])
     kept = read_kept_copy(env, version)
     if kept is not None:
         problems = kept_copy_problems(ekklesia, version, kept, files, bundle)
         if problems:
             raise Refused(problems)
         return kept[0]
-    problems = kept_copy_rule_problems(env, version)
-    if problems:
-        raise Refused(problems)
     with tempfile.TemporaryDirectory() as scratch:
         entries = []
         for name, data in sorted(kept_files(ekklesia, files, bundle).items()):
@@ -1636,7 +1746,7 @@ def write_outputs(values: dict[str, str]) -> None:
                 handle.write(f"{key}={value}\n")
 
 
-COMMANDS = {"actors", "plan", "commit", "check", "seal", "record", "verify", "authorization", "finalize"}
+COMMANDS = {"actors", "plan", "commit", "check", "seal", "record", "verify", "authorization", "finalize", "rulesets"}
 AUTHORIZATION_USAGE = ("usage: release.py authorization find --bundle FILE --predicate FILE --subjects FILE --files DIR"
                        " | authorization verify --bundle FILE --files DIR")
 
@@ -1659,7 +1769,7 @@ def options(argv: list[str], required: tuple[str, ...]) -> dict[str, Path]:
 def main(argv: list[str]) -> int:
     try:
         if not argv or argv[0] not in COMMANDS:
-            raise Refused(["usage: release.py <actors|plan|commit|check|seal ASSETS|record|verify|authorization find|authorization verify|finalize> (inputs come from the environment)"])
+            raise Refused(["usage: release.py <actors|plan|commit|check|seal ASSETS|record|verify|authorization find|authorization verify|finalize|rulesets> (inputs come from the environment)"])
         command = argv[0]
         if command == "actors":
             # Before any credential is used: a writer who re-runs a maintainer's run is refused here.
@@ -1729,6 +1839,16 @@ def main(argv: list[str]) -> int:
             write_outputs({"authorization_sha256": digest})
         elif command == "authorization":
             raise Refused([AUTHORIZATION_USAGE])
+        elif command == "rulesets":
+            # A repository administrator's step, never the workflow's: only the value goes to stdout.
+            verified, problems = verify_rulesets(env, app_id_from_process())
+            if problems:
+                raise Refused(problems)
+            for entry in verified:
+                print(f"Ruleset {entry['id']} stops {', '.join(entry['holds'])} as ADR 0016 decision 5 needs "
+                      f"(last changed {entry['updatedAt']}).", file=sys.stderr)
+            print(f"Set the release environment's variable {VERIFIED_RULESETS_SETTING} to the line below.", file=sys.stderr)
+            print(json.dumps(verified, separators=(",", ":")))
         else:
             report = finalize(env, out, Actors.from_process(), Settle.from_process(12, 5000), sealed, authorized)
             (out / "release-report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

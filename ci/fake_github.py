@@ -9,10 +9,12 @@ It serves, each on its own loopback origin, as GitHub does:
   web        Git over smart HTTP (`git http-backend`) and release downloads, which redirect.
   downloads  where downloads end, as GitHub's storage, which refuses a credential.
 
-Tokens name who calls: the release App, a read-only job token, or someone with Write. Drafts are
-listed only to a credential that can write. The repository's rulesets are enforced on every push by a
-`pre-receive` hook, with the release App as their only bypass actor where a ruleset names it, and are
-read back through the API as the release's pre-flight reads them. Publishing makes a release immutable
+Tokens name who calls: the release App, a read-only job token, someone with Write, or a repository
+administrator. Drafts are listed only to a credential that can write. The repository's rulesets are
+enforced on every push by a `pre-receive` hook, with the release App as their only bypass actor where a
+ruleset names it, and are read back through the API as the release's pre-flight reads them; as on
+GitHub, only an administrator is shown who may bypass a ruleset, and every change to a ruleset moves
+the time GitHub says it was last updated. Publishing makes a release immutable
 when the repository has immutable releases.
 """
 
@@ -38,7 +40,8 @@ APP_ID = 424242
 APP_TOKEN = "test-app-token-not-a-secret"
 READ_TOKEN = "test-read-token-not-a-secret"
 WRITE_TOKEN = "test-write-token-not-a-secret"
-IDENTITIES = {APP_TOKEN: "app", READ_TOKEN: "reader", WRITE_TOKEN: "writer"}
+ADMIN_TOKEN = "test-admin-token-not-a-secret"
+IDENTITIES = {APP_TOKEN: "app", READ_TOKEN: "reader", WRITE_TOKEN: "writer", ADMIN_TOKEN: "admin"}
 WRITERS = frozenset({"app", "writer"})
 ZERO = "0" * 40
 
@@ -89,7 +92,8 @@ def default_rulesets() -> list[dict]:
     def ruleset(identifier: int, name: str, target: str, include: str, rules: list[str], bypass: list) -> dict:
         return {"id": identifier, "name": name, "target": target, "enforcement": "active",
                 "source_type": "Repository", "conditions": {"ref_name": {"include": [include], "exclude": []}},
-                "rules": [{"type": rule} for rule in rules], "bypass_actors": bypass}
+                "rules": [{"type": rule} for rule in rules], "bypass_actors": bypass,
+                "created_at": "2026-01-01T00:00:00.000Z", "updated_at": "2026-01-01T00:00:00.000Z"}
 
     return [
         ruleset(1, "main", "branch", "~DEFAULT_BRANCH", ["deletion", "non_fast_forward", "update"], []),
@@ -211,6 +215,15 @@ class FakeGitHub:
                                         "conclusion": conclusion if status == "completed" else None,
                                         "app": {"id": app}, "check_suite": {"id": suite}})
 
+    def change_ruleset(self, identifier: int, **fields: object) -> dict:
+        """A change an administrator makes to a ruleset: GitHub then says it was updated later."""
+        with self.lock:
+            ruleset = next(ruleset for ruleset in self.rulesets if ruleset["id"] == identifier)
+            ruleset.update(fields)
+            later = self.new_id()  # increases: each change is later than the one before
+            ruleset["updated_at"] = f"2026-02-01T{later // 3600 % 24:02d}:{later // 60 % 60:02d}:{later % 60:02d}.000Z"
+            return ruleset
+
     def attest(self, bundle: dict, digests: list[str]) -> None:
         """What `actions/attest` does: stores the bundle under the SHA-256 of each of its subjects."""
         with self.lock:
@@ -314,7 +327,7 @@ class FakeGitHub:
                 if ruleset is None:
                     return 404, {}, {"message": "Not Found"}
                 # The bypass list is shown only to administrators; the caller learns whether it may bypass.
-                view = {key: value for key, value in ruleset.items() if key != "bypass_actors"}
+                view = {key: value for key, value in ruleset.items() if key != "bypass_actors" or identity == "admin"}
                 if identity is not None:
                     bypasses = identity == "app" and any(actor["actor_type"] == "Integration" and actor["actor_id"] == APP_ID
                                                          for actor in ruleset["bypass_actors"])

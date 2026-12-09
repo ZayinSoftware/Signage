@@ -160,6 +160,8 @@ finalize_verifier="$(step_line "$finalize_job" "release-authorization.mjs acquir
 finalize_mint="$(step_line "$finalize_job" "create-github-app-token")"
 check 'grep -q "name: release-authorized" <<<"$finalize_job" && grep -qF "AUTHORIZATION_SHA256: \${{ needs.authorize.outputs.authorization_sha256 }}" <<<"$finalize_job" && grep -qF "AUTHORIZED_MANIFEST_SHA256: \${{ needs.authorize.outputs.authorized_manifest_sha256 }}" <<<"$finalize_job" && grep -qF "RELEASE_VERIFIER_ARCHIVE: \${{ runner.temp }}/verifier.tar.gz" <<<"$finalize_job" && [[ -n "$finalize_verifier" && -n "$finalize_mint" ]] && ((finalize_verifier < finalize_mint))' \
   "finalize takes the authorization only at the digests authorize reported, and fetches the verifier before it holds the App token"
+check '[[ "$(grep -c "SIGNAGE_RELEASE_AUTHORIZATION_RULESETS" <<<"$finalize_job")" -eq 1 ]] && grep -qF "RELEASE_AUTHORIZATION_RULESETS: \${{ vars.SIGNAGE_RELEASE_AUTHORIZATION_RULESETS }}" <<<"$finalize_job" && [[ "$(grep -c "SIGNAGE_RELEASE_AUTHORIZATION_RULESETS" "$release_workflow")" -eq 2 ]]' \
+  "finalize, and only finalize, reads the rulesets an administrator verified for the kept authorization"
 record="$(step_line "$record_job" "ci/release.py record")"
 finalize="$(step_line "$finalize_job" "ci/release.py finalize")"
 check '[[ -n "$record" && -n "$finalize" ]] && ! grep -Eq "git push|git tag|release-assets.py publish" "$release_workflow"' \

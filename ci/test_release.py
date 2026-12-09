@@ -37,10 +37,10 @@ ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 import release_github  # noqa: E402
 import release_version as versions  # noqa: E402
-from fake_github import APP_ID, APP_TOKEN, READ_TOKEN, WRITE_TOKEN, FakeGitHub  # noqa: E402
+from fake_github import ADMIN_TOKEN, APP_ID, APP_TOKEN, READ_TOKEN, WRITE_TOKEN, FakeGitHub  # noqa: E402
 
 RELEASE = HERE / "release.py"
-TOKENS = (APP_TOKEN, READ_TOKEN, WRITE_TOKEN)
+TOKENS = (APP_TOKEN, READ_TOKEN, WRITE_TOKEN, ADMIN_TOKEN)
 MAINTAINER = "jpeet1218"
 CONTEXTS = ("lint", "typecheck", "test", "build", "package", "integration")
 SEEDED = (*versions.VERSION_FILES, ".github/release-maintainers.txt")
@@ -162,7 +162,9 @@ def tearDownModule() -> None:  # noqa: N802
 
 
 def run(*args: str, cwd: Path, env: dict[str, str] | None = None, check: bool = True) -> subprocess.CompletedProcess:
-    result = subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True)
+    # Never the test runner's own input: a tool that reads it (Ekklesia's bridge reads its request from
+    # it) would otherwise wait for as long as the runner's input stays open.
+    result = subprocess.run(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
     if check and result.returncode != 0:
         raise AssertionError(f"{args} failed:\n{result.stdout}\n{result.stderr}")
     return result
@@ -194,6 +196,9 @@ class Fixture:
         self.directory = directory
         self.fake = fake
         self.origin = fake.bare
+        # What a repository administrator verified of the kept copy's rulesets, as the release
+        # environment holds it (`release.py rulesets`).
+        self.verified_rulesets = ""
         self.seed = directory / "seed"
         run("git", "init", "--quiet", "--initial-branch=main", str(self.seed), cwd=directory)
         for path in SEEDED:
@@ -281,6 +286,7 @@ class Fixture:
             "RELEASE_DRY_RUN": "false",
             "RELEASE_SETTLE_ATTEMPTS": "2",
             "RELEASE_SETTLE_INTERVAL_MS": "0",
+            "RELEASE_AUTHORIZATION_RULESETS": self.verified_rulesets,
         }
         values.update(overrides)
         return values
@@ -331,6 +337,14 @@ class ReleaseTest(unittest.TestCase):
         self.sealed: dict[Path, str] = {}
         # What `authorize` handed to each `finalize` checkout: the bundle's and the manifest's SHA-256.
         self.authorized: dict[Path, dict[str, str]] = {}
+        # A repository administrator verified the rulesets that protect the kept copy before the first
+        # release, with their own credential: that is not one of the release's requests.
+        self.fixture.verified_rulesets = self.verify_rulesets().stdout.strip()
+        self.fake.requests.clear()
+
+    def verify_rulesets(self, token: str = ADMIN_TOKEN, ok: bool = True) -> subprocess.CompletedProcess:
+        """`release.py rulesets`, as a repository administrator runs it before a release."""
+        return self.phase(self.fixture.seed, "rulesets", ok=ok, RELEASE_TOKEN=token)
 
     # The workflow, phase by phase. `prepare` runs in one checkout; `record` and `finalize` in a fresh
     # one, receiving only the artifact directory, as the jobs do.
@@ -1310,20 +1324,7 @@ class ReleaseTest(unittest.TestCase):
     def test_a_rerun_after_the_authorization_was_kept_publishes_the_kept_one(self) -> None:
         # `finalize` kept the authorization, then failed to publish: the rerun takes the kept copy,
         # signs nothing, leaves the kept copy as it is, and publishes.
-        def refuse_publication(server: str, method: str, path: str):
-            if server == "api" and method == "PATCH" and "/releases/" in path:
-                return 500, {}, b"unavailable"
-            return None
-
-        prepared, _ = self.prepare("0.3.0")
-        publish = self.publish(prepared, finalize=False)
-        self.verify(prepared, publish)
-        self.authorize(prepared, publish)
-        self.fake.intercept = refuse_publication
-        self.phase(publish, "finalize", ok=False)
-        self.fake.intercept = None
-        kept = self.fixture.refs()[AUTHORIZATION_REF]
-        self.assertTrue(self.release_for("v0.3.0")["draft"])
+        prepared, _, kept = self.kept_then_refused_publication()
         self.publish(prepared)
         self.assertEqual(self.stored(), 1)
         self.assertIn("found in the kept copy", "\n".join(self.outputs))
@@ -1410,10 +1411,140 @@ class ReleaseTest(unittest.TestCase):
         self.verify(prepared, publish)
         self.authorize(prepared, publish)
         refused = self.phase(publish, "finalize", ok=False)
-        self.assertIn("No rule stops anyone but the release App creating refs/heads/release-authorization/v0.3.0", refused.stderr)
-        self.assertIn("No rule that the release App cannot bypass stops anyone", refused.stderr)
+        self.assertIn("No verified ruleset stops anyone but the release App creating refs/heads/release-authorization/v0.3.0", refused.stderr)
+        self.assertIn("No verified ruleset that nobody may bypass stops anyone moving", refused.stderr)
+        self.assertIn("No verified ruleset that nobody may bypass stops anyone deleting", refused.stderr)
+        self.assertIn("Nothing was kept or published.", refused.stderr)
         self.assertNotIn(AUTHORIZATION_REF, self.fixture.refs())
         self.assertTrue(self.release_for("v0.3.0")["draft"])
+
+    def kept_then_refused_publication(self) -> tuple[Path, Path, str]:
+        """A run whose `finalize` kept the authorization, then could not publish: the release is still a
+        draft, and the kept copy is the one this run's `finalize` made."""
+        def refuse_publication(server: str, method: str, path: str):
+            if server == "api" and method == "PATCH" and "/releases/" in path:
+                return 500, {}, b"unavailable"
+            return None
+
+        prepared, _ = self.prepare("0.3.0")
+        publish = self.publish(prepared, finalize=False)
+        self.verify(prepared, publish)
+        self.authorize(prepared, publish)
+        self.fake.intercept = refuse_publication
+        self.phase(publish, "finalize", ok=False)
+        self.fake.intercept = None
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
+        return prepared, publish, self.fixture.refs()[AUTHORIZATION_REF]
+
+    def test_a_retry_publishes_nothing_once_the_kept_copy_is_no_longer_protected(self) -> None:
+        # The copy is kept and the release is a draft; then its protection goes. A retry of `finalize`
+        # finds the copy it kept, byte for byte, and still publishes nothing.
+        _, publish, kept = self.kept_then_refused_publication()
+        unprotected = {
+            "its rulesets removed": lambda: setattr(self.fake, "rulesets", [
+                ruleset for ruleset in self.fake.rulesets
+                if "refs/heads/release-authorization/v*" not in ruleset["conditions"]["ref_name"]["include"]]),
+            "its rules made bypassable": lambda: self.fake.change_ruleset(
+                7, bypass_actors=[{"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}]),
+        }
+        rulesets = json.loads(json.dumps(self.fake.rulesets))
+        for case, remove in unprotected.items():
+            with self.subTest(case=case):
+                remove()
+                refused = self.phase(publish, "finalize", ok=False)
+                self.assertIn("refs/heads/release-authorization/v0.3.0", refused.stderr)
+                self.assertIn("Nothing was kept or published.", refused.stderr)
+                self.assertTrue(self.release_for("v0.3.0")["draft"])
+                self.assertEqual(self.fixture.refs()[AUTHORIZATION_REF], kept)
+                self.fake.rulesets = json.loads(json.dumps(rulesets))
+        # With the protection a maintainer verified back as it was, the same retry publishes.
+        self.phase(publish, "finalize")
+        self.assertFalse(self.release_for("v0.3.0")["draft"])
+        self.assertEqual(self.fixture.refs()[AUTHORIZATION_REF], kept)
+
+    def test_a_kept_copy_with_history_is_never_trusted(self) -> None:
+        # Exactly the files and bundle this run would keep, in an ordinary commit with a parent, where
+        # the kept copy goes: it is not a copy this tool kept, so nothing is published or signed from it.
+        prepared, publish, kept = self.kept_then_refused_publication()
+        seed = self.fixture.seed
+        git(seed, "fetch", "--quiet", str(self.fixture.origin), AUTHORIZATION_REF)
+        tree = git(seed, "rev-parse", "FETCH_HEAD^{tree}")
+        parented = git(seed, "commit-tree", tree, "-p", self.fixture.main(), "-m", "the same files, with history")
+        git(seed, "push", "--quiet", "--force", str(self.fixture.origin), f"{parented}:{AUTHORIZATION_REF}")
+        self.assertEqual(git(self.fixture.origin, "rev-parse", f"{AUTHORIZATION_REF}^{{tree}}"), tree)
+        refused = self.phase(publish, "finalize", ok=False)
+        self.assertIn("refs/heads/release-authorization/v0.3.0 is not one parentless commit", refused.stderr)
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
+        self.assertEqual(self.fixture.refs()[AUTHORIZATION_REF], parented)
+        refused = self.authorize(prepared, publish, ok=False)
+        self.assertIn("is not one parentless commit", refused.stderr)
+        self.assertEqual(self.stored(), 1)
+        self.assertNotEqual(parented, kept)
+
+    def test_a_creation_rule_anyone_else_may_bypass_is_never_trusted(self) -> None:
+        # Another actor added to the creation rule's bypass list: GitHub shows the release App only that
+        # it may still bypass it, and says the ruleset changed. Nothing is kept or published, and the
+        # administrator's check names what is wrong.
+        others = [{"actor_id": APP_ID, "actor_type": "Integration", "bypass_mode": "always"},
+                  {"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}]
+        self.fake.change_ruleset(6, bypass_actors=others)
+        prepared, _ = self.prepare("0.3.0")
+        publish = self.publish(prepared, finalize=False)
+        self.verify(prepared, publish)
+        self.authorize(prepared, publish)
+        refused = self.phase(publish, "finalize", ok=False)
+        self.assertIn('Ruleset "Release authorizations: created by the release App" changed after a repository '
+                      "administrator verified it.", refused.stderr)
+        self.assertIn("No verified ruleset stops anyone but the release App creating", refused.stderr)
+        self.assertNotIn(AUTHORIZATION_REF, self.fixture.refs())
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
+        checked = self.verify_rulesets(ok=False)
+        self.assertIn("No ruleset stops anyone but the release App creating refs/heads/release-authorization/v*",
+                      checked.stderr)
+        self.assertEqual(checked.stdout, "")
+
+    def test_only_an_administrator_verifies_the_rulesets_and_finalize_needs_them(self) -> None:
+        record = json.loads(self.fixture.verified_rulesets)
+        self.assertEqual(record, [{"id": 6, "updatedAt": "2026-01-01T00:00:00.000Z", "holds": ["creation"]},
+                                  {"id": 7, "updatedAt": "2026-01-01T00:00:00.000Z", "holds": ["deletion", "update"]}])
+        # A credential GitHub does not show who may bypass a ruleset verifies nothing.
+        for token in (APP_TOKEN, READ_TOKEN):
+            with self.subTest(token=token):
+                checked = self.verify_rulesets(token, ok=False)
+                self.assertIn("This credential is not shown who may bypass", checked.stderr)
+                self.assertEqual(checked.stdout, "")
+        # Rules anyone may move or delete the kept copy past are never verified.
+        self.fake.change_ruleset(7, bypass_actors=[{"actor_id": APP_ID, "actor_type": "Integration", "bypass_mode": "always"}])
+        checked = self.verify_rulesets(ok=False)
+        self.assertIn("No ruleset that nobody may bypass stops anyone moving refs/heads/release-authorization/v*", checked.stderr)
+        self.fake.change_ruleset(7, bypass_actors=[])
+        self.assertIn('"holds":["deletion","update"]', self.verify_rulesets().stdout)
+
+        prepared, _ = self.prepare("0.3.0")
+        publish = self.publish(prepared, finalize=False)
+        self.verify(prepared, publish)
+        self.authorize(prepared, publish)
+        unverified = {
+            "no record": "",
+            "not a record": "verified",
+            "a record of no rulesets": "[]",
+            "a record of other kinds": '[{"id":6,"updatedAt":"2026-01-01T00:00:00.000Z","holds":["required_signatures"]}]',
+        }
+        for case, value in unverified.items():
+            with self.subTest(case=case):
+                refused = self.phase(publish, "finalize", ok=False, RELEASE_AUTHORIZATION_RULESETS=value)
+                self.assertIn("No repository administrator has verified the rulesets that protect "
+                              "refs/heads/release-authorization/v0.3.0", refused.stderr)
+                self.assertIn("SIGNAGE_RELEASE_AUTHORIZATION_RULESETS", refused.stderr)
+        # Ruleset 7 changed after the record the fixture took: verified again, the release publishes.
+        refused = self.phase(publish, "finalize", ok=False)
+        self.assertIn('Ruleset "Release authorizations never change" changed after a repository administrator verified it.',
+                      refused.stderr)
+        self.assertNotIn(AUTHORIZATION_REF, self.fixture.refs())
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
+        self.fixture.verified_rulesets = self.verify_rulesets().stdout.strip()
+        self.phase(publish, "finalize")
+        self.assertFalse(self.release_for("v0.3.0")["draft"])
 
     def test_a_kept_copy_of_other_files_is_never_changed(self) -> None:
         prepared, _ = self.prepare("0.3.0")

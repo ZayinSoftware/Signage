@@ -130,7 +130,14 @@ release manifest or other files stops the run, and nothing is signed.
 `finalize` keeps the authorization and every file it signed, before it publishes anything, as a commit
 of its own with no parent on `release-authorization/v<version>`. Rulesets let only the release App create
 it, and nobody, the App included, move or delete it, so it is beyond the reach of anyone with Write. A
-kept copy is never changed: `finalize` compares an existing one with what it publishes.
+kept copy is never changed: `finalize` compares an existing one with what it publishes, and refuses one
+that is not a single parentless commit of exactly these files.
+
+Before it keeps or publishes anything, whether the copy is new or was kept by an earlier attempt,
+`finalize` checks those rulesets. Only a repository administrator is shown who may bypass a ruleset, so
+an administrator verifies them ([Verifying the rulesets](#verifying-the-rulesets)), and `finalize` trusts
+that verification only while GitHub says none of them has changed since. The App's own token also shows
+that it cannot bypass the rules that stop the copy moving or being deleted.
 
 So once a run's `authorize` has signed, **finish that run by re-running its failed jobs**: the rerun
 keeps the run's own inputs, commit, and run number, and hands on what it signed. A new run of an
@@ -186,7 +193,8 @@ reads what exists and finishes the release. The run's log says where it stopped.
 | **Authorize**: "This run is at ..., not v<version>'s base" | a draft, nothing signed | `main` moved on after the release was recorded. Re-run the failed jobs of the run that recorded it: it runs at the base |
 | **Authorize**: "already authorized ... for another release manifest", "with other files", or "kept for another run's release manifest" | an authorization signed by another run | Re-run the failed jobs of the run that signed it ([One authorization per version](#one-authorization-per-version)). Never sign again |
 | **Authorize**: signing or verifying (network, Sigstore) | a draft; perhaps an authorization in GitHub's store | Re-run this run's failed jobs: it hands on what this run signed |
-| **Finalize**: "No rule stops anyone but the release App creating", or "No rule that the release App cannot bypass stops anyone" | an authorized draft, nothing kept | Add the `release-authorization/v*` rulesets ([Settings the release needs](#settings-the-release-needs)), then re-run this run's failed jobs |
+| **Finalize**: "No repository administrator has verified the rulesets", "changed after a repository administrator verified it", "No verified ruleset stops anyone but the release App creating", or "No verified ruleset that nobody may bypass stops anyone" | an authorized draft; perhaps its kept copy; nothing published | Add or correct the `release-authorization/v*` rulesets ([Settings the release needs](#settings-the-release-needs)), [verify them](#verifying-the-rulesets), then re-run this run's failed jobs |
+| **Authorize** or **Finalize**: "is not one parentless commit", or "holds something other than plain files" | a `release-authorization/v<version>` this tool did not keep | Nothing is signed or published from it, and it is never changed. Tell the maintainer: someone who may bypass the rulesets made it |
 | **Finalize**: "is not the release authorization `authorize` verified and handed on" | an authorized draft | Re-run this run's failed jobs, `authorize` included |
 | **Finalize**: "is not immutable" | a published release | Turn on immutable releases ([Settings the release needs](#settings-the-release-needs)). The published release cannot be made immutable afterwards: tell the maintainer, who decides whether to release the next version |
 | **Record**, or the run was cancelled or the runner died before `authorize` signed | perhaps the branch, the tag, a draft | Run again |
@@ -235,12 +243,36 @@ The maintainer makes these before the first release; nothing in the workflow con
 | Environment `release` | holds the key; `record`, `authorize` and `finalize` run in it | **Deployment branches**: `main` only; **Required reviewers**: the maintainer |
 | Rulesets for `refs/heads/release/v*` and `refs/tags/v*` | only the App creates them, and nobody moves or deletes them | one ruleset restricting creation, with the App as its only bypass actor; another restricting updates and deletions, with no bypass |
 | Rulesets for `refs/heads/release-authorization/v*` | the kept authorization: only the App creates it, and nobody moves or deletes it | one ruleset restricting creation, with the App as its only bypass actor; another restricting updates, deletions and force pushes, with no bypass. `finalize` refuses to keep or publish anything without them |
+| Variable `SIGNAGE_RELEASE_AUTHORIZATION_RULESETS` | those rulesets, as an administrator verified them | a variable of the `release` environment, set to what `release.py rulesets` prints ([Verifying the rulesets](#verifying-the-rulesets)), and set again after any change to them |
 | Immutable releases | a published release's files and tag can never change | **Settings → General → Releases**: enable release immutability |
 | The Actions job token | reading in `prepare`; signing in `authorize` | `contents: read`, `checks: read`, `actions: read` in `prepare`, and `contents: read`, `id-token: write`, `attestations: write` in `authorize` only, which the workflow sets |
 
 No credential pushes to `main`, and `main`'s protection is untouched. A ruleset that would stop the App
 is found by `plan` as far as its read-only token can see, and always by `record` before anything is
 written.
+
+### Verifying the rulesets
+
+GitHub shows who may bypass a ruleset only to someone who may edit it, so neither the App nor the job
+token can see whether anyone else may create, move or delete a kept authorization. A repository
+administrator checks the `release-authorization/v*` rulesets with their own credential, and the release
+keeps that check as the `release` environment's variable. From a clone of this repository, signed in to
+`gh` as an administrator:
+
+```bash
+GITHUB_SERVER_URL=https://github.com GITHUB_REPOSITORY=ZayinSoftware/Signage \
+RELEASE_APP_ID=<the App's numeric ID> RELEASE_TOKEN="$(gh auth token)" \
+python3 ci/release.py rulesets
+```
+
+It refuses, and prints no value, unless a ruleset restricts creating `release-authorization/v*` with the
+release App as its only bypass actor, and rulesets with no bypass at all restrict updating and deleting
+it. Otherwise it prints one line: each such ruleset, what it was checked for, and when GitHub last
+changed it. Set that line as the variable, for example with
+`gh variable set SIGNAGE_RELEASE_AUTHORIZATION_RULESETS --env release --body '<the line>'`.
+
+`finalize` compares each ruleset's last change with the line. Any change to one of them, its bypass
+list included, makes `finalize` refuse until an administrator verifies them again and sets the new line.
 
 ## Testing the automation
 
@@ -258,8 +290,8 @@ failed builds, and interrupted releases. The release authorization is signed and
 Ekklesia's own code, taken from the Core commit `ci/platform-main.env` pins (releases take it only from
 `ci/platform.env`), Ekklesia's test Sigstore instance (`tests/test-sigstore.ts`), and the real pinned
 `gh` verifier given only that instance's root, as Ekklesia's own tests do: a version is signed once,
-reused by a rerun, kept on a parentless `release-authorization/v<version>` commit, and published, and
-every refusal on the way. `SIGNAGE_TEST_GH_ARCHIVE` may name an already acquired verifier archive. It
+reused by a rerun, kept on a parentless `release-authorization/v<version>` commit only while the
+rulesets an administrator verified protect it, and published, and every refusal on the way. `SIGNAGE_TEST_GH_ARCHIVE` may name an already acquired verifier archive. It
 also tests the GitHub client's own rules
 (`ci/release_github.py`): the credential goes only to the API and upload hosts, a write never follows a
 redirect, and a read follows one only to GitHub's download hosts. `ci/check-cleanup.sh` checks the
