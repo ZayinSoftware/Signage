@@ -644,6 +644,35 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn("files this release did not build: ['extra.txt']", refused.stderr)
         self.assertTrue(self.release_for("v0.3.0")["draft"])
 
+    def test_a_file_attached_while_the_run_uploads_is_never_published(self) -> None:
+        # Someone with Write attaches a file to the draft while the run is uploading: the inventory
+        # read before the uploads did not hold it, the one after them does, and nothing is published.
+        def attach_meanwhile(server: str, method: str, path: str) -> None:
+            if server == "uploads" and method == "POST":
+                draft = self.release_for("v0.3.0")
+                if "extra.txt" not in self.fake.asset_names(draft):
+                    self.fake.put_asset(draft, "extra.txt", b"attached meanwhile")
+            return None
+
+        prepared, _ = self.prepare("0.3.0")
+        self.fake.intercept = attach_meanwhile
+        refused = self.phase(self.handed_on(prepared), "record", ok=False)
+        self.assertIn("files this release did not build: ['extra.txt']", refused.stderr)
+        self.fake.intercept = None
+        draft = self.release_for("v0.3.0")
+        self.assertTrue(draft["draft"])
+
+        # The same in `finalize`, which uploads what the draft lacks just before it publishes.
+        self.fake.drop_asset(draft, "extra.txt")
+        self.publish(prepared, finalize=False)
+        self.fake.drop_asset(draft, self.fake.asset_names(draft)[0])
+        self.fake.intercept = attach_meanwhile
+        refused = self.phase(self.handed_on(prepared), "finalize", ok=False)
+        self.assertIn("files this release did not build: ['extra.txt']", refused.stderr)
+        self.fake.intercept = None
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
+        self.assertFalse(self.release_for("v0.3.0")["immutable"])
+
     def test_a_release_branch_that_is_not_a_release_commit_is_refused(self) -> None:
         # Someone else's commit on release/v0.3.0: its tree is not main plus the version edit.
         seed = self.fixture.seed
@@ -765,6 +794,28 @@ class ReleaseTest(unittest.TestCase):
             return {}
         cases["a manifest prepare did not seal"] = (rewritten, "is not the one `prepare` sealed")
 
+        def substituted(checkout: Path) -> dict[str, str]:
+            # The sealed bytes under another name, which the state names, and other bytes under the
+            # manifest's own name: the bytes checked must be the bytes read.
+            out = checkout / "build/release-prepared"
+            path = out / "assets" / RELEASE_MANIFEST
+            (out / "assets" / "sealed-copy.json").write_bytes(path.read_bytes())
+            manifest = json.loads(path.read_bytes())
+            path.write_bytes((json.dumps({**manifest, "workflowRun": "9999"}, indent=2, sort_keys=True) + "\n").encode())
+            state = json.loads((out / "release-state.json").read_text())
+            state["releaseManifest"]["name"] = "sealed-copy.json"
+            (out / "release-state.json").write_text(json.dumps(state))
+            return {}
+        cases["the sealed manifest under another name"] = (substituted, f"names another release manifest than {RELEASE_MANIFEST}")
+
+        def altered(checkout: Path) -> dict[str, str]:
+            # Other bytes under the manifest's name, the state unchanged.
+            path = checkout / "build/release-prepared/assets" / RELEASE_MANIFEST
+            manifest = json.loads(path.read_bytes())
+            path.write_bytes((json.dumps({**manifest, "workflowRun": "9999"}, indent=2, sort_keys=True) + "\n").encode())
+            return {}
+        cases["an altered manifest"] = (altered, f"{RELEASE_MANIFEST} in the artifact is not the file the gate sealed")
+
         def contradicted(checkout: Path) -> dict[str, str]:
             out = checkout / "build/release-prepared"
             state = json.loads((out / "release-state.json").read_text())
@@ -826,6 +877,39 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn(f"{name} on the release has other bytes than the artifact", refused.stderr)
         self.assertTrue(self.release_for("v0.3.0")["draft"])
 
+    def test_verify_refuses_a_file_github_lists_without_a_digest(self) -> None:
+        # GitHub's listed digest is the manifest's for every file (ADR 0017 decision 3): one GitHub
+        # lists no digest for is not proven by GitHub's record, however its bytes read back.
+        prepared, _ = self.prepare("0.3.0")
+        self.fake.undigested = {ASSET_NAMES[0]}
+        recorded = self.publish(prepared, finalize=False)
+        refused = self.verify(prepared, recorded, ok=False)
+        self.assertIn(f"GitHub lists no digest for {ASSET_NAMES[0]} on the draft", refused.stderr)
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
+
+    def test_a_file_attached_while_record_reads_the_draft_back_is_never_handed_on(self) -> None:
+        # The inventory is read again after the read-back: a file attached while `record` downloads the
+        # draft's files stops the run, and nothing is handed on to `verify`.
+        def attach_meanwhile(server: str, method: str, path: str) -> None:
+            if server == "api" and method == "GET" and "/releases/assets/" in path:
+                draft = self.release_for("v0.3.0")
+                if "extra.txt" not in self.fake.asset_names(draft):
+                    self.fake.put_asset(draft, "extra.txt", b"attached meanwhile")
+            return None
+
+        prepared, _ = self.prepare("0.3.0")
+        self.fake.intercept = attach_meanwhile
+        publish = self.handed_on(prepared)
+        refused = self.phase(publish, "record", ok=False)
+        self.fake.intercept = None
+        self.assertIn("The draft's files changed while they were read back", refused.stderr)
+        self.assertIn("extra.txt", refused.stderr)
+        self.assertFalse((publish / "build/release-recorded/release-recorded.json").exists())
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
+        # Run again, it is refused before anything is uploaded.
+        refused = self.phase(publish, "record", ok=False)
+        self.assertIn("files this release did not build: ['extra.txt']", refused.stderr)
+
     def test_verify_refuses_a_read_back_or_a_repository_that_disagrees(self) -> None:
         prepared, committed = self.prepare("0.3.0")
         recorded = self.publish(prepared, finalize=False)
@@ -844,6 +928,12 @@ class ReleaseTest(unittest.TestCase):
         def unlist(handed: dict) -> None:
             handed["files"] = handed["files"][1:]
 
+        def no_digest(handed: dict) -> None:
+            handed["files"][0]["listedDigest"] = None
+
+        def no_digest_key(handed: dict) -> None:
+            del handed["files"][0]["listedDigest"]
+
         cases = {
             "other bytes": (lambda c: (c / files / ASSET_NAMES[0]).write_bytes(b"other"), None,
                             "has other bytes than the release manifest names"),
@@ -854,6 +944,8 @@ class ReleaseTest(unittest.TestCase):
             "an extra file": (lambda c: (c / files / "extra.txt").write_bytes(b"x"), None,
                               "does not name: ['extra.txt']"),
             "another listed digest": (lambda c: edit_listing(c, set_digest), None, "GitHub lists another digest"),
+            "no listed digest": (lambda c: edit_listing(c, no_digest), None, "GitHub lists no digest"),
+            "a listing without its digest": (lambda c: edit_listing(c, no_digest_key), None, "GitHub lists no digest"),
             "no read-back": (lambda c: shutil.rmtree(c / "build/release-recorded"), None, "handed on no read-back"),
             "no sealed digest": (lambda c: None, {"RELEASE_MANIFEST_SHA256": ""}, "was not handed on"),
         }
