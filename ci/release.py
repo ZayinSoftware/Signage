@@ -651,19 +651,26 @@ def asset_sha256(env: Environment, asset: dict) -> str:
     return sha256_bytes(github.asset_bytes(env.github, asset["id"]))
 
 
+def unbuilt_files(release: dict, wanted: set[str]) -> list[str]:
+    """A refusal naming every file on the release that this release did not build, or nothing."""
+    extra = sorted({str(asset.get("name")) for asset in release.get("assets") or []} - wanted)
+    return [f"The release holds files this release did not build: {extra}. Remove them from the draft on GitHub, then run again."] if extra else []
+
+
 def ensure_assets(env: Environment, release_id: int, state: dict, out: Path) -> dict:
     """Every sealed asset is on the release exactly once with exactly its bytes; missing ones are
     uploaded to a draft, nothing is ever replaced or deleted, and anything else on the release is a
-    stop. Two runs uploading the same file at once is not a failure: GitHub keeps one, and its bytes
-    are what is checked."""
+    stop, in the release as it is after the uploads too, which is what `finalize` publishes. Two runs
+    uploading the same file at once is not a failure: GitHub keeps one, and its bytes are what is
+    checked."""
     release = github.release_by_id(env.github, release_id)
     if release is None:
         raise Refused(["The draft release disappeared."])
     present = [asset.get("name") for asset in release.get("assets") or []]
     wanted = {asset["name"] for asset in state["assets"]}
-    extra = sorted(set(present) - wanted)
-    if extra:
-        raise Refused([f"The release holds files this release did not build: {extra}. Remove them from the draft on GitHub, then run again."])
+    problems = unbuilt_files(release, wanted)
+    if problems:
+        raise Refused(problems)
     for asset in state["assets"]:
         if asset["name"] in present:
             continue
@@ -675,8 +682,12 @@ def ensure_assets(env: Environment, release_id: int, state: dict, out: Path) -> 
         except github.ServerError as error:
             if error.code != "already_exists":
                 raise
-    after = github.release_by_id(env.github, release_id) or {}
-    problems = []
+    after = github.release_by_id(env.github, release_id)
+    if after is None:
+        raise Refused(["The draft release disappeared."])
+    # Someone with Write can attach a file while this run uploads: the whole inventory is checked
+    # again, not only the sealed names, so nothing unbuilt is ever published with the release.
+    problems = unbuilt_files(after, wanted)
     for asset in state["assets"]:
         found = [entry for entry in after.get("assets") or [] if entry.get("name") == asset["name"]]
         if len(found) != 1:

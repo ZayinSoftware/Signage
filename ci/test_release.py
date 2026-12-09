@@ -613,6 +613,35 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn("files this release did not build: ['extra.txt']", refused.stderr)
         self.assertTrue(self.release_for("v0.3.0")["draft"])
 
+    def test_a_file_attached_while_the_run_uploads_is_never_published(self) -> None:
+        # Someone with Write attaches a file to the draft while the run is uploading: the inventory
+        # read before the uploads did not hold it, the one after them does, and nothing is published.
+        def attach_meanwhile(server: str, method: str, path: str) -> None:
+            if server == "uploads" and method == "POST":
+                draft = self.release_for("v0.3.0")
+                if "extra.txt" not in self.fake.asset_names(draft):
+                    self.fake.put_asset(draft, "extra.txt", b"attached meanwhile")
+            return None
+
+        prepared, _ = self.prepare("0.3.0")
+        self.fake.intercept = attach_meanwhile
+        refused = self.phase(self.handed_on(prepared), "record", ok=False)
+        self.assertIn("files this release did not build: ['extra.txt']", refused.stderr)
+        self.fake.intercept = None
+        draft = self.release_for("v0.3.0")
+        self.assertTrue(draft["draft"])
+
+        # The same in `finalize`, which uploads what the draft lacks just before it publishes.
+        self.fake.drop_asset(draft, "extra.txt")
+        self.publish(prepared, finalize=False)
+        self.fake.drop_asset(draft, self.fake.asset_names(draft)[0])
+        self.fake.intercept = attach_meanwhile
+        refused = self.phase(self.handed_on(prepared), "finalize", ok=False)
+        self.assertIn("files this release did not build: ['extra.txt']", refused.stderr)
+        self.fake.intercept = None
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
+        self.assertFalse(self.release_for("v0.3.0")["immutable"])
+
     def test_a_release_branch_that_is_not_a_release_commit_is_refused(self) -> None:
         # Someone else's commit on release/v0.3.0: its tree is not main plus the version edit.
         seed = self.fixture.seed
