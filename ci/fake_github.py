@@ -3,8 +3,8 @@
 
 It serves, each on its own loopback origin, as GitHub does:
 
-  api        the REST API the release uses: releases, assets, main's rules, check runs, workflow
-             runs, a commit's pull requests and tree, and rulesets.
+  api        the REST API the release uses: releases, assets, a branch's rules, check runs, workflow
+             runs, a commit's pull requests and tree, rulesets, and the attestation store.
   uploads    release asset uploads.
   web        Git over smart HTTP (`git http-backend`) and release downloads, which redirect.
   downloads  where downloads end, as GitHub's storage, which refuses a credential.
@@ -31,6 +31,8 @@ from pathlib import Path
 from typing import Callable
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from release_github import ref_pattern_matches  # noqa: E402
 GITHUB_ACTIONS = 15368
 APP_ID = 424242
 APP_TOKEN = "test-app-token-not-a-secret"
@@ -95,6 +97,11 @@ def default_rulesets() -> list[dict]:
         ruleset(3, "Release branches never move", "branch", "refs/heads/release/v*", ["update", "deletion", "non_fast_forward"], []),
         ruleset(4, "Release tags: created by the release App", "tag", "refs/tags/v*", ["creation"], app),
         ruleset(5, "Release tags never move", "tag", "refs/tags/v*", ["update", "deletion"], []),
+        # The copy of each authorization beyond Write's reach (ADR 0016 decision 5).
+        ruleset(6, "Release authorizations: created by the release App", "branch",
+                "refs/heads/release-authorization/v*", ["creation"], app),
+        ruleset(7, "Release authorizations never change", "branch", "refs/heads/release-authorization/v*",
+                ["update", "deletion", "non_fast_forward"], []),
     ]
 
 
@@ -113,7 +120,7 @@ class Server:
 
 
 class FakeGitHub:
-    def __init__(self, directory: Path, repository: str = "Zayin/Signage",
+    def __init__(self, directory: Path, repository: str = "ZayinSoftware/Signage",
                  contexts: tuple[str, ...] = ()) -> None:
         self.repository = repository
         self.root = directory / "github"
@@ -134,6 +141,8 @@ class FakeGitHub:
         self.workflow_runs: dict[int, dict] = {}
         self.pulls: dict[str, list[dict]] = {}
         self.rulesets = default_rulesets()
+        # GitHub's attestation store: every bundle stored, by the SHA-256 of each of its subjects.
+        self.attestations: dict[str, list[dict]] = {}
         self.immutable_releases = True
         # Assets GitHub lists with a null digest, as it did before it recorded one for each.
         self.undigested: set[str] = set()
@@ -202,6 +211,26 @@ class FakeGitHub:
                                         "conclusion": conclusion if status == "completed" else None,
                                         "app": {"id": app}, "check_suite": {"id": suite}})
 
+    def attest(self, bundle: dict, digests: list[str]) -> None:
+        """What `actions/attest` does: stores the bundle under the SHA-256 of each of its subjects."""
+        with self.lock:
+            for digest in dict.fromkeys(digests):
+                self.attestations.setdefault(digest, []).append({"bundle": bundle, "repository_id": 1})
+
+    def branch_rules(self, branch: str) -> list[dict]:
+        """The rules that apply to a branch, each naming its ruleset, as GitHub lists them."""
+        ref = f"refs/heads/{branch}"
+        rules = []
+        for ruleset in self.rulesets:
+            names = ruleset["conditions"]["ref_name"]
+            if ruleset.get("enforcement") != "active" or ruleset.get("target") != "branch" \
+                    or not any(ref_pattern_matches(p, ref) for p in names["include"]) \
+                    or any(ref_pattern_matches(p, ref) for p in names.get("exclude", [])):
+                continue
+            rules.extend({"type": rule["type"], "ruleset_id": ruleset["id"], "ruleset_source_type": "Repository",
+                          "ruleset_source": self.repository} for rule in ruleset["rules"])
+        return rules
+
     # ---- views --------------------------------------------------------------------------------------
 
     def asset_view(self, asset: dict) -> dict:
@@ -257,6 +286,13 @@ class FakeGitHub:
                           "parameters": {"required_status_checks": self.required,
                                          "strict_required_status_checks_policy": False}}]
                 return 200, {}, rules if self.required else []
+            if parts[:2] == ["rules", "branches"] and len(parts) > 2:
+                return 200, {}, self.branch_rules("/".join(urllib.parse.unquote(part) for part in parts[2:]))
+            if parts[0] == "attestations" and len(parts) == 2 and parts[1].startswith("sha256:"):
+                # A public repository's attestations: anyone may read them. None found is a 404.
+                stored = self.attestations.get(parts[1].removeprefix("sha256:"), [])
+                size = min(int(query.get("per_page", ["30"])[0]), 100)
+                return (200, {}, {"attestations": stored[:size]}) if stored else (404, {}, {"message": "Not Found"})
             if parts[0] == "commits" and parts[2:] == ["check-runs"]:
                 runs = [run for run in self.check_runs if run["head_sha"] == parts[1]]
                 return self.paged(route, query, runs, key="check_runs")
