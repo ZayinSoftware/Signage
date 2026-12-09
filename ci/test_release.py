@@ -1347,6 +1347,12 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn(f"holds the {RELEASE_MANIFEST} that v0.3.0's release authorization signed, and the files it "
                       "signed are not kept", refused.stderr)
         self.assertEqual(self.published_file("v0.3.0", RELEASE_MANIFEST), signed)
+        # `record` holds the release App's token, which GitHub does not let read attestations (it holds
+        # contents only): it read the store as anyone does, and never with that token.
+        store = [(identity, path) for server, method, path, identity in self.fake.requests
+                 if server == "api" and "/attestations/" in path]
+        self.assertTrue(store)
+        self.assertNotIn(f"Bearer {APP_TOKEN}", {identity for identity, _ in store})
         refused = self.authorize(again, recorded, ok=False, GITHUB_RUN_ID="4343")
         self.assertIn("already authorized (in the attestation store) for another release manifest", refused.stderr)
         self.assertIn("One authorization per version", refused.stderr)
@@ -1357,6 +1363,21 @@ class ReleaseTest(unittest.TestCase):
         self.authorize(again, recorded, GITHUB_RUN_ID="4343")
         self.assertIn("found in the kept copy", self.outputs[-2])
         self.assertEqual(self.stored(), 1)
+
+    def test_record_never_replaces_a_signed_manifest_it_cannot_check(self) -> None:
+        # The attestation store is read without a credential, so a repository anyone cannot read is a
+        # refusal: an empty answer there is never taken for an empty store.
+        prepared, _ = self.prepare("0.3.0")
+        publish = self.publish(prepared, finalize=False)
+        self.verify(prepared, publish)
+        self.authorize(prepared, publish)
+        signed = (prepared / "build/release-prepared/assets" / RELEASE_MANIFEST).read_bytes()
+        again, _ = self.prepare("0.3.0", GITHUB_RUN_ID="4343")
+        recorded = self.handed_on(again, "record-again")
+        self.fake.public = False
+        refused = self.phase(recorded, "record", ok=False, GITHUB_RUN_ID="4343")
+        self.assertIn("The repository is not public, so its attestation store cannot be read without a credential", refused.stderr)
+        self.assertEqual(self.published_file("v0.3.0", RELEASE_MANIFEST), signed)
 
     def test_a_new_run_of_a_kept_version_publishes_the_kept_files(self) -> None:
         # The first run kept its authorization, then could not publish. A new run (not a rerun) seals
@@ -1700,6 +1721,14 @@ class GitHubClientTest(unittest.TestCase):
         self.addCleanup(self.fake.close)
         self.client = release_github.GitHub("ZayinSoftware/Signage", self.fake.origin("api"), self.fake.origin("uploads"),
                                             self.fake.origin("web"), APP_TOKEN)
+
+    def test_the_release_apps_token_cannot_read_the_attestation_store(self) -> None:
+        # As GitHub answers a token that holds contents only; anyone may read a public repository's.
+        with self.assertRaises(release_github.ServerError) as raised:
+            release_github.api(self.client, "GET", f"/attestations/sha256:{'0' * 64}", accept_404=True)
+        self.assertEqual(raised.exception.status, 403)
+        self.assertIsNone(release_github.api(self.client.anonymous(), "GET", f"/attestations/sha256:{'0' * 64}",
+                                             accept_404=True))
 
     def test_the_credential_goes_only_to_the_api_and_upload_hosts(self) -> None:
         release = self.fake.add_release("v0.3.0")

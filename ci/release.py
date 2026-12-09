@@ -1007,7 +1007,7 @@ def record(env: Environment, out: Path, actors: Actors, app_id: int | None, sett
         # only copy of what was authorized: it is never replaced (ADR 0016 decision 5). Any attestation
         # of its digest counts as one; a kept copy holds the files a new run publishes instead.
         if replaced is not None and read_kept_copy(env, state["version"]) is None \
-                and store_listing(env, asset_sha256(env, replaced)):
+                and store_listing(env, asset_sha256(env, replaced), anonymous=True):
             raise Refused([f"The draft release of {state['tag']} holds the {RELEASE_MANIFEST} that {state['tag']}'s release "
                            "authorization signed, and the files it signed are not kept, so a new run cannot finish "
                            f"{state['tag']}: re-run the failed jobs of the run that authorized it. {ONE_AUTHORIZATION}"])
@@ -1271,9 +1271,20 @@ def read_kept_copy(env: Environment, version: str) -> tuple[str, dict[str, bytes
     return commit, files
 
 
-def store_listing(env: Environment, digest: str) -> list:
-    """The first page of GitHub's attestation store for one subject; none is an empty listing."""
-    body = github.api(env.github, "GET", f"/attestations/sha256:{digest}?per_page={STORE_PAGE}", accept_404=True)
+def store_listing(env: Environment, digest: str, *, anonymous: bool = False) -> list:
+    """The first page of GitHub's attestation store for one subject; none is an empty listing.
+    `authorize` reads it with the job's token, which may read attestations. The release App's token
+    holds contents only, so `record` reads it without a credential, as anyone may read a public
+    repository's attestations; a repository that is not public is a refusal there, never an empty
+    store."""
+    client = env.github
+    if anonymous:
+        client = env.github.anonymous()
+        seen = github.api(client, "GET", "", accept_404=True)
+        if not isinstance(seen, dict) or seen.get("private") is not False:
+            raise Refused(["The repository is not public, so its attestation store cannot be read without a "
+                           "credential, and nothing is replaced."])
+    body = github.api(client, "GET", f"/attestations/sha256:{digest}?per_page={STORE_PAGE}", accept_404=True)
     listed = body.get("attestations") if isinstance(body, dict) else None
     return listed if isinstance(listed, list) else []
 

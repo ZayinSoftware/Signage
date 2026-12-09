@@ -148,6 +148,8 @@ class FakeGitHub:
         # GitHub's attestation store: every bundle stored, by the SHA-256 of each of its subjects.
         self.attestations: dict[str, list[dict]] = {}
         self.immutable_releases = True
+        # Signage is public: anyone may read the repository and its attestations.
+        self.public = True
         # Assets GitHub lists with a null digest, as it did before it recorded one for each.
         self.undigested: set[str] = set()
         self.page_size = 100
@@ -274,6 +276,11 @@ class FakeGitHub:
         visible = lambda release: writer or not release["draft"]  # noqa: E731
         parts = route.strip("/").split("/")
         if method == "GET":
+            if route in ("", "/"):
+                if not self.public and identity is None:
+                    return 404, {}, {"message": "Not Found"}
+                return 200, {}, {"full_name": self.repository, "private": not self.public,
+                                 "visibility": "public" if self.public else "private"}
             if route == "/releases":
                 listed = sorted((r for r in self.releases.values() if visible(r)), key=lambda r: -r["id"])
                 return self.paged(route, query, [self.release_view(r) for r in listed])
@@ -302,6 +309,12 @@ class FakeGitHub:
             if parts[:2] == ["rules", "branches"] and len(parts) > 2:
                 return 200, {}, self.branch_rules("/".join(urllib.parse.unquote(part) for part in parts[2:]))
             if parts[0] == "attestations" and len(parts) == 2 and parts[1].startswith("sha256:"):
+                # The release App's token holds contents only, and GitHub needs Attestations: read for
+                # a credential; without one, a public repository's are anyone's to read.
+                if identity == "app":
+                    return 403, {}, {"message": "Resource not accessible by integration"}
+                if identity is None and not self.public:
+                    return 404, {}, {"message": "Not Found"}
                 # A public repository's attestations: anyone may read them. None found is a 404.
                 stored = self.attestations.get(parts[1].removeprefix("sha256:"), [])
                 size = min(int(query.get("per_page", ["30"])[0]), 100)
