@@ -678,16 +678,26 @@ def read_state(env: Environment, out: Path, sealed_sha256: str) -> dict:
     state = json.loads((out / STATE_FILE).read_text(encoding="utf-8"))
     if state.get("stateFormat") != STATE_FORMAT:
         raise Refused([f"{STATE_FILE} is not a release state this tool reads."])
+    sealed = state.get("releaseManifest")
+    if not isinstance(sealed, dict) or sealed.get("name") != RELEASE_MANIFEST:
+        raise Refused([f"{STATE_FILE} names another release manifest than {RELEASE_MANIFEST}, so nothing in the artifact is trusted."])
     problems = []
-    for asset in release_files(state):
+    for asset in state["assets"]:
         path = out / ASSETS_DIRECTORY / asset["name"]
         if not path.is_file() or sha256_file(path) != asset["sha256"]:
             problems.append(f"{asset['name']} in the artifact is not the file the gate sealed.")
+    # The release manifest is read once: the bytes whose SHA-256 is checked are the bytes parsed.
+    path = out / ASSETS_DIRECTORY / RELEASE_MANIFEST
+    data = path.read_bytes() if path.is_file() else None
+    if data is None or sha256_bytes(data) != sealed.get("sha256"):
+        problems.append(f"{RELEASE_MANIFEST} in the artifact is not the file the gate sealed.")
     if problems:
         raise Refused(problems)
-    if state["releaseManifest"]["sha256"] != sealed_sha256:
+    if sha256_bytes(data) != sealed_sha256:
         raise Refused([f"{RELEASE_MANIFEST} in the artifact is not the one `prepare` sealed."])
-    manifest = sealed_manifest(out)
+    manifest = parse_manifest(data)
+    if manifest is None:
+        raise Refused([f"{RELEASE_MANIFEST} in the artifact is not a release manifest."])
     expected = {"repository": env.repository, "version": state["version"], "tag": state["tag"],
                 "branch": state["branch"], "prerelease": state["prerelease"], "commit": state["commit"],
                 "base": state["base"],
@@ -751,21 +761,28 @@ def earlier_manifest(env: Environment, release: dict, state: dict, out: Path) ->
     return found[0]
 
 
+def unbuilt_files(release: dict, wanted: set[str]) -> list[str]:
+    """A refusal naming every file on the release that this release did not build, or nothing."""
+    extra = sorted({str(asset.get("name")) for asset in release.get("assets") or []} - wanted)
+    return [f"The release holds files this release did not build: {extra}. Remove them from the draft on GitHub, then run again."] if extra else []
+
+
 def ensure_assets(env: Environment, release_id: int, state: dict, out: Path, *, renew_manifest: bool = False) -> dict:
     """Every sealed file is on the release exactly once with exactly its bytes; missing ones are
-    uploaded to a draft, and anything else on the release is a stop. Nothing is ever replaced or
-    deleted, except, with `renew_manifest` (`record`), an earlier run's release manifest of the same
-    release on a draft. Two runs uploading the same file at once is not a failure: GitHub keeps one,
-    and its bytes are what is checked."""
+    uploaded to a draft, and anything else on the release is a stop, in the release as it is after the
+    uploads too, which is what `finalize` publishes. Nothing is ever replaced or deleted, except, with
+    `renew_manifest` (`record`), an earlier run's release manifest of the same release on a draft. Two
+    runs uploading the same file at once is not a failure: GitHub keeps one, and its bytes are what is
+    checked."""
     release = github.release_by_id(env.github, release_id)
     if release is None:
         raise Refused(["The draft release disappeared."])
     files = release_files(state)
     present = [asset.get("name") for asset in release.get("assets") or []]
     wanted = {asset["name"] for asset in files}
-    extra = sorted(set(present) - wanted)
-    if extra:
-        raise Refused([f"The release holds files this release did not build: {extra}. Remove them from the draft on GitHub, then run again."])
+    problems = unbuilt_files(release, wanted)
+    if problems:
+        raise Refused(problems)
     earlier = earlier_manifest(env, release, state, out) if renew_manifest and release.get("draft") else None
     if earlier is not None:
         github.delete_asset(env.github, earlier["id"])
@@ -782,8 +799,12 @@ def ensure_assets(env: Environment, release_id: int, state: dict, out: Path, *, 
         except github.ServerError as error:
             if error.code != "already_exists":
                 raise
-    after = github.release_by_id(env.github, release_id) or {}
-    problems = []
+    after = github.release_by_id(env.github, release_id)
+    if after is None:
+        raise Refused(["The draft release disappeared."])
+    # Someone with Write can attach a file while this run uploads: the whole inventory is checked
+    # again, not only the sealed names, so nothing unbuilt is ever published with the release.
+    problems = unbuilt_files(after, wanted)
     for asset in files:
         found = [entry for entry in after.get("assets") or [] if entry.get("name") == asset["name"]]
         if len(found) != 1:
