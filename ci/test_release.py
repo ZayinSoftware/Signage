@@ -52,7 +52,7 @@ MAINTAINER = "jpeet1218"
 CONTEXTS = ("lint", "typecheck", "test", "build", "package", "integration")
 SEEDED = (*versions.VERSION_FILES, ".github/release-maintainers.txt")
 # The jobs that hold the release App's token; `prepare`'s phases and `authorize` hold the job's own.
-APP_PHASES = {"record", "finalize"}
+APP_PHASES = {"record", "finalize", "abandon"}
 # The jobs after `prepare`, which trust its artifact only at the release manifest's SHA-256.
 SEALED_PHASES = {"record", "verify", "authorization", "finalize"}
 RELEASE_MANIFEST = "ekklesia-release-manifest.json"
@@ -2015,6 +2015,79 @@ class ReleaseTest(unittest.TestCase):
         self.fake.publish(draft, {})
         self.assertIn(f"{where}, but a published release names v0.3.0.", self.plan_refused("0.3.1"))
 
+
+    def abandon(self, version: str = "0.3.0", *, ok: bool = True, **env: str) -> subprocess.CompletedProcess:
+        """`abandon`, the workflow's other path, in a fresh checkout of main with the release App's token."""
+        checkout = self.fixture.clone(f"abandon-{len(self.outputs)}")
+        return self.phase(checkout, "abandon", ok=ok, RELEASE_VERSION=version, **env)
+
+    def test_abandon_deletes_only_the_drafts_of_a_version_main_s_record_resolves(self) -> None:
+        prepared, _ = self.prepare("0.3.0")
+        self.publish(prepared, finalize=False)
+        traces = {ref: sha for ref, sha in self.fixture.refs().items() if ref.endswith("/v0.3.0")}
+        writes = len(self.api_writes())
+        self.assertIn('"v0.3.0" is not a release version', self.abandon("v0.3.0", ok=False).stderr)
+        # Only a version main's record resolves, and only by a listed maintainer.
+        self.assertIn(f"0.3.0 is not recorded in {UNFINISHED} on main. Record it there first",
+                      self.abandon(ok=False).stderr)
+        self.fixture.record("0.3.0 abandoned 2026-12-09 started by mistake")
+        self.assertIn('triggered by "a-writer", who is not listed',
+                      self.abandon(ok=False, RELEASE_TRIGGERING_ACTOR="a-writer").stderr)
+        # Every line of the record must hold, not only this version's: no published release is abandoned.
+        self.fixture.record("0.3.0 abandoned 2026-12-09 started by mistake", "0.2.0 abandoned 2026-12-09 by mistake")
+        self.assertIn(f"{UNFINISHED} records 0.2.0 as abandoned, but a published release names v0.2.0.",
+                      self.abandon(ok=False).stderr)
+        self.assertEqual(len(self.api_writes()), writes)
+        self.assertEqual(len(self.releases_of("v0.3.0")), 1)
+        self.assertFalse(self.release_for("v0.2.0")["draft"])
+
+        # Recorded, its draft goes, and nothing else: the tag and the release branch stay.
+        self.fixture.record("0.3.0 abandoned 2026-12-09 started by mistake")
+        said = self.abandon().stdout
+        self.assertIn(f"v0.3.0 is recorded abandoned ({UNFINISHED}): 1 draft release deleted.", said)
+        self.assertEqual(self.releases_of("v0.3.0"), [])
+        self.assertEqual({ref: sha for ref, sha in self.fixture.refs().items() if ref.endswith("/v0.3.0")}, traces)
+        self.assertEqual([write[1] for write in self.api_writes()[writes:]], ["DELETE"])
+        # Run again, it has nothing left to delete. The version stays spent, and the next is released.
+        self.assertIn("0 draft releases deleted", self.abandon().stdout)
+        self.assertIn("Version 0.3.0 was abandoned", self.plan_refused("0.3.0"))
+        following, _ = self.prepare("0.3.1")
+        self.publish(following, finalize=False)
+
+    def test_abandon_never_deletes_the_draft_of_an_authorized_version_recorded_abandoned(self) -> None:
+        self.authorized_but_unpublished()
+        self.fixture.record("0.3.0 abandoned 2026-12-09 started by mistake")
+        writes = len(self.api_writes())
+        refused = self.abandon(ok=False).stderr
+        self.assertIn(f"{UNFINISHED} records 0.3.0 as abandoned, but it has a release authorization", refused)
+        self.assertIn("GitHub's attestation store holds one for a file on the draft release of v0.3.0.", refused)
+        self.assertEqual(len(self.api_writes()), writes)
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
+
+    def test_abandon_deletes_an_unavailable_version_s_draft_once_main_holds_what_it_authorized(self) -> None:
+        prepared, publish = self.authorized_but_unpublished()
+        manifest = (prepared / "build/release-prepared/assets" / RELEASE_MANIFEST).read_bytes()
+        bundle = (publish / "build/release-authorized" / AUTHORIZATION_BUNDLE).read_bytes()
+        bundle_path = ".github/release-authorizations/v0.3.0.sigstore.json"
+        manifest_path = ".github/release-authorizations/v0.3.0.manifest.json"
+        line = f"0.3.0 unavailable 2026-12-09 sha256:{sha256(manifest)} its run can no longer finish it"
+        # Until main holds the bundle and the manifest, the draft may hold the only copy: it stays.
+        self.fixture.record(line)
+        self.assertIn(f"{UNFINISHED} records 0.3.0 as unavailable, but main has no {bundle_path}",
+                      self.abandon(ok=False).stderr)
+        self.fixture.commit_files({bundle_path: bundle, manifest_path: manifest})
+        self.fixture.record(line, "0.2.9 withdrawn 2026-12-09 it was deprecated")
+        self.assertIn(f'{UNFINISHED} has "0.2.9 withdrawn 2026-12-09 it was deprecated", which is not',
+                      self.abandon(ok=False).stderr)
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
+
+        self.fixture.record(line)
+        self.assertIn(f"v0.3.0 is recorded unavailable ({UNFINISHED}): 1 draft release deleted.", self.abandon().stdout)
+        self.assertEqual(self.releases_of("v0.3.0"), [])
+        self.assertIn("refs/tags/v0.3.0", self.fixture.refs())
+        # main alone resolves it: the next version is released.
+        following, _ = self.prepare("0.3.1")
+        self.publish(following, finalize=False)
 
 def _basic(token: str) -> str:
     import base64

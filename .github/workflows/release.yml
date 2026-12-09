@@ -1,10 +1,10 @@
 name: Release Signage
 
 # PUBLISHING IS NOT ENABLED YET (Ekklesia ADR 0105 §3, Signage ADR 0016 decision 8). The first step of
-# `prepare` stops every run, dry runs included, until the maintainer enables publishing. The release
-# lands in reviewed slices: the calls to GitHub and Signage's own release App, the release manifest
-# and `verify`, then the release authorization (`authorize`, and `finalize` keeping and verifying it),
-# then the maintainer's record of unfinished versions; `abandon` follows.
+# `prepare`, and of `abandon`, stops every run, dry runs included, until the maintainer enables
+# publishing. The release landed in reviewed slices: the calls to GitHub and Signage's own release App,
+# the release manifest and `verify`, then the release authorization (`authorize`, and `finalize`
+# keeping and verifying it), then the maintainer's record of unfinished versions and `abandon`.
 
 # One manually started workflow makes a whole Signage release (docs/releasing.md, ADR 0009, ADR 0010,
 # ADR 0016), modelled on Ekklesia's "Release Ekklesia": it checks the version against the release tags
@@ -37,9 +37,9 @@ name: Release Signage
 #     commit states the version, runs the same gate as CI on it, packages it once, installs that exact
 #     package into the lowest Ekklesia it supports, and builds the corresponding source.
 #   * No job can write the repository with its own token (`contents: read` everywhere). The only
-#     credential that can is the release App's token, minted in `record` and `finalize`, which run in
-#     the `release` environment with `authorize`: it admits only main and waits for the maintainer's
-#     approval before each job starts (ADR 0016 decisions 1 and 2).
+#     credential that can is the release App's token, minted in `record`, `finalize` and `abandon`,
+#     which run in the `release` environment with `authorize`: it admits only main and waits for the
+#     maintainer's approval before each job starts (ADR 0016 decisions 1 and 2).
 #   * `record` prepares a DRAFT release holding every file and the release manifest, read back byte for
 #     byte, and pushes release/v<version> and the tag v<version> at the release commit. The repository's
 #     rulesets let only the App create those, and nobody move or delete them.
@@ -65,6 +65,9 @@ name: Release Signage
 #                  notes. Notes are Markdown; type \n for a new line. Edit them afterwards.
 #   Pre-release    ticked by default before 1.0.
 #   Dry run        checks and builds everything, changes nothing.
+#   Abandon        instead of a release: once main's .github/unfinished-releases.txt records the
+#                  version, deletes its draft release. Its tag and release branch stay, and the version
+#                  is spent (docs/releasing.md, "One release at a time"). Nothing else runs.
 #
 # Settings the release needs (docs/releasing.md, "Settings the release needs"):
 #   vars.SIGNAGE_RELEASE_APP_ID      the release App's numeric ID, by which `plan` and `record` find it
@@ -105,6 +108,11 @@ on:
         required: false
         default: false
         type: boolean
+      abandon:
+        description: Delete this version's draft instead (only once main's unfinished-releases record lists it)
+        required: false
+        default: false
+        type: boolean
 
 # Every job states what its own token may do.
 permissions: {}
@@ -116,6 +124,7 @@ concurrency:
 
 jobs:
   prepare:
+    if: ${{ !inputs.abandon }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     # Read-only: CI evidence is read from check runs and the workflow runs that made them.
@@ -646,3 +655,67 @@ jobs:
           echo "The release did not finish. Nothing was overwritten or deleted."
           echo "Its authorization is signed: re-run this run's failed jobs, not a new run, to finish it."
           echo "See docs/releasing.md, 'When a release fails' and 'One authorization per version'."
+
+  # Instead of a release (ADR 0016 decisions 3 and 7): deletes the draft of a version main's record
+  # resolves, with the release App's token and nothing else. Its tag and release branch stay.
+  abandon:
+    if: ${{ inputs.abandon && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # Admits only main, holds the release App's key, and waits for the maintainer's approval.
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - name: Publishing is not enabled on GitHub yet
+        run: |
+          echo "::error::publishing is not enabled on GitHub yet (see the note at the top of release.yml)"
+          exit 1
+
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Before any credential is used: a writer who re-runs a maintainer's run is refused here.
+      - name: Check who started this attempt
+        env:
+          RELEASE_ACTOR: ${{ github.actor }}
+          RELEASE_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: python3 ci/release.py actors
+
+      # Before the App's token exists: Ekklesia's code from the released Core ci/platform.env pins, and
+      # its pinned verifier, to check every line of main's record before any draft is deleted.
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .node-version
+
+      - name: Fetch Ekklesia's release authorization code
+        run: bash ci/fetch-platform.sh
+
+      - name: Fetch the pinned verifier
+        run: node build/platform/deploy/scripts/release-authorization.mjs acquire "$RUNNER_TEMP/verifier.tar.gz"
+
+      - name: Mint the release App's token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.SIGNAGE_RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SIGNAGE_RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      # Refused unless main's .github/unfinished-releases.txt records the version and every line of it
+      # holds: no published release names a recorded version, and an abandoned one has no
+      # authorization, in the kept copy, on a draft, or in GitHub's attestation store. Then it deletes
+      # the version's drafts. Its tag and release branch stay, and the version is spent.
+      - name: Abandon the version
+        env:
+          RELEASE_TOKEN: ${{ steps.app.outputs.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_ACTOR: ${{ github.actor }}
+          RELEASE_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          RELEASE_VERIFIER_ARCHIVE: ${{ runner.temp }}/verifier.tar.gz
+          RELEASE_TRUST_STATE: ${{ runner.temp }}/sigstore-trust
+        run: python3 ci/release.py abandon
