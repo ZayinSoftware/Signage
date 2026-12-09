@@ -1345,11 +1345,87 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn("One authorization per version", refused.stderr)
         self.assertEqual(self.stored(), 1)
 
-        # Once the first run kept it, a new run is refused by the kept copy too.
+        # Once the first run kept it, a new run hands on the kept authorization, and still signs nothing.
         self.publish(prepared)
-        refused = self.authorize(again, recorded, ok=False, GITHUB_RUN_ID="4343")
-        self.assertIn("already authorized and kept for another run's release manifest", refused.stderr)
+        self.authorize(again, recorded, GITHUB_RUN_ID="4343")
+        self.assertIn("found in the kept copy", self.outputs[-2])
         self.assertEqual(self.stored(), 1)
+
+    def test_a_new_run_of_a_kept_version_publishes_the_kept_files(self) -> None:
+        # The first run kept its authorization, then could not publish. A new run (not a rerun) seals
+        # its own release manifest, naming its own run; it publishes the kept files, never its own, and
+        # signs nothing (ADR 0016 decision 5).
+        _, _, kept = self.kept_then_refused_publication()
+        def kept_file(name: str) -> bytes:
+            return subprocess.run(["git", "cat-file", "blob", f"{kept}:{name}"], cwd=self.fixture.origin,
+                                  capture_output=True, check=True).stdout
+
+        kept_manifest, kept_bundle = kept_file(RELEASE_MANIFEST), kept_file(AUTHORIZATION_BUNDLE)
+        again, _ = self.prepare("0.3.0", GITHUB_RUN_ID="4343")
+        own_manifest = (again / "build/release-prepared/assets" / RELEASE_MANIFEST).read_bytes()
+        self.assertNotEqual(own_manifest, kept_manifest)
+        recorded = self.publish(again, finalize=False, GITHUB_RUN_ID="4343")
+        # `record` put this run's own release manifest on the draft; `verify` checks the draft against it.
+        self.assertEqual(self.published_file("v0.3.0", RELEASE_MANIFEST), own_manifest)
+        self.verify(again, recorded, GITHUB_RUN_ID="4343")
+        self.authorize(again, recorded, GITHUB_RUN_ID="4343")
+        self.assertIn("found in the kept copy", self.outputs[-2])
+        self.assertEqual(self.stored(), 1)
+        self.phase(recorded, "finalize", GITHUB_RUN_ID="4343")
+        release = self.release_for("v0.3.0")
+        self.assertFalse(release["draft"])
+        self.assertEqual(sorted(self.fake.asset_names(release)), sorted([*ASSET_NAMES, RELEASE_MANIFEST, AUTHORIZATION_BUNDLE]))
+        self.assertEqual(self.published_file("v0.3.0", RELEASE_MANIFEST), kept_manifest)
+        self.assertEqual(json.loads(kept_manifest)["workflowRun"], SIGNING_RUN["runId"])
+        self.assertEqual(self.published_file("v0.3.0", AUTHORIZATION_BUNDLE), kept_bundle)
+        self.assertEqual(self.fixture.refs()[AUTHORIZATION_REF], kept)
+        report = json.loads((recorded / "build/release-prepared/release-report.json").read_text())
+        self.assertEqual(report["from"], "kept copy")
+        self.assertEqual(report["releaseManifestSha256"], hashlib.sha256(kept_manifest).hexdigest())
+
+    def test_a_new_run_never_publishes_a_kept_copy_of_another_release(self) -> None:
+        # Whatever the kept copy holds that is not exactly this release, a new run publishes nothing and
+        # signs nothing, and the kept copy is never changed.
+        _, _, kept = self.kept_then_refused_publication()
+        seed = self.fixture.seed
+        git(seed, "fetch", "--quiet", str(self.fixture.origin), AUTHORIZATION_REF)
+        entries = {line.split("\t", 1)[1]: line.split("\t", 1)[0] for line in git(seed, "ls-tree", "FETCH_HEAD").splitlines()}
+
+        def blob(data: bytes) -> str:
+            return subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=seed, input=data,
+                                  capture_output=True, check=True).stdout.decode().strip()
+
+        def plant(changed: dict[str, bytes]) -> str:
+            tree = dict(entries)
+            for name, data in changed.items():
+                tree[name] = f"100644 blob {blob(data)}"
+            listing = "".join(f"{mode}\t{name}\n" for name, mode in sorted(tree.items()))
+            made = subprocess.run(["git", "mktree"], cwd=seed, input=listing.encode(), capture_output=True, check=True)
+            commit = git(seed, "commit-tree", made.stdout.decode().strip(), "-m", "another kept copy")
+            git(seed, "push", "--quiet", "--force", str(self.fixture.origin), f"{commit}:{AUTHORIZATION_REF}")
+            return commit
+
+        manifest = json.loads(git(seed, "show", f"FETCH_HEAD:{RELEASE_MANIFEST}"))
+        notice = next(name for name in ASSET_NAMES if name.endswith(".source-notice.txt"))
+        cases = {
+            "a manifest of another release": ({RELEASE_MANIFEST: json.dumps({**manifest, "prerelease": not manifest["prerelease"]}).encode()},
+                                              "keeps another release of v0.3.0"),
+            "not a release manifest": ({RELEASE_MANIFEST: b"{}\n"}, "keeps another release of v0.3.0"),
+            "another file": ({"extra.txt": b"not built by this release\n"}, "holds other files than this release carries"),
+            "other bytes of a sealed file": ({notice: b"another notice\n"}, f"keeps another {notice} than the one this run sealed"),
+        }
+        again, _ = self.prepare("0.3.0", GITHUB_RUN_ID="4343")
+        recorded = self.publish(again, finalize=False, GITHUB_RUN_ID="4343")
+        for case, (changed, reason) in cases.items():
+            with self.subTest(case=case):
+                planted = plant(changed)
+                refused = self.authorize(again, recorded, ok=False, GITHUB_RUN_ID="4343")
+                self.assertIn(f"{AUTHORIZATION_REF} {reason}", refused.stderr)
+                self.assertIn("It is never changed, and nothing else is published for v0.3.0", refused.stderr)
+                self.assertEqual(self.stored(), 1)
+                self.assertTrue(self.release_for("v0.3.0")["draft"])
+                self.assertEqual(self.fixture.refs()[AUTHORIZATION_REF], planted)
+        self.assertNotEqual(planted, kept)
 
     def test_only_the_run_that_sealed_the_manifest_signs_it(self) -> None:
         prepared, _ = self.prepare("0.3.0")
@@ -1560,7 +1636,7 @@ class ReleaseTest(unittest.TestCase):
         git(seed, "push", "--quiet", str(self.fixture.origin), f"other-authorization:{AUTHORIZATION_REF}")
         planted = self.fixture.refs()[AUTHORIZATION_REF]
         refused = self.phase(publish, "finalize", ok=False)
-        self.assertIn("v0.3.0 is already authorized and kept for another run's release manifest", refused.stderr)
+        self.assertIn(f"{AUTHORIZATION_REF} keeps another release of v0.3.0", refused.stderr)
         self.assertEqual(self.fixture.refs()[AUTHORIZATION_REF], planted)
         self.assertTrue(self.release_for("v0.3.0")["draft"])
 

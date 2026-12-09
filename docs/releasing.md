@@ -143,6 +143,14 @@ So once a run's `authorize` has signed, **finish that run by re-running its fail
 keeps the run's own inputs, commit, and run number, and hands on what it signed. A new run of an
 authorized version is refused until `finalize` has kept the authorization.
 
+Once it is kept, a new run of the same version may also finish it. The new run seals its own release
+manifest, which names its own run, but it publishes the kept files instead: the kept release manifest,
+the six files, and the authorization, and it signs nothing. It takes them only when the kept copy is
+exactly this release: a release manifest that differs from its own only in the run and what that run
+found about `main`, and the same six files, byte for byte as this run built them. `finalize` replaces
+this run's own release manifest on the draft with the kept one before it publishes. A kept copy of
+anything else stops the run, and nothing is published for that version.
+
 ### Which versions are allowed
 
 The version must be the **next patch, minor, or major** after the highest released version: every
@@ -191,7 +199,8 @@ reads what exists and finishes the release. The run's log says where it stopped.
 | **Verify**: "lists no digest" | a draft file GitHub records no digest for | Delete that file from the draft and run again: the new run uploads it, and GitHub records its digest |
 | **Authorize**: "fetch-platform: cannot fetch the pinned platform ref", or "Ekklesia's release authorization code ... is not here" | a draft, nothing signed | `ci/platform.env` does not yet name a Core released on GitHub. Nothing can be signed until it does; the draft waits |
 | **Authorize**: "This run is at ..., not v<version>'s base" | a draft, nothing signed | `main` moved on after the release was recorded. Re-run the failed jobs of the run that recorded it: it runs at the base |
-| **Authorize**: "already authorized ... for another release manifest", "with other files", or "kept for another run's release manifest" | an authorization signed by another run | Re-run the failed jobs of the run that signed it ([One authorization per version](#one-authorization-per-version)). Never sign again |
+| **Authorize**: "already authorized ... for another release manifest", or "with other files" | an authorization signed by another run, not yet kept | Re-run the failed jobs of the run that signed it ([One authorization per version](#one-authorization-per-version)). Never sign again |
+| **Authorize** or **Finalize**: "release-authorization/v<version> keeps another release", "holds other files than this release carries", "keeps another ... than the one this run sealed", or "holds no ekklesia-release-manifest.json" | a kept authorization of a release other than this run's | Nothing more is published for that version. Run the release again exactly as the kept release manifest describes it, or tell the maintainer ([One authorization per version](#one-authorization-per-version)) |
 | **Authorize**: signing or verifying (network, Sigstore) | a draft; perhaps an authorization in GitHub's store | Re-run this run's failed jobs: it hands on what this run signed |
 | **Finalize**: "No repository administrator has verified the rulesets", "changed after a repository administrator verified it", "No verified ruleset stops anyone but the release App creating", or "No verified ruleset that nobody may bypass stops anyone" | an authorized draft; perhaps its kept copy; nothing published | Add or correct the `release-authorization/v*` rulesets ([Settings the release needs](#settings-the-release-needs)), [verify them](#verifying-the-rulesets), then re-run this run's failed jobs |
 | **Authorize** or **Finalize**: "is not one parentless commit", or "holds something other than plain files" | a `release-authorization/v<version>` this tool did not keep | Nothing is signed or published from it, and it is never changed. Tell the maintainer: someone who may bypass the rulesets made it |
@@ -291,7 +300,8 @@ Ekklesia's own code, taken from the Core commit `ci/platform-main.env` pins (rel
 `ci/platform.env`), Ekklesia's test Sigstore instance (`tests/test-sigstore.ts`), and the real pinned
 `gh` verifier given only that instance's root, as Ekklesia's own tests do: a version is signed once,
 reused by a rerun, kept on a parentless `release-authorization/v<version>` commit only while the
-rulesets an administrator verified protect it, and published, and every refusal on the way. `SIGNAGE_TEST_GH_ARCHIVE` may name an already acquired verifier archive. It
+rulesets an administrator verified protect it, and published, a new run of a kept version publishing
+the kept files, and every refusal on the way. `SIGNAGE_TEST_GH_ARCHIVE` may name an already acquired verifier archive. It
 also tests the GitHub client's own rules
 (`ci/release_github.py`): the credential goes only to the API and upload hosts, a write never follows a
 redirect, and a read follows one only to GitHub's download hosts. `ci/check-cleanup.sh` checks the
