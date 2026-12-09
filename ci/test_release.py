@@ -15,6 +15,7 @@ package and its install into Ekklesia are proven by the workflow's own gate: doc
 
 from __future__ import annotations
 
+import base64
 import gzip
 import hashlib
 import io
@@ -43,6 +44,8 @@ CONTEXTS = ("lint", "typecheck", "test", "build", "package", "integration")
 SEEDED = (*versions.VERSION_FILES, ".github/release-maintainers.txt")
 # The jobs that hold the release App's token; `prepare`'s phases hold the read-only job token.
 APP_PHASES = {"record", "finalize"}
+# The jobs after `prepare`, which trust its artifact only at the release manifest's SHA-256.
+SEALED_PHASES = {"record", "verify", "finalize"}
 RELEASE_MANIFEST = "ekklesia-release-manifest.json"
 ASSET_NAMES = sorted([
     "signage-0.3.0-linux-x64-glibc.tar.gz", "signage-0.3.0-linux-x64-glibc.tar.gz.sha256",
@@ -220,7 +223,7 @@ class ReleaseTest(unittest.TestCase):
     # one, receiving only the artifact directory, as the jobs do.
 
     def phase(self, checkout: Path, name: str, *args: str, ok: bool = True, **env: str) -> subprocess.CompletedProcess:
-        if name in APP_PHASES:
+        if name in SEALED_PHASES:
             env = {"RELEASE_MANIFEST_SHA256": self.sealed.get(checkout, ""), **env}
         result = run(sys.executable, str(RELEASE), name, *args, cwd=checkout,
                      env=self.fixture.environment(checkout, name, **env), check=False)
@@ -268,8 +271,15 @@ class ReleaseTest(unittest.TestCase):
         checkout = self.handed_on(prepared)
         self.phase(checkout, "record", **env)
         if finalize:
+            self.verify(prepared, checkout, **env)
             self.phase(checkout, "finalize", **env)
         return checkout
+
+    def verify(self, prepared: Path, recorded: Path, *, ok: bool = True, **env: str) -> subprocess.CompletedProcess:
+        """`verify`, in its own fresh checkout with what `prepare` and `record` handed on."""
+        checkout = self.handed_on(prepared, "verify")
+        shutil.copytree(recorded / "build/release-recorded", checkout / "build/release-recorded")
+        return self.phase(checkout, "verify", ok=ok, **env)
 
     def release(self, version: str = "0.3.0", **env: str) -> dict:
         prepared, committed = self.prepare(version, **env)
@@ -836,6 +846,161 @@ class ReleaseTest(unittest.TestCase):
         refused = self.phase(checkout, "seal", str(assets), ok=False)
         self.assertIn("no CI evidence for the base commit, so no release manifest is made", refused.stderr)
         self.assertFalse((checkout / "build/release-prepared/release-state.json").exists())
+
+    # verify (ADR 0017): read-only, it checks the draft through what `record` read back.
+
+    def test_verify_checks_the_draft_as_record_read_it_back_with_a_read_only_token(self) -> None:
+        prepared, committed = self.prepare("0.3.0")
+        recorded = self.publish(prepared, finalize=False)
+        handed = json.loads((recorded / "build/release-recorded/release-recorded.json").read_text())
+        self.assertEqual(sorted(entry["name"] for entry in handed["files"]), sorted([*ASSET_NAMES, RELEASE_MANIFEST]))
+        draft = self.release_for("v0.3.0")
+        for entry in handed["files"]:
+            self.assertEqual((recorded / "build/release-recorded/files" / entry["name"]).read_bytes(),
+                             self.published_file("v0.3.0", entry["name"]))
+            self.assertEqual(entry["listedDigest"], f"sha256:{entry['sha256']}")
+        self.assertEqual(handed["draftId"], draft["id"])
+
+        writes, requests = len(self.fake.writes), len(self.fake.requests)
+        self.verify(prepared, recorded)
+        # Nothing written, and no credential but the job's read-only token.
+        self.assertEqual(len(self.fake.writes), writes)
+        sent = {authorization for server, *_, authorization in self.fake.requests[requests:]}
+        git_basic = "Basic " + base64.b64encode(f"x-access-token:{READ_TOKEN}".encode()).decode()
+        self.assertLessEqual(sent, {f"Bearer {READ_TOKEN}", git_basic, None})
+
+        # A file changed on the draft after `verify` is never published: `finalize` checks again.
+        name = ASSET_NAMES[0]
+        self.fake.drop_asset(draft, name)
+        self.fake.put_asset(draft, name, b"changed after verify")
+        refused = self.phase(self.handed_on(prepared), "finalize", ok=False)
+        self.assertIn(f"{name} on the release has other bytes than the artifact", refused.stderr)
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
+
+    def test_verify_refuses_a_file_github_lists_without_a_digest(self) -> None:
+        # GitHub's listed digest is the manifest's for every file (ADR 0017 decision 3): one GitHub
+        # lists no digest for is not proven by GitHub's record, however its bytes read back.
+        prepared, _ = self.prepare("0.3.0")
+        self.fake.undigested = {ASSET_NAMES[0]}
+        recorded = self.publish(prepared, finalize=False)
+        refused = self.verify(prepared, recorded, ok=False)
+        self.assertIn(f"GitHub lists no digest for {ASSET_NAMES[0]} on the draft", refused.stderr)
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
+
+    def test_a_file_attached_while_record_reads_the_draft_back_is_never_handed_on(self) -> None:
+        # The inventory is read again after the read-back: a file attached while `record` downloads the
+        # draft's files stops the run, and nothing is handed on to `verify`.
+        def attach_meanwhile(server: str, method: str, path: str) -> None:
+            if server == "api" and method == "GET" and "/releases/assets/" in path:
+                draft = self.release_for("v0.3.0")
+                if "extra.txt" not in self.fake.asset_names(draft):
+                    self.fake.put_asset(draft, "extra.txt", b"attached meanwhile")
+            return None
+
+        prepared, _ = self.prepare("0.3.0")
+        self.fake.intercept = attach_meanwhile
+        publish = self.handed_on(prepared)
+        refused = self.phase(publish, "record", ok=False)
+        self.fake.intercept = None
+        self.assertIn("The draft's files changed while they were read back", refused.stderr)
+        self.assertIn("extra.txt", refused.stderr)
+        self.assertFalse((publish / "build/release-recorded/release-recorded.json").exists())
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
+        # Run again, it is refused before anything is uploaded.
+        refused = self.phase(publish, "record", ok=False)
+        self.assertIn("files this release did not build: ['extra.txt']", refused.stderr)
+
+    def test_verify_refuses_a_read_back_or_a_repository_that_disagrees(self) -> None:
+        prepared, committed = self.prepare("0.3.0")
+        recorded = self.publish(prepared, finalize=False)
+        main = self.fixture.main()
+        files = Path("build/release-recorded/files")
+        listing = Path("build/release-recorded/release-recorded.json")
+
+        def edit_listing(checkout: Path, change) -> None:
+            handed = json.loads((checkout / listing).read_text())
+            change(handed)
+            (checkout / listing).write_text(json.dumps(handed))
+
+        def set_digest(handed: dict) -> None:
+            handed["files"][0]["listedDigest"] = "sha256:" + "0" * 64
+
+        def unlist(handed: dict) -> None:
+            handed["files"] = handed["files"][1:]
+
+        def no_digest(handed: dict) -> None:
+            handed["files"][0]["listedDigest"] = None
+
+        def no_digest_key(handed: dict) -> None:
+            del handed["files"][0]["listedDigest"]
+
+        cases = {
+            "other bytes": (lambda c: (c / files / ASSET_NAMES[0]).write_bytes(b"other"), None,
+                            "has other bytes than the release manifest names"),
+            "a file missing": (lambda c: (c / files / ASSET_NAMES[1]).unlink(), None,
+                               "was not read back from the draft exactly once"),
+            "a file listed but not read back": (lambda c: edit_listing(c, unlist), None,
+                                                "was not read back from the draft exactly once"),
+            "an extra file": (lambda c: (c / files / "extra.txt").write_bytes(b"x"), None,
+                              "does not name: ['extra.txt']"),
+            "another listed digest": (lambda c: edit_listing(c, set_digest), None, "GitHub lists another digest"),
+            "no listed digest": (lambda c: edit_listing(c, no_digest), None, "GitHub lists no digest"),
+            "a listing without its digest": (lambda c: edit_listing(c, no_digest_key), None, "GitHub lists no digest"),
+            "no read-back": (lambda c: shutil.rmtree(c / "build/release-recorded"), None, "handed on no read-back"),
+            "no sealed digest": (lambda c: None, {"RELEASE_MANIFEST_SHA256": ""}, "was not handed on"),
+        }
+        for case, (change, env, reason) in cases.items():
+            with self.subTest(case=case):
+                checkout = self.handed_on(prepared, "verify")
+                shutil.copytree(recorded / "build/release-recorded", checkout / "build/release-recorded")
+                change(checkout)
+                refused = self.phase(checkout, "verify", ok=False, **(env or {}))
+                self.assertIn(reason, refused.stderr)
+
+        # What verify proves for itself: the tag and the branch are the release commit.
+        for ref, reason in (("refs/tags/v0.3.0", "refs/tags/v0.3.0 is absent"),
+                            ("refs/heads/release/v0.3.0", f"refs/heads/release/v0.3.0 is {main[:8]}")):
+            with self.subTest(ref=ref):
+                if ref.startswith("refs/tags/"):
+                    self.fake.git("update-ref", "-d", ref)
+                else:
+                    self.fake.git("update-ref", ref, main)
+                refused = self.verify(prepared, recorded, ok=False)
+                self.assertIn(f"{reason}", refused.stderr)
+                self.fake.git("update-ref", ref, committed["commit"])
+        self.verify(prepared, recorded)
+        self.assertTrue(self.release_for("v0.3.0")["draft"])
+
+    def test_verify_checks_the_package_itself_not_only_prepares_word(self) -> None:
+        # As if `prepare` had sealed, and `record` attached, a package of another commit: every digest
+        # agrees, so only verify's own look at the package can find it.
+        prepared, _ = self.prepare("0.3.0")
+        recorded = self.publish(prepared, finalize=False)
+        checkout = self.handed_on(prepared, "verify")
+        shutil.copytree(recorded / "build/release-recorded", checkout / "build/release-recorded")
+        out, files = checkout / "build/release-prepared", checkout / "build/release-recorded/files"
+        forged = gate_bundle(checkout, checkout.parent / "forged", "0.3.0", "b" * 40)
+        state = json.loads((out / "release-state.json").read_text())
+        manifest = json.loads((out / "assets" / RELEASE_MANIFEST).read_bytes())
+        entries = []
+        for name in ASSET_NAMES:
+            data = (forged / name).read_bytes()
+            for target in (out / "assets", files):
+                (target / name).write_bytes(data)
+            entries.append({"name": name, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)})
+        manifest["assets"] = state["assets"] = entries
+        data = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
+        for target in (out / "assets", files):
+            (target / RELEASE_MANIFEST).write_bytes(data)
+        digest = hashlib.sha256(data).hexdigest()
+        state["releaseManifest"] = {"name": RELEASE_MANIFEST, "sha256": digest, "size": len(data)}
+        (out / "release-state.json").write_text(json.dumps(state))
+        listing = checkout / "build/release-recorded/release-recorded.json"
+        handed = json.loads(listing.read_text())
+        handed["files"] = [{**entry, "listedDigest": f"sha256:{entry['sha256']}"} for entry in [*entries, state["releaseManifest"]]]
+        listing.write_text(json.dumps(handed))
+        refused = self.phase(checkout, "verify", ok=False, RELEASE_MANIFEST_SHA256=digest)
+        self.assertIn("package provenance revision does not match the tag commit", refused.stderr)
 
     def test_the_release_needs_a_credential_to_write(self) -> None:
         prepared, _ = self.prepare("0.3.0")

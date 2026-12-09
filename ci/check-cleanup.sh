@@ -85,6 +85,7 @@ check 'grep -q "needs.package.outputs.sha256" <<<"$job" && grep -q "GITHUB_OUTPU
 prepare_job="$(awk '/^  prepare:$/ { inside = 1; print; next } inside && /^  [a-z][a-z-]*:$/ { exit } inside { print }' "$release_workflow")"
 record_job="$(awk '/^  record:$/ { inside = 1; print; next } inside && /^  [a-z][a-z-]*:$/ { exit } inside { print }' "$release_workflow")"
 finalize_job="$(awk '/^  finalize:$/ { inside = 1; print; next } inside && /^  [a-z][a-z-]*:$/ { exit } inside { print }' "$release_workflow")"
+verify_job="$(awk '/^  verify:$/ { inside = 1; print; next } inside && /^  [a-z][a-z-]*:$/ { exit } inside { print }' "$release_workflow")"
 step_line() { grep -n -F -- "$2" <<<"$1" | head -1 | cut -d: -f1 || true; }
 check '[[ ! -e "$root/.github/workflows/publish-release.yml" ]] && [[ "$(grep -l "workflow_dispatch:" "$root"/.github/workflows/*.yml)" == "$release_workflow" ]]' \
   "Release Signage is the only manual workflow; there is no second publishing path"
@@ -111,15 +112,19 @@ check '[[ "$(grep -c "bash ci/package.sh" "$release_workflow")" -eq 1 ]] && grep
   "the release builds its Module Package exactly once, from the release commit"
 check 'grep -q "release-assets.py verify-package" <<<"$prepare_job" && grep -q "ekklesia-corresponding-source verify" <<<"$prepare_job" && grep -q "ci/integration.sh.*build/release-assets" <<<"$prepare_job"' \
   "the package is verified, installed into Ekklesia, and given verified corresponding source"
-check 'grep -q "name: release-prepared" <<<"$prepare_job" && grep -q "name: release-prepared" <<<"$record_job" && grep -q "name: release-prepared" <<<"$finalize_job" && grep -q "needs: prepare$" <<<"$record_job" && grep -q "needs: \[prepare, record\]" <<<"$finalize_job"' \
-  "record and finalize receive only what prepare proved, and finalize only after record"
+check 'grep -q "name: release-prepared" <<<"$prepare_job" && grep -q "name: release-prepared" <<<"$record_job" && grep -q "name: release-prepared" <<<"$finalize_job" && grep -q "needs: prepare$" <<<"$record_job" && grep -q "needs: \[prepare, record\]" <<<"$verify_job" && grep -q "needs: \[prepare, record, verify\]" <<<"$finalize_job"' \
+  "record and finalize receive only what prepare proved, and finalize only after record and verify"
 check 'grep -qF "if: needs.prepare.outputs.mode == '"'"'release'"'"' && github.ref == '"'"'refs/heads/main'"'"'" <<<"$record_job"' \
   "a dry run, or a run off main, never reaches the jobs that write"
 check 'grep -qF "release_manifest_sha256: \${{ steps.seal.outputs.release_manifest_sha256 }}" <<<"$prepare_job" && grep -qF "RELEASE_MANIFEST_SHA256: \${{ needs.prepare.outputs.release_manifest_sha256 }}" <<<"$record_job" && grep -qF "RELEASE_MANIFEST_SHA256: \${{ needs.prepare.outputs.release_manifest_sha256 }}" <<<"$finalize_job"' \
   "record and finalize trust the artifact only at the release manifest digest prepare sealed"
+check 'grep -q "name: release-recorded" <<<"$record_job" && grep -q "name: release-recorded" <<<"$verify_job" && grep -q "name: release-prepared" <<<"$verify_job" && grep -q "ci/release.py verify$" <<<"$verify_job" && grep -qF "RELEASE_MANIFEST_SHA256: \${{ needs.prepare.outputs.release_manifest_sha256 }}" <<<"$verify_job" && grep -q "ekklesia-corresponding-source verify" <<<"$verify_job"' \
+  "verify checks what record read back from the draft, and the corresponding source again (ADR 0017)"
+check 'grep -qF "RELEASE_TOKEN: \${{ github.token }}" <<<"$verify_job" && ! grep -Eq "secrets\.|create-github-app-token|id-token|attestations" <<<"$verify_job" && [[ "$(grep -A 2 "^    permissions:" <<<"$verify_job" | tail -n 2 | tr -d " " | paste -sd ,)" == "contents:read,steps:" ]]' \
+  "verify holds only the job's read-only token: no secret, App token, environment or signing permission"
 check 'grep -q "^permissions: {}$" "$release_workflow" && ! grep -Eq "^ +contents: write" "$release_workflow" && ! grep -q "secrets\." <<<"$prepare_job"' \
   "no job can write with its own token, and prepare has no secret"
-check 'grep -q "environment: release" <<<"$record_job" && grep -q "environment: release" <<<"$finalize_job" && ! grep -q "environment:" <<<"$prepare_job"' \
+check 'grep -q "environment: release" <<<"$record_job" && grep -q "environment: release" <<<"$finalize_job" && ! grep -q "environment:" <<<"$prepare_job" && ! grep -q "environment:" <<<"$verify_job"' \
   "the jobs that hold the release App's token run in the release environment, and only they do"
 check '[[ "$(grep -c "actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc" "$release_workflow")" -eq 2 ]] && [[ "$(grep -c "permission-contents: write" "$release_workflow")" -eq 2 ]] && [[ "$(grep -c "RELEASE_TOKEN: \${{ steps.app.outputs.token }}" <<<"$record_job")" -eq 1 ]] && [[ "$(grep -c "RELEASE_TOKEN: \${{ steps.app.outputs.token }}" <<<"$finalize_job")" -eq 1 ]] && ! grep -q "EKKLESIA_RELEASE_TOKEN" "$release_workflow"' \
   "record and finalize write with Signage's own release App's token, never a shared one"
