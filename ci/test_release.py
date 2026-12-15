@@ -47,6 +47,7 @@ release_tool = importlib.util.module_from_spec(_release_spec)
 sys.modules["release_tool"] = release_tool  # its dataclasses look their module up by name
 _release_spec.loader.exec_module(release_tool)
 UNFINISHED = ".github/unfinished-releases.txt"
+EARLIER = ".github/earlier-releases.txt"
 TOKENS = (APP_TOKEN, READ_TOKEN, WRITE_TOKEN, ADMIN_TOKEN)
 MAINTAINER = "jpeet1218"
 CONTEXTS = ("lint", "typecheck", "test", "build", "package", "integration")
@@ -713,6 +714,52 @@ class ReleaseTest(unittest.TestCase):
                 refused = self.phase(checkout, "plan", ok=False, RELEASE_VERSION=version)
                 self.assertIn(reason, refused.stderr)
         self.assertEqual(self.fake.writes, [])
+
+    def test_releases_made_before_the_move_to_github_are_never_made_again(self) -> None:
+        # Ekklesia ADR 0108 §13: the Gitea releases have no tags here, so main's reviewed record lists
+        # them, and they count as released like any tag (here above the fixture's v0.1.5 and v0.2.0).
+        self.fixture.commit_files({EARLIER: b"# Released on Gitea.\n0.1.1\n0.2.0\n0.3.0  # the highest\n"},
+                                  "Record the releases made before the move to GitHub")
+        checkout = self.fixture.clone("earlier")
+        cases = {
+            "0.3.0": "Version 0.3.0 already exists. A version is never reused.",
+            "0.1.1": "Version 0.1.1 already exists. A version is never reused.",
+            "0.2.1": "does not follow 0.3.0",
+            "0.1.0": "does not follow 0.3.0",
+        }
+        for version, reason in cases.items():
+            with self.subTest(version=version):
+                refused = self.phase(checkout, "plan", ok=False, RELEASE_VERSION=version)
+                self.assertIn(reason, refused.stderr)
+        self.assertEqual(self.fake.writes, [])
+        # The next version after the highest of them is a release like any other.
+        committed = self.release("0.3.1")
+        self.assertEqual(self.fixture.refs()["refs/tags/v0.3.1"], committed["commit"])
+
+    def test_an_unreadable_record_of_earlier_releases_stops_every_run(self) -> None:
+        # A version it cannot read could be made again, so the run refuses rather than skip it.
+        for data, reason in (
+            (b"0.3.0\nv0.2.0\n", f'{EARLIER} lists "v0.2.0", which is not MAJOR.MINOR.PATCH.'),
+            (b"0.3.0\n0.3.0\n", f"{EARLIER} lists 0.3.0 twice."),
+            (b"0.3.0\n\xff\n", f"{EARLIER} is not UTF-8 text."),
+        ):
+            with self.subTest(reason=reason):
+                self.fixture.commit_files({EARLIER: data}, "Change the earlier releases")
+                refused = self.phase(self.fixture.clone(f"unreadable-{len(self.outputs)}"), "plan", ok=False,
+                                     RELEASE_VERSION="0.3.1")
+                self.assertIn(reason, refused.stderr)
+        self.assertEqual(self.fake.writes, [])
+
+    def test_the_record_of_earlier_releases_lists_the_gitea_inventory(self) -> None:
+        # Checked against the Gitea archive on 2026-12-04: v0.1.1 to v0.1.5, v0.2.0 and v0.3.0, each
+        # tag with a published release, and no v0.1.0. The fixture seeds none of it, so its own
+        # versions stand in.
+        found, problems = release_tool.earlier_releases((ROOT / EARLIER).read_text(encoding="utf-8"))
+        self.assertEqual(problems, [])
+        self.assertEqual(found, ["0.1.1", "0.1.2", "0.1.3", "0.1.4", "0.1.5", "0.2.0", "0.3.0"])
+        self.assertEqual(release_tool.EARLIER_RELEASES_FILE, EARLIER)
+        self.assertNotIn(EARLIER, SEEDED)
+        self.assertIn(f"/{EARLIER} @jpeet1218", (ROOT / ".github/CODEOWNERS").read_text(encoding="utf-8").splitlines())
 
     def test_a_tag_and_release_made_by_hand_are_refused_not_adopted(self) -> None:
         # A published release, and its tag at main, whose files state no release.

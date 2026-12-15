@@ -13,6 +13,7 @@
 # Release paths (docs/releasing.md)
 /.github/workflows/release.yml @jpeet1218
 /.github/release-maintainers.txt @jpeet1218
+/.github/earlier-releases.txt @jpeet1218
 /ci/release.py @jpeet1218
 /ci/release_github.py @jpeet1218
 /ci/release_version.py @jpeet1218

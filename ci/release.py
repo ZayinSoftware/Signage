@@ -44,7 +44,8 @@ running it again with the same version.
 
 The release commit is never written to `main` (it is protected): it lives on `release/v<version>` and
 under the tag. `main` states `0.0.0-development` and nothing follows a release (ADR 0010): released
-versions come only from the tags and the published releases. Nothing here forces, deletes, moves,
+versions come only from the tags, the published releases and the releases made before the move to
+GitHub (`.github/earlier-releases.txt`). Nothing here forces, deletes, moves,
 or overwrites a ref, a release asset, or a tag. The only releases ever deleted are a second draft
 `record` itself just made, and, by `abandon`, the drafts of a version main's record resolves. Inputs arrive as environment variables, never as shell.
 """
@@ -119,6 +120,9 @@ ONE_AUTHORIZATION = 'See docs/releasing.md, "One authorization per version".'
 # `unavailable` version's authorization and the release manifest it signed (ADR 0016 decision 7).
 UNFINISHED_RELEASES_FILE = ".github/unfinished-releases.txt"
 RECORDED_AUTHORIZATIONS = ".github/release-authorizations"
+# Releases published before the move to GitHub, whose tags this repository does not have (Ekklesia ADR
+# 0108 §13, §19 requirement 9): released versions too, so none is ever made again.
+EARLIER_RELEASES_FILE = ".github/earlier-releases.txt"
 ONE_RELEASE_AT_A_TIME = 'See docs/releasing.md, "One release at a time".'
 # The rulesets a repository administrator verified, which only an administrator is shown who may bypass:
 # the release environment's variable, set to what `release.py rulesets` prints (ADR 0016 decision 5).
@@ -376,6 +380,33 @@ def listed_lines(text: str) -> list[str]:
 
 def maintainers(text: str) -> list[str]:
     return listed_lines(text)
+
+
+def earlier_releases(text: str) -> tuple[list[str], list[str]]:
+    """The versions released before the move to GitHub, one `MAJOR.MINOR.PATCH` a line, and what is wrong
+    with the file. A line that is not a version, or a version listed twice, is a problem, never skipped:
+    a version this cannot read could be made again."""
+    found: list[str] = []
+    problems: list[str] = []
+    for line in listed_lines(text):
+        if versions.parse(line) is None:
+            problems.append(f'{EARLIER_RELEASES_FILE} lists "{line}", which is not MAJOR.MINOR.PATCH.')
+        elif line in found:
+            problems.append(f"{EARLIER_RELEASES_FILE} lists {line} twice.")
+        else:
+            found.append(line)
+    return found, problems
+
+
+def earlier_at(env: Environment, commit: str) -> tuple[list[str], list[str]]:
+    """The earlier releases as `commit` holds them. No file lists none; one that cannot be read refuses
+    (`file_at`), and one that is not UTF-8 text is a problem, never an empty list."""
+    data = file_at(env, commit, EARLIER_RELEASES_FILE)
+    try:
+        text = (data or b"").decode("utf-8")
+    except UnicodeDecodeError:
+        return [], [f"{EARLIER_RELEASES_FILE} is not UTF-8 text."]
+    return earlier_releases(text)
 
 
 def classify(version: str, tag_commit: str | None, branch_commit: str | None,
@@ -790,6 +821,8 @@ def plan(env: Environment) -> dict:
     published, drafts = releases_for_tag(releases, tag)
     records, record_problems = record_at(env, sha)
     problems.extend(record_problems)
+    earlier, earlier_problems = earlier_at(env, sha)
+    problems.extend(earlier_problems)
     mode, state_problems = classify(version, tag_commit, branch_commit, published, recorded_as(records, version))
     problems.extend(state_problems)
 
@@ -814,12 +847,14 @@ def plan(env: Environment) -> dict:
     elif ref == "refs/heads/main" and main_tip is not None and main_tip != sha:
         problems.append(f"main is at {main_tip[:8]} but this run checked out {sha[:8]}. Run the release again so it releases main's current tip.")
 
-    # 4. Is it a version that may be released? Released versions come from the tags and the published
-    #    releases only, never from main's files (ADR 0010). On resume, the version's own traces are not
-    #    "existing".
+    # 4. Is it a version that may be released? Released versions come from the tags, the published
+    #    releases and the releases made before the move to GitHub, never from main's files (ADR 0010).
+    #    On resume, the version's own traces are not "existing"; an earlier release is never this
+    #    release's own trace, so it always is.
     known = [value for value in tags if value != version]
     known.extend(value for value in (entry.get("tag_name", "").removeprefix("v")
                                      for entry in releases if not entry.get("draft")) if value != version)
+    known.extend(earlier)
     if published is not None and mode == "fresh":
         known.append(version)
     try:
