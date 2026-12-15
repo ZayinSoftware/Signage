@@ -160,8 +160,12 @@ anything else stops the run, and nothing is published for that version.
 ### Which versions are allowed
 
 The version must be the **next patch, minor, or major** after the highest released version: every
-`v*` tag and every published release, never `main`'s files (which always state `0.0.0-development`).
-With `v0.3.0` the highest, that is `0.3.1`, `0.4.0`, or `1.0.0`. A version that exists is never reused, a skipped
+`v*` tag, every published release, and every release made before the move to GitHub, never `main`'s
+files (which always state `0.0.0-development`). This repository has none of the earlier releases'
+tags, so [`.github/earlier-releases.txt`](../.github/earlier-releases.txt) lists them (Ekklesia ADR
+0108 §13): `0.1.1` to `0.3.0`, checked against the Gitea archive. It changes only in a reviewed pull
+request, and a line that is not a version, or a version listed twice, stops every run.
+With `0.3.0` the highest, that is `0.3.1`, `0.4.0`, or `1.0.0`. A version that exists is never reused, a skipped
 version (`0.30.0` for `0.3.0`) is refused as a likely typo, and older lines receive no release.
 
 ### One release at a time

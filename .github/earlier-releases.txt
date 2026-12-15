@@ -1,0 +1,15 @@
+# Releases published before this repository moved to GitHub, one version a line. Their tags are not
+# in this repository (it starts from a single commit), so `ci/release.py plan` reads this file beside
+# the tags and published releases: a version here counts as released, and is never made again
+# (Ekklesia ADR 0108 §13 and §19 requirement 9). Changed only in a reviewed pull request; never
+# edited after a release.
+#
+# Verified against the Gitea archive's tags and releases on 2026-12-04: 7 tags, each with a published
+# release. There was never a 0.1.0: the first tag is v0.1.1.
+0.1.1
+0.1.2
+0.1.3
+0.1.4
+0.1.5
+0.2.0
+0.3.0

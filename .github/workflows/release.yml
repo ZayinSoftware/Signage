@@ -21,7 +21,8 @@ name: Release Signage
 #   * Only a login listed in .github/release-maintainers.txt, only on main (a dry run may be rehearsed
 #     on any branch: it writes nothing and receives no credential that can). The user who triggers
 #     each attempt must be listed too, so a writer who re-runs a maintainer's run is refused.
-#   * The version must be the next patch, minor, or major after every tag and every published release.
+#   * The version must be the next patch, minor, or major after every tag, every published release, and
+#     every release made before the move to GitHub (.github/earlier-releases.txt).
 #     An existing version is never reused, a tag is never moved.
 #   * One release at a time (ADR 0016 decision 7): every other version whose tag or release branch
 #     exists must be finished (installable under Ekklesia's checks: published, immutable, its

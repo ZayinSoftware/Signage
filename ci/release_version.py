@@ -5,7 +5,8 @@ a version is* and *which files carry it*. Modelled on Ekklesia's `scripts/releas
 (platform ADR 0070), for Signage's own, independent version.
 
 A release version is `MAJOR.MINOR.PATCH`, nothing else: no `v` prefix, no pre-release suffix, no
-build metadata. Released versions come only from release tags and published releases (ADR 0010).
+build metadata. Released versions come only from release tags, published releases, and the releases
+made before the move to GitHub that `.github/earlier-releases.txt` lists (ADR 0010).
 `main` states `DEVELOPMENT_VERSION` in every versioned file and never a release; the release workflow
 writes the exact version into the release commit only, and nothing is written to `main`.
 """
