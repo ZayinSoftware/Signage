@@ -181,7 +181,7 @@ export function DisplaysPanel({
             ) : undefined}
           </div>
         }
-        description="A group is a set of screens that play the same timeline together, at the same moment. Most churches need only Main. Add a group for screens that should run their own loop, such as a nursery."
+        description="Screens in a group play the same thing together. Most churches need only Main."
         title="Screens and groups"
       >
         {renderLoadable(
@@ -203,7 +203,7 @@ export function DisplaysPanel({
                         Add display
                       </a>
                     }
-                    description="Pair a screen in Settings → Displays and it will appear here, in the Main group."
+                    description="Screens paired in Settings → Displays join the Main group."
                     title="No displays yet"
                   />
                 ) : undefined}
@@ -577,11 +577,7 @@ function PreviewDialog({
       actions={<Button onClick={onClose}>Close</Button>}
       className="signage-dialog--preview"
       data-testid="signage-preview-dialog"
-      description={
-        group === undefined
-          ? undefined
-          : `What the screens in ${group.name} are showing now, drawn by the display's own code.`
-      }
+      description={group === undefined ? undefined : `What the screens in ${group.name} show now.`}
       onDismiss={onClose}
       open={viewer !== undefined}
       title="Preview"
@@ -640,7 +636,7 @@ function NewGroupDialog({
         </>
       }
       data-testid="signage-new-group-dialog"
-      description="Screens in one group play together. Give it a name that says where or what, like Nursery hallway."
+      description="Name it for where it is, like Nursery hallway."
       initialFocusRef={input}
       onDismiss={onClose}
       open={open}

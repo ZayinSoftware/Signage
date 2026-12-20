@@ -36,7 +36,7 @@ const PAGE_HEADINGS: Readonly<
     title: "Playback",
   },
   timelines: {
-    description: "Build the loops your screens play, and choose which one is on.",
+    description: "Build loops of slides, and choose which one plays.",
     title: "Timelines",
   },
 });

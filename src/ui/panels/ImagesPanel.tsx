@@ -285,7 +285,7 @@ export function ImagesPanel({
               <EmptyState
                 description={
                   canManage
-                    ? "Choose Add images to upload a PNG, JPEG, or WebP. Once it is here you can put it in any timeline."
+                    ? "Choose Add images to upload a PNG, JPEG, or WebP."
                     : "Nobody has added an image yet."
                 }
                 title="No images yet"
@@ -709,7 +709,7 @@ function FolderDialogs({
           </>
         }
         data-testid="signage-folder-dialog"
-        description="Folders only help you find pictures. They never change a picture or how a timeline plays it."
+        description="Folders only help you find pictures."
         initialFocusRef={input}
         onDismiss={onClose}
         open={dialog === "new" || dialog === "rename"}

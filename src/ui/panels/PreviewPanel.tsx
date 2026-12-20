@@ -26,10 +26,7 @@ export function PreviewPanel(props: {
   readonly refreshMs?: number;
 }): ReactElement {
   return (
-    <Panel
-      description="Exactly what a display on this channel is showing, rendered by the display's own code."
-      title="Live preview"
-    >
+    <Panel description="Exactly what these screens show now." title="Live preview">
       <LivePreview {...props} />
     </Panel>
   );

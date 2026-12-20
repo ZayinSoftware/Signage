@@ -205,7 +205,9 @@ describe("Adding a display", () => {
   it("says there are none, once, only when there really are none", async () => {
     await mount(hostWith({ viewers: [] }));
     expect(container.textContent).toContain("No displays yet");
-    expect(container.textContent).toContain("it will appear here, in the Main group");
+    expect(container.textContent).toContain(
+      "Screens paired in Settings → Displays join the Main group.",
+    );
   });
 
   it("shows no empty state at all once a screen exists", async () => {
