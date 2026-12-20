@@ -577,11 +577,7 @@ function PreviewDialog({
       actions={<Button onClick={onClose}>Close</Button>}
       className="signage-dialog--preview"
       data-testid="signage-preview-dialog"
-      description={
-        group === undefined
-          ? undefined
-          : `What the screens in ${group.name} show now.`
-      }
+      description={group === undefined ? undefined : `What the screens in ${group.name} show now.`}
       onDismiss={onClose}
       open={viewer !== undefined}
       title="Preview"
