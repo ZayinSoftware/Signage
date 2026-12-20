@@ -135,7 +135,7 @@ export function TimelinesPanel({
             </Button>
           ) : undefined
         }
-        description="A timeline is a loop of slides. Build one here, then choose which timeline plays."
+        description="Each timeline is a loop of slides."
         title="Your timelines"
       >
         {renderLoadable(
@@ -152,7 +152,7 @@ export function TimelinesPanel({
                 }
                 description={
                   canManage
-                    ? "Create one, then add your images to it. Signage doesn't come with any ready-made."
+                    ? "Create one, then add your images to it."
                     : "Nobody has created a timeline yet."
                 }
                 title="No timelines yet"
@@ -1079,7 +1079,7 @@ function AddImagesDialog({
       }
       className="signage-dialog--wide"
       data-testid="signage-add-images-dialog"
-      description="Tick the pictures to show. They are added to the end of the loop in the order you tick them."
+      description="Ticked pictures go at the end, in the order you tick them."
       initialFocusRef={search}
       onDismiss={onClose}
       open={open}
@@ -1089,7 +1089,7 @@ function AddImagesDialog({
         <RowsPlaceholder label="Loading images…" rows={2} />
       ) : images.length === 0 ? (
         <EmptyState
-          description="Add pictures on the Images page first, then come back here to put them in this timeline."
+          description="Add pictures on the Images page first."
           title="No images in your library yet"
         />
       ) : (

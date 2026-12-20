@@ -27,7 +27,7 @@ export function PreviewPanel(props: {
 }): ReactElement {
   return (
     <Panel
-      description="Exactly what a display on this channel is showing, rendered by the display's own code."
+      description="Exactly what these screens show now."
       title="Live preview"
     >
       <LivePreview {...props} />

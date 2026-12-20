@@ -736,9 +736,7 @@ describe("Signage dashboard", () => {
     expect(container.textContent).not.toContain("six-digit code");
     expect(container.textContent).toContain("Screens and groups");
     // Groups, not audiences and keys, are the everyday model; audiences wait under Advanced.
-    expect(container.textContent).toContain(
-      "A group is a set of screens that play the same timeline",
-    );
+    expect(container.textContent).toContain("Screens in a group play the same thing together.");
     expect(container.querySelector("[data-testid='signage-audiences']")?.hasAttribute("open")).toBe(
       false,
     );

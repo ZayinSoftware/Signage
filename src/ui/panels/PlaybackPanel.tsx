@@ -136,7 +136,7 @@ export function PlaybackPanel({
             </span>
           )
         }
-        description="Every screen in this channel group shows the same slide at the same moment."
+        description="Every screen in this group shows the same slide."
         title="On screen now"
       >
         {groupId === undefined
