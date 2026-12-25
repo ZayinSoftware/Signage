@@ -75,8 +75,9 @@ decision gets a new ADR that supersedes the old one; never rewrite a historical 
   advanced, resolve and review every overlap, and get every check passing on the resulting commit
   (platform ADR 0106 rule 5). Signage is developed, versioned, and released on its own, against
   published Ekklesia contracts only, never an unreleased Ekklesia branch. This authorizes no work:
-  Stage 2.6's module implementation (Track B) waits until Ekklesia's Stage 2.5a is complete and
-  released, and every review, verification, and release requirement here still applies.
+  Stage 2.6's module implementation (Track B) waits until Ekklesia 0.2.11 is published, and use in a
+  real church installation waits until Ekklesia's Stage 2.5a is complete (platform ADR 0137). Every
+  review, verification, and release requirement here still applies.
 - Never start the **Release Signage** workflow (other than as a dry run you were asked for). A release
   is made only by that workflow, started by a maintainer listed in `.github/release-maintainers.txt`
   (`docs/releasing.md`, ADR 0009): there is no version-bump pull request. Do not edit the version in
