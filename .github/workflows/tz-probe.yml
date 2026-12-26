@@ -1,0 +1,20 @@
+name: Time zone probe (temporary)
+on:
+  push:
+    branches: [claude/project-thread-rs53zb-tzprobe]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: How a ruleset's last change reads with an installation token and without one
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          url=https://api.github.com/repos/ZayinSoftware/Ekklesia/rulesets/30507947
+          echo "installation token: $(curl -s -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/json' "$url" | jq -r .updated_at)"
+          echo "installation token, Accept vnd: $(curl -s -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "$url" | jq -r .updated_at)"
+          echo "anonymous: $(curl -s -H 'Accept: application/json' "$url" | jq -r .updated_at)"
+          echo "installation token, Time-Zone UTC: $(curl -s -H "Authorization: Bearer $GH_TOKEN" -H 'Time-Zone: Etc/UTC' "$url" | jq -r .updated_at)"
+          node -e 'fetch(process.argv[1],{headers:{Authorization:`Bearer ${process.env.GH_TOKEN}`,Accept:"application/json"}}).then(r=>r.json()).then(j=>console.log("node fetch, installation token:", j.updated_at))' "$url"
