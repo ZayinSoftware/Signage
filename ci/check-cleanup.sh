@@ -54,6 +54,11 @@ for pin in platform.env platform-main.env; do
 done
 check 'grep -q "^EKKLESIA_PLATFORM_REF=refs/tags/" "$root/ci/platform.env"' \
   "the minimum leg is a released Core, by its tag"
+floor="$(sed -n 's/^    "platform": ">=\([0-9.]*\) .*/\1/p' "$root/ekklesia.module.json")"
+check '[[ -n "$floor" ]] && grep -qxF "EKKLESIA_PLATFORM_REF=refs/tags/v$floor" "$root/ci/platform.env"' \
+  "the minimum leg is the lowest Core the manifest's range admits"
+check 'grep -Eq "^          - minimum$" <<<"$job" && grep -Eq "^          - main$" <<<"$job"' \
+  "integration runs both legs: the minimum Core and Core main"
 check 'grep -qF "rev-parse \"refs/remotes/pinned^{commit}\"" "$root/ci/fetch-platform.sh" && grep -q "does not resolve to EKKLESIA_PLATFORM_COMMIT" "$root/ci/fetch-platform.sh"' \
   "the fetch verifies that the pinned ref resolves to the pinned commit"
 

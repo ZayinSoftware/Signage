@@ -76,11 +76,12 @@ describe("Signage module manifest", () => {
   it("declares the module's product identity at the current manifest version", async () => {
     const manifest = await readManifest();
 
-    // Version 10 classifies every permission and bucket (platform ADR 0078), and the first release of
-    // Ekklesia that reads it is 0.2.10: 0.2.9 and older refuse the manifest outright, so the platform
-    // range starts there. It ends before 0.3.0, the next minor line, which Signage has not been tested
-    // on yet (Stage 2 plan decision D3; platform #153). The Module SDK range is the oldest SDK whose API
-    // Signage's code uses (it built against 0.2.6); at runtime the SDK is the platform's own version.
+    // Version 10 classifies every permission and bucket (platform ADR 0078). The platform range starts
+    // at 0.2.12, the first Ekklesia published from GitHub and the oldest one CI can install Signage
+    // into (ci/platform.env). It ends before 0.3.0, the next minor line, which Signage has not been
+    // tested on yet (Stage 2 plan decision D3; platform #153). The Module SDK range is the oldest SDK
+    // whose API Signage's code uses (it built against 0.2.6); at runtime the SDK is the platform's own
+    // version.
     expect(manifest.manifestVersion).toBe(10);
     expect(manifest.id).toBe("signage");
     expect(manifest.name).toBe("Signage");
@@ -90,7 +91,7 @@ describe("Signage module manifest", () => {
     expect(SIGNAGE_VERSION).toBe(packageVersion);
     expect(manifest.compatibility).toEqual({
       moduleSdk: ">=0.2.6 <0.3.0",
-      platform: ">=0.2.10 <0.3.0",
+      platform: ">=0.2.12 <0.3.0",
     });
   });
 
