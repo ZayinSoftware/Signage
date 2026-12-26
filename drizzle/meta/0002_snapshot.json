@@ -1,5 +1,5 @@
 {
-  "id": "f0358c30-3c5c-4f87-a1af-72ea421573c8",
+  "id": "fcc5c097-5d13-4cc0-975f-4d2942d5b716",
   "prevId": "bc5dd84b-efca-4302-8525-f00c6bf8a053",
   "version": "7",
   "dialect": "postgresql",
@@ -1011,6 +1011,12 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
+        },
+        "item_label": {
+          "name": "item_label",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "renderer_contribution_id": {
           "name": "renderer_contribution_id",

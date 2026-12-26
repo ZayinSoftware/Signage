@@ -26,8 +26,8 @@ Signage is feature-complete for its declared scope, and has run in production si
 
 - The module package, manifest (v10), four capabilities, six permissions, ten operator settings, and
   one logical storage bucket.
-- Twelve tables and three migrations (the initial schema, image folders, and a selection's pictures),
-  all declared non-destructive.
+- Twelve tables and three migrations (the initial schema, image folders, and a selection's pictures and
+  name), all declared non-destructive.
 - Native image ingest: one image per streamed request, 25 MiB, content-addressed, with display and
   thumbnail renditions and temporary object keys removed after any unsuccessful upload.
 - The content provider contract (1.1.0) and registry, a bounded and sanitized call path, and

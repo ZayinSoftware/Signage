@@ -363,6 +363,13 @@ describe("provider selection", () => {
         variants: [{ audienceKey: null, payload: { when: new Date() } }],
       },
       { itemId: "", itemRevision: "1", variants: [{ audienceKey: null, payload: {} }] },
+      { itemId: "a", itemRevision: "1", label: "", variants: [{ audienceKey: null, payload: {} }] },
+      {
+        itemId: "a",
+        itemRevision: "1",
+        label: "n".repeat(201),
+        variants: [{ audienceKey: null, payload: {} }],
+      },
     ];
 
     for (const resolution of malformed) {
@@ -423,7 +430,10 @@ describe("provider selection", () => {
 
       const outcome = await registry.resolveNext("fixture.announcements", request());
 
-      expect(outcome).toMatchObject({ kind: "resolved", resolution: { pictures: [] } });
+      expect(outcome).toMatchObject({
+        kind: "resolved",
+        resolution: { label: null, pictures: [] },
+      });
     });
 
     it("refuses a picture list it could not store or draw", async () => {

@@ -337,6 +337,7 @@ export interface StoredSelection {
   readonly providerId: string;
   readonly itemId: string;
   readonly itemRevision: string;
+  readonly itemLabel: string | null;
   readonly rendererContributionId: string | null;
   readonly rendererContributionVersion: string | null;
   readonly presentation: unknown;
@@ -364,6 +365,7 @@ export interface SelectionChanges {
   readonly stale?: boolean;
   readonly durationMs?: number;
   readonly itemRevision?: string;
+  readonly itemLabel?: string | null;
   readonly presentation?: unknown;
   readonly pictures?: readonly StoredSelectionPicture[];
   /** Replaces the whole variant set. A partial update would leave an audience rendering a payload

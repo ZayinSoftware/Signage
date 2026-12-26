@@ -168,7 +168,7 @@ describe("Signage schema", () => {
       readFile(new URL("../ekklesia.module.json", import.meta.url), "utf8"),
       readFile(new URL("../drizzle/0000_initial.sql", import.meta.url)),
       readFile(new URL("../drizzle/0001_image_folders.sql", import.meta.url)),
-      readFile(new URL("../drizzle/0002_selection_pictures.sql", import.meta.url)),
+      readFile(new URL("../drizzle/0002_selection_pictures_and_label.sql", import.meta.url)),
     ]);
     const journal = parseDrizzleMigrationJournal(JSON.parse(journalInput) as unknown);
     const policy = parseModuleMigrationPolicy(JSON.parse(policyInput) as unknown);
@@ -177,14 +177,14 @@ describe("Signage schema", () => {
     expect(journal.entries.map((entry) => entry.tag)).toEqual([
       "0000_initial",
       "0001_image_folders",
-      "0002_selection_pictures",
+      "0002_selection_pictures_and_label",
     ]);
     expect(policy).toMatchObject({
       moduleId: "signage",
       entries: [
         { tag: "0000_initial", destructive: { mode: "none" } },
         { tag: "0001_image_folders", destructive: { mode: "none" } },
-        { tag: "0002_selection_pictures", destructive: { mode: "none" } },
+        { tag: "0002_selection_pictures_and_label", destructive: { mode: "none" } },
       ],
     });
     expect(manifest.entrypoints.migrations).toBe("./drizzle");
@@ -194,17 +194,20 @@ describe("Signage schema", () => {
     expect(migrations.map((bytes) => createHash("sha256").update(bytes).digest("hex"))).toEqual([
       "fbbc448f9a951818bf37e89849ccdbfb55f3221260db0f59d1a2b245cc126838",
       "c5a1a6e14d42c629689ccba8ef3b7d750fa8813c525cffbc7d94d6bb2fba0e3b",
-      "b68d296d4a325d6a7bce8b92a7153a8101f3d3c946622f42a5610df3c6edcbe5",
+      "23cf7390558ffeb6448e345530d5e29304b5b1bc560d5647d3b212be003463cd",
     ]);
   });
 
-  it("adds a selection's pictures as one new column that every existing row leaves empty", async () => {
+  it("adds a selection's pictures and name as new columns that every existing row leaves empty", async () => {
     const sql = await readFile(
-      new URL("../drizzle/0002_selection_pictures.sql", import.meta.url),
+      new URL("../drizzle/0002_selection_pictures_and_label.sql", import.meta.url),
       "utf8",
     );
 
-    expect(sql.trim()).toBe('ALTER TABLE "signage_selections" ADD COLUMN "pictures" jsonb;');
+    expect(sql.split("--> statement-breakpoint").map((statement) => statement.trim())).toEqual([
+      'ALTER TABLE "signage_selections" ADD COLUMN "item_label" text;',
+      'ALTER TABLE "signage_selections" ADD COLUMN "pictures" jsonb;',
+    ]);
   });
 
   it("adds image folders without touching a row, a column's meaning, or a stored object", async () => {

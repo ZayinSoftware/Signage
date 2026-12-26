@@ -304,6 +304,7 @@ export function createPlaybackService(
       groupId: input.group.group.id,
       id,
       itemId: input.resolution.itemId,
+      itemLabel: input.resolution.label,
       itemRevision: input.resolution.itemRevision,
       pictures: input.resolution.pictures,
       presentation: input.resolution.presentation ?? null,
@@ -673,6 +674,7 @@ export function createPlaybackService(
     await options.store.updateSelection(selectionId, {
       availableUntil: outcome.resolution.availableUntil,
       bumpRevision: true,
+      itemLabel: outcome.resolution.label,
       itemRevision: outcome.resolution.itemRevision,
       pictures: outcome.resolution.pictures,
       presentation: outcome.resolution.presentation ?? null,

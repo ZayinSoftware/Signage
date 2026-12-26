@@ -22,8 +22,8 @@
  * reaching a television.
  */
 
-/** The contract version Signage implements. 1.1.0 added pictures and a display name (ADR 0018), both
- * optional, so a provider written against 1.0.0 is unchanged. */
+/** The contract version Signage implements. 1.1.0 added pictures, and names for a provider and its
+ * items (ADR 0018). All are optional, so a provider written against 1.0.0 is unchanged. */
 export const SIGNAGE_PROVIDER_CONTRACT_VERSION = "1.1.0";
 
 /** Major-version compatibility: a provider written against `1.x` works, `2.x` does not. Stated as a
@@ -107,6 +107,9 @@ export interface SignageProviderResolution {
   readonly itemId: string;
   /** Changes whenever the payload changes and the item stays the same thing. */
   readonly itemRevision: string;
+  /** What staff see this item called, such as its title. Shown in the Dashboard, never on a screen.
+   * Without it, its id. */
+  readonly label?: string;
   /** Overrides this provider's default duration for this one item. */
   readonly durationMs?: number;
   /** When this selection stops being valid, as an absolute ISO 8601 instant. */

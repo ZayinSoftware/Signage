@@ -35,8 +35,9 @@ display fetches the bytes, keeps them, and hands them to the renderer.
 2. **A registration may carry `readPicture({ itemId, key, revision })`.** It returns `{ url }`, or
    `null` when it has no such picture now. What the platform's `createReadUrl` returns can be passed on
    as it is. A provider whose resolution carries pictures must have it, or the resolution is refused.
-3. **Signage stores the names, never an address.** `signage_selections` gains one nullable column,
-   `pictures`, in migration `0002_selection_pictures`. It is additive and changes no existing row.
+3. **Signage stores the names, never an address.** `signage_selections` gains a nullable column,
+   `pictures`. Migration `0002_selection_pictures_and_label` adds it with the column of decision 8. It is
+   additive and changes no existing row.
 4. **An address is made for each answer to a display.** Building a display's state asks the provider for
    each picture of the current and recent selections, once per picture. The call has the same deadline
    and the same validation as every provider call. Only `http` and `https` addresses are passed on.
@@ -53,8 +54,10 @@ display fetches the bytes, keeps them, and hands them to the renderer.
    pictures the display does not have yet. One that is still missing is absent from the map, and the
    renderer decides what the slide looks like without it. When a later state finds it there, the input's
    `generation` changes and the mounted renderer is updated in place.
-8. **A registration may carry `displayName`**, what people see the provider called. Signage reports it
-   with the provider's health. Until now the only name it had was the id (issue #32).
+8. **A provider and its items may have names for people.** A registration may carry `displayName`, and a
+   resolution may carry `label`, such as an announcement's title. Until now the Dashboard could only show
+   their ids (issues #32 and #38). The label is stored with the selection, in the nullable column
+   `item_label`, so what played last week keeps its name. Neither is ever sent to a display.
 
 Both capabilities, `signage.content-providers` and `signage.slide-renderer`, become 1.1.0. Everything
 new is optional. A provider and a renderer written against 1.0.0 work unchanged.
@@ -72,7 +75,7 @@ new is optional. A provider and a renderer written against 1.0.0 work unchanged.
   deleted it. That is the same as for a payload, and it is what makes offline continuation possible.
   Withdrawing the item takes the slide down.
 - Going back to a Signage release before this one is safe for the data: the older code never reads the
-  column.
+  new columns.
 
 ## Alternatives
 

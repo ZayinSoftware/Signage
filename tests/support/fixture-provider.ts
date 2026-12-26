@@ -27,6 +27,8 @@ import type {
 export interface FixtureItem {
   readonly id: string;
   readonly label: string;
+  /** Send the label with the item, as a 1.1.0 provider may. */
+  readonly named?: boolean;
   /** Payload for the default audience. */
   readonly payload: Record<string, SignageJsonValue>;
   /** Payload for one specific audience, when this item has one. */
@@ -129,6 +131,7 @@ export function createFixtureProvider(options: FixtureProviderOptions): FixtureP
       availableUntil: item.availableUntil ?? null,
       itemId: item.id,
       itemRevision: revisionOf(item),
+      ...(item.named === true ? { label: item.label } : {}),
       variants,
       ...(item.durationMs === undefined ? {} : { durationMs: item.durationMs }),
       ...(item.pictures === undefined ? {} : { pictures: item.pictures }),
