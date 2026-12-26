@@ -79,6 +79,8 @@ export interface SignagePlaybackServiceOptions {
   readonly setTimer?: (handler: () => void, delayMs: number) => unknown;
   readonly clearTimer?: (handle: unknown) => void;
   readonly onSnapshot?: (snapshot: PlaybackSnapshot, reason: PlaybackReason) => void;
+  /** A channel group is gone and has no more snapshots: drop the last one it published. */
+  readonly onGroupForgotten?: (groupId: string) => void;
   readonly newId?: () => string;
 }
 
@@ -110,6 +112,9 @@ export interface SignagePlaybackService {
     readonly sourceId?: string;
     readonly itemId?: string;
   }): Promise<void>;
+  /** Lets go of a channel group that was deleted: its timer, and through `onGroupForgotten` its last
+   * snapshot. Called after the deletion commits. */
+  forgetGroup(groupId: string): Promise<void>;
   /** Reconciles every group and arms its timer. */
   start(): Promise<void>;
   stop(): void;
@@ -138,10 +143,17 @@ export function createPlaybackService(
     const previous = locks.get(groupId) ?? Promise.resolve();
     const next = previous.then(run, run);
     // The chain must not break on a failure, or one rejected command would deadlock the group.
-    locks.set(
-      groupId,
-      next.catch(() => undefined),
+    const settled = next.then(
+      () => undefined,
+      () => undefined,
     );
+    locks.set(groupId, settled);
+    // An idle chain is dropped, so a deleted group, or an id that never named one, leaves nothing.
+    void settled.then(() => {
+      if (locks.get(groupId) === settled) {
+        locks.delete(groupId);
+      }
+    });
     return next;
   }
 
@@ -395,13 +407,27 @@ export function createPlaybackService(
       groupId,
       setTimer(() => {
         timers.delete(groupId);
-        void reconcile(groupId, "timer").catch(() => {
+        void reconcile(groupId, "timer").catch((error: unknown) => {
+          if (error instanceof SignageError && error.code === "SIGNAGE_NOT_FOUND") {
+            // The group itself is gone. Looking again would fail the same way every second, forever.
+            forget(groupId);
+            return;
+          }
           // A failed reconciliation must not stop the clock. The next command or the next arm
           // recovers, and nothing about the failure reaches a screen.
           armTimer(groupId, atMs + 1000, atMs);
         });
       }, delay),
     );
+  }
+
+  function forget(groupId: string): void {
+    armTimer(groupId, null, now());
+    try {
+      options.onGroupForgotten?.(groupId);
+    } catch {
+      // Observability must never change committed playback state.
+    }
   }
 
   function publish(snapshot: PlaybackSnapshot, reason: PlaybackReason): void {
@@ -748,6 +774,12 @@ export function createPlaybackService(
         name: "Main",
       });
       return requireGroup(groupId);
+    },
+
+    async forgetGroup(groupId: string): Promise<void> {
+      // In the group's own turn: work that was already queued may still arm a timer or publish, and
+      // everything queued after this finds no group.
+      await withGroupLock(groupId, async () => forget(groupId));
     },
 
     async invalidate(notice): Promise<void> {

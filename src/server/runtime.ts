@@ -232,6 +232,11 @@ export function createSignageModuleRuntime(
 
       playback = createPlaybackService({
         now: () => now().getTime(),
+        onGroupForgotten: (groupId) => {
+          if (snapshots.delete(groupId)) {
+            publish(context);
+          }
+        },
         onSnapshot: (snapshot) => {
           snapshots.set(snapshot.groupId, snapshot);
           publish(context);

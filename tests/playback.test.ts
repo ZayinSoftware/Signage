@@ -31,6 +31,7 @@ describe("authoritative playback", () => {
   let clock: number;
   let counter: number;
   let published: { snapshot: PlaybackSnapshot; reason: string }[];
+  let forgotten: string[];
   /** Timers are captured rather than run: a test drives the clock, so nothing depends on real time
    * and a reconciliation is never racing a test's assertions. */
   let armed: { handler: () => void; delayMs: number } | undefined;
@@ -44,6 +45,7 @@ describe("authoritative playback", () => {
     clock = START;
     counter = 0;
     published = [];
+    forgotten = [];
     armed = undefined;
     store = createMemorySignageStore({ now: () => new Date(clock) });
     registry = createProviderRegistry({ now: () => new Date(clock), timeoutMs: 1000 });
@@ -59,6 +61,7 @@ describe("authoritative playback", () => {
       },
       newId,
       now: () => clock,
+      onGroupForgotten: (groupId) => forgotten.push(groupId),
       onSnapshot: (snapshot, reason) => published.push({ reason, snapshot }),
       registry,
       setTimer: (handler, delayMs) => {
@@ -612,6 +615,65 @@ describe("authoritative playback", () => {
     expect(after.activeTimelineId).toBe(timeline.timeline.id);
     expect(after.currentSelectionId).toBe(before.currentSelectionId);
     expect(after.deadlineAtMs).toBe(before.deadlineAtMs);
+  });
+
+  it("stops looking at a channel group once it is deleted", async () => {
+    await seedGroup();
+    const timeline = await seedPattern();
+    const foyer = newId();
+    await store.createChannelGroup({
+      channelId: newId(),
+      channelName: "Default",
+      groupId: foyer,
+      name: "Foyer",
+    });
+    await service.activate(foyer, timeline.timeline.id, "now");
+    const main = (await store.listChannelGroups()).find((group) => group.group.id !== foyer);
+
+    await store.deleteChannelGroup(foyer, main?.channels[0]?.id ?? "");
+    expect(armed).toBeDefined();
+    // Nobody told playback. Its timer finds no group, and that is the last time it looks: retrying a
+    // group that is gone would be a failed lookup a second, for good.
+    await tick(5000);
+
+    expect(armed).toBeUndefined();
+    expect(forgotten).toEqual([foyer]);
+  });
+
+  it("lets go of a deleted group at once when it is told, after work already in line", async () => {
+    await seedGroup();
+    const timeline = await seedPattern();
+    const foyer = newId();
+    await store.createChannelGroup({
+      channelId: newId(),
+      channelName: "Default",
+      groupId: foyer,
+      name: "Foyer",
+    });
+
+    // The activation arms a timer, and it is still running when the group is let go.
+    const activated = service.activate(foyer, timeline.timeline.id, "now");
+    const forgetting = service.forgetGroup(foyer);
+    await Promise.all([activated, forgetting]);
+
+    expect(armed).toBeUndefined();
+    expect(forgotten).toEqual([foyer]);
+  });
+
+  it("keeps the clock going through a failure that is not a deleted group", async () => {
+    const group = await seedGroup();
+    const timeline = await seedPattern();
+    await service.activate(group.group.id, timeline.timeline.id, "now");
+
+    const { findChannelGroup } = store;
+    store.findChannelGroup = () => Promise.reject(new Error("the database is briefly away"));
+    await tick(5000);
+    expect(armed?.delayMs).toBe(1000);
+    expect(forgotten).toEqual([]);
+
+    store.findChannelGroup = findChannelGroup;
+    await tick(1000);
+    expect(await currentItem(group.group.id)).toBe("greeting");
   });
 
   it("publishes a compact snapshot, with no payload or timeline in it", async () => {
