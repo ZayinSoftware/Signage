@@ -75,11 +75,22 @@ export function createMemoryStore(): SignageLocalStore {
   };
 }
 
-export function createMemoryMediaCache(): SignageMediaCache {
-  const stored = new Map<string, string>();
+/** How long {@link createMemoryMediaCache} uses an address again: well inside the fifteen minutes the
+ * platform gives one by default. */
+export const SIGNAGE_ADDRESS_REUSE_MS = 5 * 60_000;
+
+/** Remembers each slide's address, never its bytes: for the Dashboard's preview, which is always online
+ * and wants no copy. An address stops working, so it is forgotten in good time and the next state's
+ * fresh one is used instead. */
+export function createMemoryMediaCache(now: () => number = Date.now): SignageMediaCache {
+  const stored = new Map<string, { readonly atMs: number; readonly url: string }>();
   return {
     count: () => Promise.resolve(stored.size),
-    find: (key: string) => Promise.resolve(stored.get(key)),
+    find(key: string): Promise<string | undefined> {
+      const entry = stored.get(key);
+      const usable = entry !== undefined && now() - entry.atMs < SIGNAGE_ADDRESS_REUSE_MS;
+      return Promise.resolve(usable ? entry.url : undefined);
+    },
     prune(keep: readonly string[]): Promise<void> {
       const retained = new Set(keep);
       for (const key of [...stored.keys()]) {
@@ -93,7 +104,7 @@ export function createMemoryMediaCache(): SignageMediaCache {
       // Holds plain URLs, nothing the browser has to be given back.
     },
     store(key: string, url: string): Promise<string | undefined> {
-      stored.set(key, url);
+      stored.set(key, { atMs: now(), url });
       return Promise.resolve(url);
     },
   };

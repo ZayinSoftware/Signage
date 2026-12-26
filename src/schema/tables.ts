@@ -421,6 +421,9 @@ export const selections = moduleTable(
     rendererContributionVersion: text("renderer_contribution_version"),
     /** Opaque presentation values the provider itself supplied to its own renderer. */
     presentation: jsonb("presentation"),
+    /** The pictures the provider's item is drawn with: names, revisions and sizes, never an address
+     * (ADR 0018). Null for an item without any. */
+    pictures: jsonb("pictures"),
     durationMs: integer("duration_ms").notNull(),
     resolvedAt: instant("resolved_at").notNull().defaultNow(),
     startedAt: instant("started_at"),

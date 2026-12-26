@@ -318,6 +318,14 @@ export interface StoredSelectionVariant {
   readonly payload: unknown;
 }
 
+/** One picture a selection is drawn with, as its provider named it (ADR 0018). */
+export interface StoredSelectionPicture {
+  readonly key: string;
+  readonly revision: string;
+  readonly width: number;
+  readonly height: number;
+}
+
 /** One logical selection, resolved once for a whole channel group. */
 export interface StoredSelection {
   readonly id: string;
@@ -332,6 +340,7 @@ export interface StoredSelection {
   readonly rendererContributionId: string | null;
   readonly rendererContributionVersion: string | null;
   readonly presentation: unknown;
+  readonly pictures: readonly StoredSelectionPicture[];
   readonly durationMs: number;
   readonly resolvedAt: Date;
   readonly startedAt: Date | null;
@@ -356,6 +365,7 @@ export interface SelectionChanges {
   readonly durationMs?: number;
   readonly itemRevision?: string;
   readonly presentation?: unknown;
+  readonly pictures?: readonly StoredSelectionPicture[];
   /** Replaces the whole variant set. A partial update would leave an audience rendering a payload
    * from a revision that no longer exists. */
   readonly variants?: readonly StoredSelectionVariant[];

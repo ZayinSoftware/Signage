@@ -19,6 +19,7 @@ import {
   type StoredChannelGroupDetail,
   type StoredPlaybackState,
   type StoredSelection,
+  type StoredSelectionPicture,
   type StoredSelectionVariant,
 } from "./types.js";
 
@@ -77,6 +78,8 @@ function toSelection(
     id: row.id,
     itemId: row.itemId,
     itemRevision: row.itemRevision,
+    // Written only by this store, from pictures that were validated on the way in.
+    pictures: (row.pictures as readonly StoredSelectionPicture[] | null) ?? [],
     presentation: row.presentation,
     providerId: row.providerId,
     rendererContributionId: row.rendererContributionId,
@@ -228,6 +231,7 @@ export function createPlaybackStore(database: ModuleDrizzleDatabase): SignagePla
           id: selection.id,
           itemId: selection.itemId,
           itemRevision: selection.itemRevision,
+          pictures: selection.pictures.length === 0 ? null : selection.pictures,
           presentation: selection.presentation,
           providerId: selection.providerId,
           rendererContributionId: selection.rendererContributionId,
@@ -354,6 +358,9 @@ export function createPlaybackStore(database: ModuleDrizzleDatabase): SignagePla
           if (changes[key] !== undefined) {
             values[key] = changes[key];
           }
+        }
+        if (changes.pictures !== undefined) {
+          values.pictures = changes.pictures.length === 0 ? null : changes.pictures;
         }
         if (changes.bumpRevision === true) {
           values.revision = sql`${selections.revision} + 1`;

@@ -56,6 +56,7 @@ describe("content provider registry", () => {
         consecutiveFailures: 0,
         contractVersion: "1.0.0",
         defaultDurationMs: 5000,
+        displayName: null,
         lastFailureAt: null,
         lastFailureCode: null,
         lastSuccessAt: null,
@@ -383,6 +384,142 @@ describe("provider selection", () => {
       expect(outcome).toEqual({ code: "SIGNAGE_PROVIDER_RESULT_INVALID", kind: "failed" });
       handle.unregister();
     }
+  });
+
+  describe("pictures (contract 1.1.0)", () => {
+    const poster = { height: 630, key: "poster", revision: "sha-1", width: 1200 };
+
+    function withPictures(pictures: unknown, options: { readonly displayName?: string } = {}) {
+      return createFixtureProvider({
+        items: [
+          { id: "a", label: "A", payload: { poster: "poster" }, pictures: pictures as never },
+        ],
+        policy: "cycle",
+        providerId: "fixture.pictures",
+        sourceId: "s",
+        sourceLabel: "S",
+        ...options,
+      });
+    }
+
+    it("carries an item's pictures as names and sizes, and reads each one's address on request", async () => {
+      const provider = withPictures([{ ...poster, objectKey: "private/poster" }]);
+      registry.capability.register(provider.registration);
+
+      const outcome = await registry.resolveNext("fixture.pictures", request({ sourceId: "s" }));
+
+      // Only what the contract names is kept: anything else a provider attached stays with it.
+      expect(outcome).toMatchObject({ kind: "resolved", resolution: { pictures: [poster] } });
+      expect(JSON.stringify(outcome)).not.toContain("private/poster");
+      const asked = { itemId: "a", key: "poster", revision: "sha-1" };
+      expect(await registry.readPicture("fixture.pictures", asked)).toBe(
+        "https://cdn.invalid/poster?sig=1",
+      );
+      expect(provider.pictureRequests).toEqual([asked]);
+    });
+
+    it("gives an item without pictures none, so a 1.0.0 provider is unchanged", async () => {
+      registry.capability.register(announcementsFixture().registration);
+
+      const outcome = await registry.resolveNext("fixture.announcements", request());
+
+      expect(outcome).toMatchObject({ kind: "resolved", resolution: { pictures: [] } });
+    });
+
+    it("refuses a picture list it could not store or draw", async () => {
+      const malformed: unknown[] = [
+        "poster",
+        [null],
+        [{ ...poster, key: "" }],
+        [{ ...poster, revision: undefined }],
+        [{ ...poster, revision: "r".repeat(129) }],
+        [{ ...poster, width: 0 }],
+        [{ ...poster, height: 1.5 }],
+        [{ ...poster, width: 20_001 }],
+        [poster, poster],
+        ["a", "b", "c", "d", "e"].map((key) => ({ ...poster, key })),
+      ];
+
+      for (const pictures of malformed) {
+        const handle = registry.capability.register(withPictures(pictures).registration);
+        expect(await registry.resolveNext("fixture.pictures", request({ sourceId: "s" }))).toEqual({
+          code: "SIGNAGE_PROVIDER_RESULT_INVALID",
+          kind: "failed",
+        });
+        handle.unregister();
+      }
+    });
+
+    it("refuses pictures from a provider that offers no way to read them", async () => {
+      const { readPicture: _readPicture, ...registration } = withPictures([poster]).registration;
+      registry.capability.register(registration);
+
+      expect(await registry.resolveNext("fixture.pictures", request({ sourceId: "s" }))).toEqual({
+        code: "SIGNAGE_PROVIDER_RESULT_INVALID",
+        kind: "failed",
+      });
+      const asked = { itemId: "a", key: "poster", revision: "sha-1" };
+      expect(await registry.readPicture("fixture.pictures", asked)).toBeUndefined();
+    });
+
+    it("answers no address when a provider has none, fails, hangs, or is not there", async () => {
+      const provider = withPictures([poster]);
+      const asked = { itemId: "a", key: "poster", revision: "sha-1" };
+      expect(await registry.readPicture("fixture.pictures", asked)).toBeUndefined();
+      registry.capability.register(provider.registration);
+
+      provider.failNext(1);
+      expect(await registry.readPicture("fixture.pictures", asked)).toBeUndefined();
+      expect(registry.health()[0]?.consecutiveFailures).toBe(1);
+
+      provider.hang(true);
+      expect(await registry.readPicture("fixture.pictures", asked)).toBeUndefined();
+      expect(registry.health()[0]?.consecutiveFailures).toBe(2);
+      provider.hang(false);
+
+      // A picture that is gone is an answer, not a failure.
+      provider.removePicture("poster");
+      expect(await registry.readPicture("fixture.pictures", asked)).toBeUndefined();
+      expect(registry.health()[0]?.consecutiveFailures).toBe(0);
+    });
+
+    it("refuses an address a display could not or must not fetch", async () => {
+      const asked = { itemId: "a", key: "poster", revision: "sha-1" };
+      for (const answer of [
+        "https://cdn.invalid/poster",
+        { url: "" },
+        { url: "javascript:alert(1)" },
+        { url: "data:image/svg+xml,<svg/>" },
+        { url: "/api/modules/fixture/poster" },
+        { url: "https://" },
+        { url: `https://cdn.invalid/${"a".repeat(4096)}` },
+      ]) {
+        const handle = registry.capability.register({
+          ...withPictures([poster]).registration,
+          readPicture: () => answer as never,
+        });
+        expect(await registry.readPicture("fixture.pictures", asked)).toBeUndefined();
+        expect(registry.health()[0]?.lastFailureCode).toBe("SIGNAGE_PROVIDER_RESULT_INVALID");
+        handle.unregister();
+      }
+    });
+
+    it("reports the name people know a provider by, when it gives one", () => {
+      registry.capability.register(withPictures([], { displayName: "Announcements" }).registration);
+
+      expect(registry.health()[0]).toMatchObject({
+        displayName: "Announcements",
+        providerId: "fixture.pictures",
+      });
+      for (const displayName of ["", "n".repeat(1000), 7]) {
+        expect(() =>
+          registry.capability.register({
+            ...announcementsFixture().registration,
+            displayName: displayName as never,
+          }),
+        ).toThrow(SignageProviderError);
+      }
+    });
   });
 
   it("returns nothing at all for discovery when a provider is absent or failing", async () => {

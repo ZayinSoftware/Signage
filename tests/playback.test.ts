@@ -454,6 +454,26 @@ describe("authoritative playback", () => {
     expect(beforeSelection?.variants[0]?.payload).toEqual({ headline: "Welcome" });
   });
 
+  it("keeps an item's pictures with the selection, and changes them with the item", async () => {
+    const group = await seedGroup();
+    const timeline = await seedPattern();
+    const poster = { height: 630, key: "poster", revision: "sha-1", width: 1200 };
+    const flyer = { height: 900, key: "flyer", revision: "sha-2", width: 600 };
+    const item = { id: "welcome", label: "Welcome", payload: { headline: "Welcome" } };
+    announcements.setItems([{ ...item, pictures: [poster] }]);
+    await service.activate(group.group.id, timeline.timeline.id, "now");
+    const { currentSelectionId } = await service.snapshot(group.group.id);
+    const first = await store.findSelection(currentSelectionId ?? "");
+
+    announcements.setItems([{ ...item, pictures: [flyer] }]);
+    announcements.reviseItem("welcome", { headline: "Welcome" });
+    await service.invalidate({ itemId: "welcome", providerId: "fixture.announcements" });
+    const second = await store.findSelection(currentSelectionId ?? "");
+
+    expect(first?.pictures).toEqual([poster]);
+    expect(second?.pictures).toEqual([flyer]);
+  });
+
   it("does not bump a revision when an invalidation changed nothing", async () => {
     const group = await seedGroup();
     const timeline = await seedPattern();

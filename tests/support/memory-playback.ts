@@ -236,6 +236,7 @@ export function createMemoryPlaybackStore(
         ...(changes.deadlineAt === undefined ? {} : { deadlineAt: changes.deadlineAt }),
         ...(changes.durationMs === undefined ? {} : { durationMs: changes.durationMs }),
         ...(changes.itemRevision === undefined ? {} : { itemRevision: changes.itemRevision }),
+        ...(changes.pictures === undefined ? {} : { pictures: changes.pictures }),
         ...(changes.presentation === undefined ? {} : { presentation: changes.presentation }),
         ...(changes.stale === undefined ? {} : { stale: changes.stale }),
         ...(changes.startedAt === undefined ? {} : { startedAt: changes.startedAt }),

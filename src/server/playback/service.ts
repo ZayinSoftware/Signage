@@ -305,6 +305,7 @@ export function createPlaybackService(
       id,
       itemId: input.resolution.itemId,
       itemRevision: input.resolution.itemRevision,
+      pictures: input.resolution.pictures,
       presentation: input.resolution.presentation ?? null,
       providerId: input.providerId,
       rendererContributionId: renderer?.contributionId ?? null,
@@ -673,6 +674,7 @@ export function createPlaybackService(
       availableUntil: outcome.resolution.availableUntil,
       bumpRevision: true,
       itemRevision: outcome.resolution.itemRevision,
+      pictures: outcome.resolution.pictures,
       presentation: outcome.resolution.presentation ?? null,
       stale: false,
       variants: variantsOf(

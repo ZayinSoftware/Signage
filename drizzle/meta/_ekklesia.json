@@ -13,6 +13,12 @@
       "destructive": {
         "mode": "none"
       }
+    },
+    {
+      "tag": "0002_selection_pictures",
+      "destructive": {
+        "mode": "none"
+      }
     }
   ]
 }

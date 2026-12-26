@@ -15,6 +15,13 @@
       "when": 1792720108874,
       "tag": "0001_image_folders",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798324127535,
+      "tag": "0002_selection_pictures",
+      "breakpoints": true
     }
   ]
 }

@@ -5,6 +5,7 @@ import type {
   SignageProviderHandle,
   SignageProviderInvalidation,
   SignageProviderItemDescriptor,
+  SignageProviderPictureRequest,
   SignageProviderRefreshRequest,
   SignageProviderRegistration,
   SignageProviderResolveRequest,
@@ -14,6 +15,7 @@ import { SIGNAGE_PROVIDER_CONTRACT_VERSION } from "./contract.js";
 import {
   type ParsedProviderResolution,
   parseItemDescriptors,
+  parsePictureAddress,
   parseProviderRegistration,
   parseProviderResolution,
   parseSourceDescriptors,
@@ -37,6 +39,8 @@ import {
  * identity or a count Signage itself kept — never a provider message or a caught exception. */
 export interface SignageProviderHealth {
   readonly providerId: string;
+  /** What people see it called, when it says. */
+  readonly displayName: string | null;
   readonly providerVersion: string;
   readonly contractVersion: string;
   readonly renderer: { readonly contributionId: string; readonly contributionVersion: string };
@@ -90,6 +94,12 @@ export interface SignageProviderRegistry {
     providerId: string,
     request: SignageProviderDiscoveryRequest & { readonly sourceId?: string },
   ): Promise<readonly SignageProviderItemDescriptor[]>;
+  /** A fresh read address for one picture, or `undefined` when the provider has none to give now:
+   * it is not registered, it is not answering, or the picture is gone. */
+  readPicture(
+    providerId: string,
+    request: SignageProviderPictureRequest,
+  ): Promise<string | undefined>;
   resolveNext(
     providerId: string,
     request: SignageProviderResolveRequest,
@@ -173,6 +183,21 @@ export function createProviderRegistry(
     }
   }
 
+  /** Turns what a provider returned into an outcome. */
+  function outcomeOf(entry: RegisteredProvider, value: unknown): ProviderCallOutcome {
+    try {
+      const resolution = parseProviderResolution(value);
+      if (resolution?.pictures.length && !entry.registration.readPicture) {
+        // Pictures nobody can fetch: said here, where it is made, not by a slide that never draws.
+        throw new SignageProviderError("SIGNAGE_PROVIDER_RESULT_INVALID");
+      }
+      return { kind: "resolved", resolution };
+    } catch {
+      recordFailure(entry, "SIGNAGE_PROVIDER_RESULT_INVALID");
+      return { code: "SIGNAGE_PROVIDER_RESULT_INVALID", kind: "failed" };
+    }
+  }
+
   function active(providerId: string): RegisteredProvider | undefined {
     const entry = providers.get(providerId);
     return entry?.active === true ? entry : undefined;
@@ -249,6 +274,7 @@ export function createProviderRegistry(
           consecutiveFailures: entry.consecutiveFailures,
           contractVersion: entry.registration.contractVersion,
           defaultDurationMs: entry.registration.defaultDurationMs,
+          displayName: entry.registration.displayName ?? null,
           lastFailureAt: entry.lastFailureAt?.toISOString() ?? null,
           lastFailureCode: entry.lastFailureCode,
           lastSuccessAt: entry.lastSuccessAt?.toISOString() ?? null,
@@ -305,6 +331,27 @@ export function createProviderRegistry(
       }
     },
 
+    async readPicture(
+      providerId: string,
+      request: SignageProviderPictureRequest,
+    ): Promise<string | undefined> {
+      const entry = active(providerId);
+      if (!entry?.registration.readPicture) {
+        return undefined;
+      }
+      const readPicture = entry.registration.readPicture.bind(entry.registration);
+      const result = await callProvider(entry, () => readPicture(request));
+      if (!result.ok) {
+        return undefined;
+      }
+      try {
+        return parsePictureAddress(result.value) ?? undefined;
+      } catch {
+        recordFailure(entry, "SIGNAGE_PROVIDER_RESULT_INVALID");
+        return undefined;
+      }
+    },
+
     async refresh(
       providerId: string,
       request: SignageProviderRefreshRequest,
@@ -318,12 +365,7 @@ export function createProviderRegistry(
       if (!result.ok) {
         return { code: result.code, kind: "failed" };
       }
-      try {
-        return { kind: "resolved", resolution: parseProviderResolution(result.value) };
-      } catch {
-        recordFailure(entry, "SIGNAGE_PROVIDER_RESULT_INVALID");
-        return { code: "SIGNAGE_PROVIDER_RESULT_INVALID", kind: "failed" };
-      }
+      return outcomeOf(entry, result.value);
     },
 
     rendererFor(providerId: string): SignageProviderHealth["renderer"] | undefined {
@@ -349,12 +391,7 @@ export function createProviderRegistry(
       if (!result.ok) {
         return { code: result.code, kind: "failed" };
       }
-      try {
-        return { kind: "resolved", resolution: parseProviderResolution(result.value) };
-      } catch {
-        recordFailure(entry, "SIGNAGE_PROVIDER_RESULT_INVALID");
-        return { code: "SIGNAGE_PROVIDER_RESULT_INVALID", kind: "failed" };
-      }
+      return outcomeOf(entry, result.value);
     },
   };
 }

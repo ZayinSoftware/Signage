@@ -1,6 +1,7 @@
 import type {
   SignageJsonValue,
   SignageProviderItemDescriptor,
+  SignageProviderPicture,
   SignageProviderRegistration,
   SignageProviderSourceDescriptor,
   SignageProviderVariant,
@@ -71,6 +72,11 @@ export const SIGNAGE_PROVIDER_LIMITS = Object.freeze({
   maxDiscoveryResults: 500,
   maxIdentifierLength: 200,
   maxLabelLength: 200,
+  /** Every display keeps the pictures of every recent selection, so an item has a few, not many. */
+  maxPictures: 4,
+  maxPicturePixels: 20_000,
+  maxPictureUrlLength: 4096,
+  maxRevisionLength: 128,
   maxVariants: 16,
   minDurationMs: 1000,
 });
@@ -191,7 +197,10 @@ export function parseProviderRegistration(value: unknown): SignageProviderRegist
     !isFunction(value.listSources) ||
     !isFunction(value.resolveNext) ||
     !isFunction(value.refresh) ||
-    (value.listItems !== undefined && !isFunction(value.listItems))
+    (value.listItems !== undefined && !isFunction(value.listItems)) ||
+    (value.readPicture !== undefined && !isFunction(value.readPicture)) ||
+    (value.displayName !== undefined &&
+      !isBoundedString(value.displayName, SIGNAGE_PROVIDER_LIMITS.maxLabelLength))
   ) {
     throw new SignageProviderError("SIGNAGE_PROVIDER_REGISTRATION_INVALID", providerId);
   }
@@ -256,8 +265,64 @@ export interface ParsedProviderResolution {
   readonly availableUntil: Date | null;
   readonly withdrawn: boolean;
   readonly presentation: SignageJsonValue | undefined;
+  readonly pictures: readonly SignageProviderPicture[];
   /** Always contains {@link SIGNAGE_DEFAULT_AUDIENCE_KEY}. */
   readonly variants: ReadonlyMap<string, SignageJsonValue>;
+}
+
+function isPixelCount(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value > 0 &&
+    value <= SIGNAGE_PROVIDER_LIMITS.maxPicturePixels
+  );
+}
+
+function parsePictures(value: unknown): readonly SignageProviderPicture[] {
+  if (value === undefined) {
+    return [];
+  }
+  if (!Array.isArray(value) || value.length > SIGNAGE_PROVIDER_LIMITS.maxPictures) {
+    throw new SignageProviderError("SIGNAGE_PROVIDER_RESULT_INVALID");
+  }
+  const keys = new Set<string>();
+  return value.map((entry: unknown) => {
+    if (
+      !isRecord(entry) ||
+      !isIdentifier(entry.key) ||
+      keys.has(entry.key) ||
+      !isBoundedString(entry.revision, SIGNAGE_PROVIDER_LIMITS.maxRevisionLength) ||
+      !isPixelCount(entry.width) ||
+      !isPixelCount(entry.height)
+    ) {
+      throw new SignageProviderError("SIGNAGE_PROVIDER_RESULT_INVALID");
+    }
+    keys.add(entry.key);
+    return {
+      height: entry.height,
+      key: entry.key,
+      revision: entry.revision,
+      width: entry.width,
+    };
+  });
+}
+
+/** The address a provider gave for one picture, or `null` for "none now". Whatever else came with it,
+ * such as the platform's `expiresAt`, is left behind: a display spends an address at once. */
+export function parsePictureAddress(value: unknown): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (
+    !isRecord(value) ||
+    !isBoundedString(value.url, SIGNAGE_PROVIDER_LIMITS.maxPictureUrlLength) ||
+    !/^https?:\/\//u.test(value.url) ||
+    !URL.canParse(value.url)
+  ) {
+    throw new SignageProviderError("SIGNAGE_PROVIDER_RESULT_INVALID");
+  }
+  return value.url;
 }
 
 /**
@@ -273,7 +338,10 @@ export function parseProviderResolution(value: unknown): ParsedProviderResolutio
   if (!isRecord(value)) {
     throw new SignageProviderError("SIGNAGE_PROVIDER_RESULT_INVALID");
   }
-  if (!isIdentifier(value.itemId) || !isBoundedString(value.itemRevision, 128)) {
+  if (
+    !isIdentifier(value.itemId) ||
+    !isBoundedString(value.itemRevision, SIGNAGE_PROVIDER_LIMITS.maxRevisionLength)
+  ) {
     throw new SignageProviderError("SIGNAGE_PROVIDER_RESULT_INVALID");
   }
   if (
@@ -294,6 +362,8 @@ export function parseProviderResolution(value: unknown): ParsedProviderResolutio
   if (value.presentation !== undefined && !isFiniteJson(value.presentation)) {
     throw new SignageProviderError("SIGNAGE_PROVIDER_RESULT_INVALID");
   }
+
+  const pictures = parsePictures(value.pictures);
 
   const rawVariants = value.variants;
   if (
@@ -344,6 +414,7 @@ export function parseProviderResolution(value: unknown): ParsedProviderResolutio
     durationMs: typeof value.durationMs === "number" ? value.durationMs : undefined,
     itemId: value.itemId,
     itemRevision: value.itemRevision,
+    pictures,
     presentation:
       value.presentation === undefined ? undefined : (value.presentation as SignageJsonValue),
     variants,

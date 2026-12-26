@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createBrowserMediaCache, type SignageMediaCache } from "../../src/browser/storage.js";
+import {
+  createBrowserMediaCache,
+  createMemoryMediaCache,
+  SIGNAGE_ADDRESS_REUSE_MS,
+  type SignageMediaCache,
+} from "../../src/browser/storage.js";
 
 /**
  * The Cache Storage media cache hands out object URLs, and every live one pins its blob in the
@@ -36,6 +41,22 @@ function fakeCacheStorage() {
   };
   return { open: async () => cache } as unknown as CacheStorage;
 }
+
+describe("the preview's memory of addresses", () => {
+  it("uses an address again for a while, and never one old enough to have expired", async () => {
+    let clock = 0;
+    const media = createMemoryMediaCache(() => clock);
+    await media.store("slide/a", "https://cdn.invalid/a?sig=1");
+
+    clock = SIGNAGE_ADDRESS_REUSE_MS - 1;
+    expect(await media.find("slide/a")).toBe("https://cdn.invalid/a?sig=1");
+    clock = SIGNAGE_ADDRESS_REUSE_MS;
+    expect(await media.find("slide/a")).toBeUndefined();
+
+    await media.store("slide/a", "https://cdn.invalid/a?sig=2");
+    expect(await media.find("slide/a")).toBe("https://cdn.invalid/a?sig=2");
+  });
+});
 
 describe("Signage's media cache and object URLs", () => {
   const realCreate = URL.createObjectURL;

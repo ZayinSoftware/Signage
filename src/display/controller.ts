@@ -9,6 +9,7 @@ import {
 import { createSceneStage, type SceneStage } from "../browser/scene.js";
 import {
   nativeSceneRequestFor,
+  type ScenePictures,
   type SceneSelection,
   sceneRequestFor,
 } from "../browser/scene-request.js";
@@ -52,6 +53,23 @@ export type DisplayChannelStateView = DisplayChannelState;
 
 /** The display's registration, exactly as the server answers it (`src/shared`). */
 export type DisplaySessionView = ViewerSessionResponse;
+
+/** The longest a slide waits for pictures this display does not have yet. It is rarely needed: the
+ * pictures of the slides that come next are fetched ahead. */
+const PICTURE_WAIT_MS = 3000;
+
+type ScenePicture = NonNullable<SceneSelection["pictures"]>[number];
+
+/** Where one of another module's pictures is stored. Named by the picture and not by the item, so two
+ * items showing one picture share one copy. */
+function pictureCacheKey(providerId: string, picture: ScenePicture): string {
+  return signageMediaKey({
+    itemId: picture.key,
+    itemRevision: picture.revision,
+    providerId,
+    rendition: "picture",
+  });
+}
 
 /** What an operator can see about this screen, and what a test asserts on. Sanitized by
  * construction: identity, counts, and a code. */
@@ -145,6 +163,9 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
   /** Selections this display has tried and failed to render. A broken item is skipped rather than
    * retried in a tight loop, which is what keeps one bad slide from becoming a flicker. */
   const unusable = new Set<string>();
+  /** Moves on with every state and every offline step. Fetching a slide's bytes takes time, and one
+   * that was asked for earlier but arrives later must not go over the newer slide. */
+  let renderTurn = 0;
 
   function report(): void {
     // A quiet, honest state on the root, which the display renders as a small corner indicator. A
@@ -201,23 +222,70 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
     if (selection.renderer.kind !== "native-image") {
       return undefined;
     }
-    const key = signageMediaKey({
+    return storedUrlFor(nativeCacheKey(selection), selection.media?.display.url);
+  }
+
+  function nativeCacheKey(selection: SceneSelection): string {
+    return signageMediaKey({
       itemId: selection.itemId,
       itemRevision: selection.itemRevision,
       providerId: selection.providerId,
       rendition: "display",
     });
+  }
+
+  async function storedUrlFor(
+    key: string,
+    remote: string | undefined,
+  ): Promise<string | undefined> {
     const cached = await media.find(key);
     if (cached !== undefined) {
       return cached;
     }
-    const remote = selection.media?.display.url;
     if (remote === undefined) {
       return undefined;
     }
     const stored = await media.store(key, remote);
     cachedAssetCount = await media.count();
     return stored ?? remote;
+  }
+
+  /**
+   * The pictures of another module's slide that this display has, fetched and stored first when they
+   * are new (ADR 0018). Offline it is the same question: a persisted selection carries no address, so
+   * only what is already stored comes back. A picture that is missing or slow is left out, and the
+   * slide's own renderer decides whether it can do without. A slow one is still stored when it
+   * arrives, so a later state has it.
+   */
+  async function localPicturesFor(selection: SceneSelection): Promise<ScenePictures> {
+    const pictures = selection.pictures ?? [];
+    if (pictures.length === 0) {
+      return {};
+    }
+    const found = new Map<string, ScenePictures[string]>();
+    const fetched = Promise.all(
+      pictures.map(async (picture) => {
+        const key = pictureCacheKey(selection.providerId, picture);
+        const url = await storedUrlFor(key, picture.url).catch(() => undefined);
+        if (url !== undefined) {
+          found.set(picture.key, { height: picture.height, url, width: picture.width });
+        }
+      }),
+    );
+    await new Promise<void>((resolve) => {
+      const limit = setTimer(resolve, PICTURE_WAIT_MS);
+      void fetched.then(() => {
+        clearTimer(limit);
+        resolve();
+      });
+    });
+    return Object.fromEntries(found);
+  }
+
+  function canMountContribution(contributionId: string): boolean {
+    return options.context.contributions
+      .list("signage.slide-renderer")
+      .some((candidate) => candidate.id === contributionId);
   }
 
   async function renderSelection(
@@ -238,12 +306,9 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
       remainingMs: state.playback.remainingMs,
       serverNowMs: state.serverNowMs,
     };
-    const request = sceneRequestFor(selection, context, {
-      canMountContribution: (contributionId) =>
-        options.context.contributions
-          .list("signage.slide-renderer")
-          .some((candidate) => candidate.id === contributionId),
-    });
+    const turn = renderTurn;
+    const pictures = await localPicturesFor(selection);
+    const request = sceneRequestFor(selection, context, { canMountContribution, pictures });
     if (!request) {
       // Not renderable here — a missing delivery URL, or a renderer the platform did not publish.
       // That is a fact about this display, not a failure of playback.
@@ -256,6 +321,9 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
       if (url !== undefined) {
         Object.assign(request, { url });
       }
+    }
+    if (turn !== renderTurn) {
+      return;
     }
 
     const outcome = await stage.show(request);
@@ -284,6 +352,8 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
     online = true;
     exitOffline();
     lastState = state;
+    // Whatever slide was still being fetched for an earlier state is out of date now.
+    renderTurn += 1;
     // The crossfade is an operator setting and arrives with the state, so the stage is told rather
     // than assuming one.
     stage.setCrossfade(state.crossfadeMs);
@@ -316,6 +386,10 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
     }
     stage.setSlate(false);
     await renderSelection(target, state);
+    if (lastState !== state) {
+      // A newer state arrived meanwhile. What it stages, prunes, and persists is what counts.
+      return;
+    }
     // Everything else the server sent is staged for later: a reconnect should have nothing left to
     // download, and an outage should have something to continue from. The snapshot is written only
     // once the frame is up, so what a display resumes from is what it actually showed — and the
@@ -411,28 +485,22 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
       remainingMs: snapshot.playback.remainingMs,
       serverNowMs: atMs,
     };
+    renderTurn += 1;
+    const turn = renderTurn;
 
     let request: ReturnType<typeof sceneRequestFor>;
     if (selection.renderer.kind === "native-image") {
       // Offline, only what is genuinely cached can be painted: a persisted selection carries no
       // delivery URL, deliberately, so the local copy is the only source there is.
-      const cached = await media.find(
-        signageMediaKey({
-          itemId: selection.itemId,
-          itemRevision: selection.itemRevision,
-          providerId: selection.providerId,
-          rendition: "display",
-        }),
-      );
+      const cached = await media.find(nativeCacheKey(selection));
       request =
         cached === undefined ? undefined : nativeSceneRequestFor(selection, context, cached);
     } else {
-      request = sceneRequestFor(selection, context, {
-        canMountContribution: (contributionId) =>
-          options.context.contributions
-            .list("signage.slide-renderer")
-            .some((candidate) => candidate.id === contributionId),
-      });
+      const pictures = await localPicturesFor(selection);
+      request = sceneRequestFor(selection, context, { canMountContribution, pictures });
+    }
+    if (turn !== renderTurn) {
+      return;
     }
 
     if (!request) {
@@ -477,12 +545,14 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
   }
 
   async function prefetch(state: DisplayChannelStateView): Promise<void> {
-    for (const selection of state.selections) {
-      if (selection.renderer.kind !== "native-image") {
-        continue;
-      }
+    // A held image belongs to no timeline, so it is not among the recent selections.
+    const wanted: readonly SceneSelection[] = state.staticHold
+      ? [state.staticHold, ...state.selections]
+      : state.selections;
+    for (const selection of wanted) {
       try {
         await localUrlFor(selection);
+        await localPicturesFor(selection);
       } catch {
         // A slide that cannot be pre-cached is simply not pre-cached. It will be tried again when it
         // is actually needed, and the frame on screen is unaffected.
@@ -491,16 +561,13 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
     // Superseded bytes are removed **only now**, after everything this state needs is present: a
     // prune that ran first could leave a screen with less than it had.
     await media.prune(
-      state.selections
-        .filter((selection) => selection.renderer.kind === "native-image")
-        .map((selection) =>
-          signageMediaKey({
-            itemId: selection.itemId,
-            itemRevision: selection.itemRevision,
-            providerId: selection.providerId,
-            rendition: "display",
-          }),
-        ),
+      wanted.flatMap((selection) =>
+        selection.renderer.kind === "native-image"
+          ? [nativeCacheKey(selection)]
+          : (selection.pictures ?? []).map((picture) =>
+              pictureCacheKey(selection.providerId, picture),
+            ),
+      ),
     );
     cachedAssetCount = await media.count();
     report();

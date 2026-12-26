@@ -1,0 +1,1 @@
+ALTER TABLE "signage_selections" ADD COLUMN "pictures" jsonb;
