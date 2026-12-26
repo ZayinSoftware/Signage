@@ -106,13 +106,18 @@ function timingTimelineOf(timeline: OfflineTimeline): TimingTimeline {
   };
 }
 
-/** Whether a cached selection may still be shown. Expired and explicitly withdrawn content is
- * skipped; a null expiry is permanent, and local age never invents one. */
+/** Whether a selection was taken down or has ended. A null expiry is permanent, and local age never
+ * invents one. */
+export function isOver(selection: SceneSelection, atMs: number): boolean {
+  return (
+    selection.withdrawn ||
+    (selection.availableUntilMs !== null && atMs >= selection.availableUntilMs)
+  );
+}
+
+/** Whether a cached selection may still be shown. */
 function isUsable(selection: SceneSelection, atMs: number, unusable: ReadonlySet<string>): boolean {
-  if (unusable.has(selection.id) || selection.withdrawn) {
-    return false;
-  }
-  return selection.availableUntilMs === null || atMs < selection.availableUntilMs;
+  return !unusable.has(selection.id) && !isOver(selection, atMs);
 }
 
 /**
@@ -320,9 +325,10 @@ export function resolveOffline(input: {
           },
         };
       }
+      // Its slot has not ended, and nothing is ever taken off a wall in the middle of a slide.
       return {
         nextBoundaryMs: nextTimingBoundary(timing, cursor, atMs),
-        resolution: { kind: "hold", reason: "no-cached-selection" },
+        resolution: { kind: "hold", reason: "slot-not-over" },
       };
     }
 
@@ -388,6 +394,15 @@ export function snapshotFrom(input: {
     timeline: input.timeline,
     version: 1,
   };
+}
+
+/** The same snapshot with the server's latest answers in it, for a state that has nothing to show:
+ * where the timeline was is still what a display continues from, but not with what was taken down. */
+export function withLatestSelections(
+  snapshot: OfflineSnapshot,
+  selections: readonly SceneSelection[],
+): OfflineSnapshot {
+  return { ...snapshot, selections: selections.map(withoutDeliveryUrls) };
 }
 
 function withoutDeliveryUrls(selection: SceneSelection): SceneSelection {

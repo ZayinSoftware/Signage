@@ -10,11 +10,13 @@ import {
   type TimingTimeline,
 } from "../../shared/playback-timing.js";
 import type { SignageSettings } from "../../shared/settings.js";
+import { SIGNAGE_DISPLAY_SELECTION_LIMIT } from "../display/state.js";
 import { SignageError } from "../errors.js";
 import { SIGNAGE_DEFAULT_AUDIENCE_KEY } from "../providers/contract.js";
 import type { ProviderCallOutcome, SignageProviderRegistry } from "../providers/registry.js";
 import type { ParsedProviderResolution } from "../providers/validation.js";
 import type {
+  SelectionChanges,
   SignageStore,
   StoredChannelGroupDetail,
   StoredPlaybackState,
@@ -664,76 +666,138 @@ export function createPlaybackService(
     );
   }
 
-  /** Re-resolves one already-showing selection **without touching its deadline**. This is what turns
-   * a cancelled event into an updated React slide rather than a restarted slot. */
-  async function refreshCurrent(
-    groupId: string,
+  /**
+   * The answers a screen may still show without asking again: what is current, and for each slot the
+   * newest answer for each item. That is what a display with no network plays on from
+   * (`src/browser/offline.ts`), so a change to one of these matters even while another slide is up.
+   */
+  async function heldAnswers(detail: StoredChannelGroupDetail): Promise<StoredSelection[]> {
+    const { currentSelectionId } = detail.playback;
+    const recent = await options.store.listSelections(
+      detail.group.id,
+      SIGNAGE_DISPLAY_SELECTION_LIMIT,
+    );
+    const seen = new Set<string>();
+    const held = recent.filter((selection) => {
+      const answer = JSON.stringify([selection.slotId, selection.providerId, selection.itemId]);
+      const newest = selection.slotId !== null && !seen.has(answer);
+      seen.add(answer);
+      return newest || selection.id === currentSelectionId;
+    });
+    if (
+      currentSelectionId !== null &&
+      !held.some((selection) => selection.id === currentSelectionId)
+    ) {
+      // `previous` can go further back than a display is sent.
+      const current = await options.store.findSelection(currentSelectionId);
+      return current ? [current, ...held] : held;
+    }
+    return held;
+  }
+
+  /**
+   * Asks again about answers already given and stores what is different, **without touching any
+   * deadline**. This is what turns a cancelled event into an updated React slide rather than a
+   * restarted slot, and what keeps a slide that was taken down from coming back on a screen that
+   * loses its network.
+   *
+   * Each item is asked about once, and all of them together, so a slow provider costs the group one
+   * provider deadline and not one for each item.
+   */
+  async function refreshAnswers(
+    detail: StoredChannelGroupDetail,
+    answers: readonly StoredSelection[],
     atMs: number,
   ): Promise<{ readonly changed: boolean }> {
-    const detail = await requireGroup(groupId);
-    const selectionId = detail.playback.currentSelectionId;
-    if (selectionId === null) {
-      return { changed: false };
-    }
-    const selection = await options.store.findSelection(selectionId);
-    if (!selection || selection.timelineId === null) {
-      return { changed: false };
-    }
-    const timeline = await options.store.findTimeline(selection.timelineId);
-    if (!timeline) {
-      return { changed: false };
-    }
-    const outcome = await options.registry.refresh(selection.providerId, {
-      at: new Date(atMs).toISOString(),
-      audienceKeys: detail.channels.map((channel) => channel.key),
-      channelGroupId: groupId,
-      itemId: selection.itemId,
-      timelineId: timeline.timeline.id,
-      timezone: options.settings.timezone,
-      ...(selection.selectionScope === null ? {} : { selectionScopeId: selection.selectionScope }),
-    });
+    const asked = new Map<string, Promise<ProviderCallOutcome>>();
+    const ask = (selection: StoredSelection, timelineId: string) => {
+      const { itemId, providerId, selectionScope } = selection;
+      const question = JSON.stringify([providerId, itemId, timelineId, selectionScope]);
+      const outcome =
+        asked.get(question) ??
+        options.registry.refresh(providerId, {
+          at: new Date(atMs).toISOString(),
+          audienceKeys: detail.channels.map((channel) => channel.key),
+          channelGroupId: detail.group.id,
+          itemId,
+          timelineId,
+          timezone: options.settings.timezone,
+          ...(selectionScope === null ? {} : { selectionScopeId: selectionScope }),
+        });
+      asked.set(question, outcome);
+      return outcome;
+    };
+    const outcomes = await Promise.all(
+      answers.map(async (selection) => ({
+        outcome:
+          selection.timelineId === null ? undefined : await ask(selection, selection.timelineId),
+        selection,
+      })),
+    );
 
-    if (outcome.kind === "failed" || outcome.kind === "unregistered") {
-      // A temporary failure keeps the last known good item and marks it stale. It never resets the
-      // slot, and it never erases what was already persisted.
-      if (!selection.stale) {
-        await options.store.updateSelection(selectionId, { bumpRevision: true, stale: true });
-        return { changed: true };
+    const changed: string[] = [];
+    for (const { outcome, selection } of outcomes) {
+      const isCurrent = selection.id === detail.playback.currentSelectionId;
+      const changes = outcome && changesFrom(selection, outcome, isCurrent, detail, atMs);
+      if (changes) {
+        await options.store.updateSelection(selection.id, { ...changes, bumpRevision: true });
+        changed.push(selection.id);
       }
-      return { changed: false };
     }
+    if (changed.some((id) => id !== detail.playback.currentSelectionId)) {
+      // A screen fetches again when the group's revision moves or its current selection's does, and
+      // this was neither.
+      await options.store.updatePlayback(detail.group.id, {});
+    }
+    return { changed: changed.length > 0 };
+  }
 
-    if (!outcome.resolution) {
-      // Nothing available now. The current frame stays; the slot ends on its own deadline.
-      return { changed: false };
+  /** What a provider's new answer changes about one it gave before, or `undefined` for nothing: no
+   * revision moves, so no client is woken by nothing. */
+  function changesFrom(
+    selection: StoredSelection,
+    outcome: ProviderCallOutcome,
+    isCurrent: boolean,
+    detail: StoredChannelGroupDetail,
+    atMs: number,
+  ): SelectionChanges | undefined {
+    if (outcome.kind !== "resolved") {
+      // A temporary failure keeps the last known good item and marks the one on screen stale. It
+      // never resets the slot, and it never erases what was already persisted.
+      return isCurrent && !selection.stale ? { stale: true } : undefined;
     }
-    if (outcome.resolution.withdrawn) {
+    const { resolution } = outcome;
+    if (resolution === null) {
+      // Not available now. The current frame stays, and the slot ends on its own deadline. After
+      // that a screen on its own skips the item, as this server would.
+      const ended = selection.availableUntil !== null && selection.availableUntil.getTime() <= atMs;
+      return ended ? undefined : { availableUntil: new Date(atMs) };
+    }
+    if (resolution.withdrawn) {
       // Explicitly gone. Marked, and removed at the next reconciliation boundary rather than
       // mid-slide.
-      await options.store.updateSelection(selectionId, { bumpRevision: true, withdrawn: true });
-      return { changed: true };
+      return selection.withdrawn ? undefined : { withdrawn: true };
     }
     if (
-      outcome.resolution.itemRevision === selection.itemRevision &&
+      resolution.itemRevision === selection.itemRevision &&
       !selection.stale &&
-      outcome.resolution.itemId === selection.itemId
+      !selection.withdrawn &&
+      resolution.availableUntil?.getTime() === selection.availableUntil?.getTime() &&
+      resolution.itemId === selection.itemId
     ) {
-      // Nothing semantically changed: no revision bump, so no client is woken by nothing.
-      return { changed: false };
+      return undefined;
     }
-
-    await options.store.updateSelection(selectionId, {
-      availableUntil: outcome.resolution.availableUntil,
-      bumpRevision: true,
-      itemRevision: outcome.resolution.itemRevision,
-      presentation: outcome.resolution.presentation ?? null,
+    return {
+      availableUntil: resolution.availableUntil,
+      itemRevision: resolution.itemRevision,
+      presentation: resolution.presentation ?? null,
       stale: false,
       variants: variantsOf(
-        outcome.resolution,
+        resolution,
         detail.channels.map((channel) => channel.key),
       ),
-    });
-    return { changed: true };
+      withdrawn: false,
+    };
   }
 
   const service: SignagePlaybackService = {
@@ -817,38 +881,26 @@ export function createPlaybackService(
         withGroupLock(groupId, async () => {
           const atMs = now();
           const detail = await requireGroup(groupId);
-          const { activeTimelineId, currentSelectionId: selectionId } = detail.playback;
-          if (selectionId === null) {
-            // Nothing is showing. If this provider is part of what should be, it may have it now.
-            const timeline =
-              activeTimelineId !== null && isWaitingForContent(detail.playback)
-                ? await options.store.findTimeline(activeTimelineId)
-                : undefined;
-            if (
-              timeline?.slots.some((slot) => providerIdFor(slot, timeline) === notice.providerId)
-            ) {
-              await reconcileLocked(groupId, atMs, "invalidated");
-            }
-            return;
-          }
-          const selection = await options.store.findSelection(selectionId);
-          if (!selection || selection.providerId !== notice.providerId) {
-            return;
-          }
-          if (notice.itemId !== undefined && selection.itemId !== notice.itemId) {
-            return;
-          }
-          if (
-            notice.sourceId !== undefined &&
-            selection.selectionScope !== null &&
-            notice.itemId === undefined
-          ) {
-            // A source-wide notification is about what comes next as much as what is showing, so the
-            // current item is refreshed rather than assumed unaffected.
-          }
-          const result = await refreshCurrent(groupId, atMs);
+          // A source-wide notification is about what comes next as much as what was given already,
+          // so every answer of the provider is asked about rather than assumed unaffected.
+          const affected = (await heldAnswers(detail)).filter(
+            (selection) =>
+              selection.providerId === notice.providerId &&
+              (notice.itemId === undefined || selection.itemId === notice.itemId),
+          );
+          const result = await refreshAnswers(detail, affected, atMs);
           if (result.changed) {
             publish(await buildSnapshot(groupId, atMs), "invalidated");
+          }
+
+          const { activeTimelineId } = detail.playback;
+          if (activeTimelineId === null || !isWaitingForContent(detail.playback)) {
+            return;
+          }
+          // Nothing is showing. If this provider is part of what should be, it may have it now.
+          const timeline = await options.store.findTimeline(activeTimelineId);
+          if (timeline?.slots.some((slot) => providerIdFor(slot, timeline) === notice.providerId)) {
+            await reconcileLocked(groupId, atMs, "invalidated");
           }
         });
 
@@ -929,8 +981,14 @@ export function createPlaybackService(
           (selection) => selection.id === detail.playback.currentSelectionId,
         );
         // `previous` walks **actual resolved playback**, not the slot order: what was on screen
-        // before is what an operator means, including a slot that was skipped for being empty.
-        const target = history[currentIndex + 1];
+        // before is what an operator means, including a slot that was skipped for being empty. What
+        // was taken down or has ended since is passed over: nobody goes back to put that on a wall.
+        const target = history
+          .slice(currentIndex + 1)
+          .find(
+            ({ availableUntil, withdrawn }) =>
+              !withdrawn && (availableUntil === null || availableUntil.getTime() > atMs),
+          );
         if (!target) {
           return buildSnapshot(groupId, atMs);
         }
@@ -968,7 +1026,12 @@ export function createPlaybackService(
         }
         // The current frame and its deadline are deliberately untouched: reload refreshes what is
         // showing and what comes next, and an operator pressing it must not see the wall blink.
-        await refreshCurrent(groupId, atMs);
+        const { currentSelectionId } = detail.playback;
+        const current =
+          currentSelectionId === null
+            ? undefined
+            : await options.store.findSelection(currentSelectionId);
+        await refreshAnswers(detail, current ? [current] : [], atMs);
         const snapshot = await buildSnapshot(groupId, atMs);
         publish(snapshot, "reload");
         return snapshot;

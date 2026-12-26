@@ -65,6 +65,8 @@ export interface FixtureProvider {
   hang(hanging: boolean): void;
   /** Declare one item explicitly gone. */
   withdraw(itemId: string): void;
+  /** Put back an item that was withdrawn, exactly as it was. */
+  restore(itemId: string): void;
   /** Change an item's payload without changing which item it is — a cancellation, a countdown. */
   reviseItem(itemId: string, payload: Record<string, SignageJsonValue>): void;
 }
@@ -230,6 +232,9 @@ export function createFixtureProvider(options: FixtureProviderOptions): FixtureP
     refreshRequests,
     registration,
     resolveRequests,
+    restore(itemId: string): void {
+      withdrawn.delete(itemId);
+    },
     reviseItem(itemId: string, payload: Record<string, SignageJsonValue>): void {
       items = items.map((item) => (item.id === itemId ? { ...item, payload } : item));
       revisions.set(itemId, (revisions.get(itemId) ?? 1) + 1);
