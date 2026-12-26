@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createSignageModuleRuntime,
@@ -5,6 +6,8 @@ import {
   SIGNAGE_MANAGEMENT_CHANNEL,
   type SignageModuleRuntime,
 } from "../src/server/runtime.js";
+import { addProviderSource, addSlot, createTimeline } from "../src/server/timelines/service.js";
+import { announcementsFixture } from "./support/fixture-provider.js";
 import { createMemorySignageStore, type MemorySignageStore } from "./support/memory-store.js";
 import {
   type CapturedRegistration,
@@ -72,6 +75,36 @@ describe("the running module", () => {
     });
     return (await route.handler(request, fakeHandlerContext({ params }))) as Response;
   }
+
+  it("plays another module's content as soon as that module registers", async () => {
+    // The order every restart has: Signage starts first, and looks before the provider is there.
+    const [main] = await store.listChannelGroups();
+    const groupId = main?.group.id ?? "";
+    const { timeline } = await createTimeline({ name: "Sunday", newId: randomUUID, store });
+    const timelineId = timeline.id;
+    const { sources } = await addProviderSource({
+      label: "Announcements",
+      newId: randomUUID,
+      providerId: "fixture.announcements",
+      sourceId: "active-slides",
+      store,
+      timelineId,
+    });
+    await addSlot({
+      newId: randomUUID,
+      source: { sourceId: sources[0]?.id ?? "" },
+      store,
+      timelineId,
+    });
+    const activate = await call("POST", "/playback/:groupId/activate", { timelineId }, { groupId });
+    expect(await activate.json()).toMatchObject({ transport: "idle" });
+
+    runtime.registry.capability.register(announcementsFixture().registration);
+
+    await vi.waitFor(async () => {
+      expect((await store.findChannelGroup(groupId))?.playback.currentSelectionId).not.toBeNull();
+    });
+  });
 
   it("stops publishing a channel group when it is deleted", async () => {
     const [main] = await store.listChannelGroups();

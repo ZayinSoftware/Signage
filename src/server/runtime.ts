@@ -144,6 +144,9 @@ export function createSignageModuleRuntime(
           // is the only thing that knows what is on screen.
           void playback?.invalidate(notice).catch(() => undefined);
         },
+        onRegister: (providerId) => {
+          void playback?.invalidate({ providerId }).catch(() => undefined);
+        },
         timeoutMs: settings.providerTimeoutMs,
       });
 

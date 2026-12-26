@@ -290,6 +290,142 @@ describe("authoritative playback", () => {
     // The display shows its slate. Signage did not fabricate a slide to fill the gap.
   });
 
+  describe("a timeline that had nothing to show", () => {
+    const items = [{ id: "welcome", label: "Welcome", payload: { headline: "Welcome" } }];
+
+    async function playNothing(): Promise<string> {
+      const group = await seedGroup();
+      const timeline = await seedPattern();
+      for (const provider of [announcements, trivia, scripture]) {
+        provider.setItems([]);
+      }
+      await service.activate(group.group.id, timeline.timeline.id, "now");
+      expect((await service.snapshot(group.group.id)).transport).toBe("idle");
+      return group.group.id;
+    }
+
+    it("shows content that turns up later, without anybody pressing anything", async () => {
+      const groupId = await playNothing();
+      announcements.setItems(items);
+
+      await tick(armed?.delayMs ?? 0);
+
+      const snapshot = await service.snapshot(groupId);
+      expect(await currentItem(groupId)).toBe("welcome");
+      expect(snapshot.transport).toBe("playing");
+      // A whole slide from the moment it was found, not one that began while there was nothing.
+      expect(snapshot.startedAtMs).toBe(clock);
+      expect(published.at(-1)).toMatchObject({ reason: "timer", snapshot: { groupId } });
+    });
+
+    it("keeps looking, and says nothing while there is nothing new to say", async () => {
+      const groupId = await playNothing();
+      const before = await service.snapshot(groupId);
+      const messages = published.length;
+
+      for (let look = 0; look < 20; look += 1) {
+        expect(armed?.delayMs).toBe(15_000);
+        await tick(15_000);
+        await service.invalidate({ providerId: "fixture.announcements" });
+      }
+
+      expect(published).toHaveLength(messages);
+      expect((await service.snapshot(groupId)).revision).toBe(before.revision);
+    });
+
+    it("looks sooner when a slide's own window opens sooner", async () => {
+      const group = await seedGroup();
+      const created = await createTimeline({ name: "Later", newId, store });
+      const timelineId = created.timeline.id;
+      const { sources } = await addProviderSource({
+        label: "Announcements",
+        newId,
+        providerId: "fixture.announcements",
+        sourceId: "active-slides",
+        store,
+        timelineId,
+      });
+      const slotted = await addSlot({
+        newId,
+        source: { sourceId: sources[0]?.id ?? "" },
+        store,
+        timelineId,
+      });
+      await store.updateSlot(slotted.slots[0]?.id ?? "", { eligibleFrom: new Date(clock + 4000) });
+      await service.activate(group.group.id, timelineId, "now");
+
+      expect(armed?.delayMs).toBe(4000);
+      await tick(4000);
+      expect(await currentItem(group.group.id)).toBe("welcome");
+    });
+
+    it("picks up a slide added to a timeline that was played empty", async () => {
+      const group = await seedGroup();
+      const created = await createTimeline({ name: "Empty", newId, store });
+      const timelineId = created.timeline.id;
+      await service.activate(group.group.id, timelineId, "now");
+      const { sources } = await addProviderSource({
+        label: "Announcements",
+        newId,
+        providerId: "fixture.announcements",
+        sourceId: "active-slides",
+        store,
+        timelineId,
+      });
+      await addSlot({ newId, source: { sourceId: sources[0]?.id ?? "" }, store, timelineId });
+
+      await tick(armed?.delayMs ?? 0);
+
+      expect(await currentItem(group.group.id)).toBe("welcome");
+    });
+
+    it("looks at once when an operator reloads", async () => {
+      const groupId = await playNothing();
+      announcements.setItems(items);
+
+      const snapshot = await service.reload(groupId);
+
+      expect(snapshot.transport).toBe("playing");
+      expect(await currentItem(groupId)).toBe("welcome");
+    });
+
+    it("looks at once when a provider in the timeline says it changed, and only then", async () => {
+      const groupId = await playNothing();
+      const asked = announcements.resolveRequests.length;
+
+      await service.invalidate({ providerId: "fixture.somebody-else" });
+      expect(announcements.resolveRequests).toHaveLength(asked);
+
+      announcements.setItems(items);
+      await service.invalidate({ providerId: "fixture.announcements" });
+      expect(await currentItem(groupId)).toBe("welcome");
+      expect(published.at(-1)?.reason).toBe("invalidated");
+    });
+
+    it("stays paused when it is paused, whatever turns up", async () => {
+      const groupId = await playNothing();
+      await service.pause(groupId);
+      announcements.setItems(items);
+
+      await service.invalidate({ providerId: "fixture.announcements" });
+      await service.reload(groupId);
+
+      expect(armed).toBeUndefined();
+      expect((await service.snapshot(groupId)).transport).toBe("paused");
+      expect(await currentItem(groupId)).toBeNull();
+    });
+
+    it("starts from now after a Next that found nothing", async () => {
+      const groupId = await playNothing();
+      await service.next(groupId);
+      announcements.setItems(items);
+
+      await tick(armed?.delayMs ?? 0);
+
+      expect((await service.snapshot(groupId)).startedAtMs).toBe(clock);
+    });
+  });
+
   it("freezes on pause and continues the same slide from its remainder on resume", async () => {
     const group = await seedGroup();
     const timeline = await seedPattern();

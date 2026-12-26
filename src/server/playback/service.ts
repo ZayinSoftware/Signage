@@ -5,6 +5,7 @@ import {
   nextTimingBoundary,
   remainingMs,
   resumeWindow,
+  type TimingCursor,
   type TimingSlot,
   type TimingTimeline,
 } from "../../shared/playback-timing.js";
@@ -16,6 +17,7 @@ import type { ParsedProviderResolution } from "../providers/validation.js";
 import type {
   SignageStore,
   StoredChannelGroupDetail,
+  StoredPlaybackState,
   StoredSelection,
   StoredSelectionVariant,
   StoredSlot,
@@ -88,6 +90,10 @@ export interface SignagePlaybackServiceOptions {
  * restart silently loses; the service simply looks again sooner. */
 const MAX_TIMER_MS = 60 * 60 * 1000;
 
+/** How soon an active timeline that can show nothing looks again. Content can appear with no instant
+ * to wait for and nobody to say so: a picture uploaded, a slide added, a provider that recovered. */
+const IDLE_RETRY_MS = 15 * 1000;
+
 export interface SignagePlaybackService {
   /** Creates the one default channel group and its default channel if this installation has none.
    * Exactly one, and no `in-person` or `online` channel: those are an administrator's decision. */
@@ -106,7 +112,8 @@ export interface SignagePlaybackService {
   setBlackout(groupId: string, on: boolean): Promise<PlaybackSnapshot>;
   setStaticHold(groupId: string, assetId: string | null): Promise<PlaybackSnapshot>;
   reload(groupId: string): Promise<PlaybackSnapshot>;
-  /** A provider's notification that something it already resolved may have changed. */
+  /** A provider's notification that something it already resolved may have changed, or that it may
+   * have something for a group that is waiting for content. */
   invalidate(notice: {
     readonly providerId: string;
     readonly sourceId?: string;
@@ -453,6 +460,7 @@ export function createPlaybackService(
   ): Promise<PlaybackSnapshot> {
     let detail = await requireGroup(groupId);
     let state = detail.playback;
+    const startedAtRevision = state.revision;
 
     // A scheduled activation is applied at its own instant, not at the moment the timer happened to
     // fire, so a late callback does not shift the service.
@@ -545,6 +553,33 @@ export function createPlaybackService(
     }
 
     const timing = timingTimelineFor(timeline);
+
+    /** Nothing can be shown now, so this looks again soon as well as at the next window. A look that
+     * finds the group idle as it was writes nothing and tells nobody (ADR 0005). */
+    const goIdle = async (from: TimingCursor): Promise<PlaybackSnapshot> => {
+      if (
+        state.currentSelectionId !== null ||
+        state.currentSlotId !== null ||
+        state.slotDeadlineAt !== null ||
+        state.slotStartedAt !== null
+      ) {
+        await options.store.updatePlayback(groupId, {
+          currentSelectionId: null,
+          currentSlotId: null,
+          slotDeadlineAt: null,
+          slotStartedAt: null,
+        });
+      }
+      const snapshot = await buildSnapshot(groupId, atMs);
+      const boundaryMs = nextTimingBoundary(timing, from, atMs) ?? Number.POSITIVE_INFINITY;
+      armTimer(groupId, Math.min(boundaryMs, atMs + IDLE_RETRY_MS), atMs);
+      const nobodyAsked = reason === "timer" || reason === "invalidated";
+      if (!nobodyAsked || snapshot.revision !== startedAtRevision) {
+        publish(snapshot, reason);
+      }
+      return snapshot;
+    };
+
     // Bounded: every slot may legitimately have nothing available, and one pass proves it.
     const attempts = Math.max(1, timeline.slots.length);
     for (let attempt = 0; attempt <= attempts; attempt += 1) {
@@ -558,16 +593,7 @@ export function createPlaybackService(
       }
 
       if (advance.kind === "empty") {
-        await options.store.updatePlayback(groupId, {
-          currentSelectionId: null,
-          currentSlotId: null,
-          slotDeadlineAt: null,
-          slotStartedAt: null,
-        });
-        const snapshot = await buildSnapshot(groupId, atMs);
-        armTimer(groupId, nextTimingBoundary(timing, cursor, atMs), atMs);
-        publish(snapshot, reason);
-        return snapshot;
+        return goIdle(cursor);
       }
 
       const slot = timeline.slots.find((candidate) => candidate.id === advance.slotId);
@@ -621,20 +647,21 @@ export function createPlaybackService(
     }
 
     // Every eligible slot had nothing available. The display shows its slate; nothing is invented.
-    await options.store.updatePlayback(groupId, {
-      currentSelectionId: null,
-      currentSlotId: null,
-      slotDeadlineAt: null,
-      slotStartedAt: null,
-    });
-    const snapshot = await buildSnapshot(groupId, atMs);
-    armTimer(groupId, nextTimingBoundary(timing, cursor, atMs), atMs);
-    publish(snapshot, reason);
-    return snapshot;
+    return goIdle(cursor);
   }
 
   function reconcile(groupId: string, reason: PlaybackReason = "timer"): Promise<PlaybackSnapshot> {
     return withGroupLock(groupId, () => reconcileLocked(groupId, now(), reason));
+  }
+
+  /** A timeline is active and running, and there was nothing to show: the slate is up, waiting. */
+  function isWaitingForContent(state: StoredPlaybackState): boolean {
+    return (
+      state.activeTimelineId !== null &&
+      state.currentSelectionId === null &&
+      !state.paused &&
+      state.staticAssetId === null
+    );
   }
 
   /** Re-resolves one already-showing selection **without touching its deadline**. This is what turns
@@ -787,9 +814,23 @@ export function createPlaybackService(
       for (const group of groups) {
         await withGroupLock(group.group.id, async () => {
           const atMs = now();
-          const detail = await requireGroup(group.group.id);
-          const selectionId = detail.playback.currentSelectionId;
+          const detail = await options.store.findChannelGroup(group.group.id);
+          if (!detail) {
+            // Deleted since it was listed. The other groups still hear of this.
+            return;
+          }
+          const { activeTimelineId, currentSelectionId: selectionId } = detail.playback;
           if (selectionId === null) {
+            // Nothing is showing. If this provider is part of what should be, it may have it now.
+            const timeline =
+              activeTimelineId !== null && isWaitingForContent(detail.playback)
+                ? await options.store.findTimeline(activeTimelineId)
+                : undefined;
+            if (
+              timeline?.slots.some((slot) => providerIdFor(slot, timeline) === notice.providerId)
+            ) {
+              await reconcileLocked(group.group.id, atMs, "invalidated");
+            }
             return;
           }
           const selection = await options.store.findSelection(selectionId);
@@ -904,6 +945,11 @@ export function createPlaybackService(
     async reload(groupId: string): Promise<PlaybackSnapshot> {
       return withGroupLock(groupId, async () => {
         const atMs = now();
+        const detail = await requireGroup(groupId);
+        if (isWaitingForContent(detail.playback)) {
+          // There is no frame to protect: look for one.
+          return reconcileLocked(groupId, atMs, "reload");
+        }
         // The current frame and its deadline are deliberately untouched: reload refreshes what is
         // showing and what comes next, and an operator pressing it must not see the wall blink.
         await refreshCurrent(groupId, atMs);
