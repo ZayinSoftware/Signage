@@ -237,6 +237,17 @@ export interface DisplayMedia {
   readonly height: number;
 }
 
+/** One picture another module's slide is drawn with. `key` and `revision` name its bytes for good;
+ * `url` is a fresh, signed address for them, never persisted, and absent when the module had none to
+ * give. */
+export interface DisplayPicture {
+  readonly key: string;
+  readonly revision: string;
+  readonly width: number;
+  readonly height: number;
+  readonly url?: string;
+}
+
 export type DisplayRenderer =
   | { readonly kind: "native-image" }
   | {
@@ -260,7 +271,7 @@ export interface DisplaySelection {
   readonly withdrawn: boolean;
   readonly stale: boolean;
   /** `native-image` is drawn by Signage's own display code; `contribution` is mounted through the
-   * platform's contribution ABI by id. A display never receives a URL for either. */
+   * platform's contribution ABI by id. A display never receives a URL for either renderer. */
   readonly renderer: DisplayRenderer;
   /** The provider's own payload for this channel's audience, or its default. */
   readonly payload: unknown;
@@ -268,6 +279,8 @@ export interface DisplaySelection {
   /** Native images only: fresh delivery URLs, and the already-resolved scene. */
   readonly media?: { readonly display: DisplayMedia; readonly thumbnail: DisplayMedia };
   readonly scene?: SignageNativeScene;
+  /** Contributions only, when the item has any. */
+  readonly pictures?: readonly DisplayPicture[];
 }
 
 export interface DisplayTimelineSlot {

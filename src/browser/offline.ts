@@ -391,6 +391,8 @@ export function snapshotFrom(input: {
 }
 
 function withoutDeliveryUrls(selection: SceneSelection): SceneSelection {
-  const { media: _media, ...rest } = selection as SceneSelection & { media?: unknown };
-  return rest as SceneSelection;
+  const { media: _media, pictures, ...rest } = selection;
+  return pictures === undefined
+    ? rest
+    : { ...rest, pictures: pictures.map(({ url: _url, ...picture }) => picture) };
 }

@@ -74,7 +74,9 @@ function selection(): NewStoredSelection {
     groupId: GROUP,
     id: SELECTION,
     itemId: IMAGE,
+    itemLabel: "Bake sale",
     itemRevision: "1",
+    pictures: [{ height: 630, key: "poster", revision: "sha-1", width: 1200 }],
     presentation: { tone: "warm" },
     providerId: "signage.native-images",
     rendererContributionId: null,
@@ -149,9 +151,28 @@ describe("Signage's production store over the Module Database ABI v1", () => {
     expect(selectionInsert?.values).toContain("2026-10-08T12:34:56.789Z");
     expect(selectionInsert?.values).toContain("2026-10-08T12:35:03.789Z");
     expect(selectionInsert?.values).toContain('{"tone":"warm"}');
+    expect(selectionInsert?.values).toContain("Bake sale");
+    expect(selectionInsert?.values).toContain(
+      '[{"height":630,"key":"poster","revision":"sha-1","width":1200}]',
+    );
     expect(selectionInsert?.values).toContain(9_007_199_254_740_000);
     expect(variantsInsert?.values).toContain('{"title":"Hello"}');
     expect(variantsInsert?.values).toContain('"just text"');
+  });
+
+  it("stores an item without pictures as it always was, and takes the last picture away again", async () => {
+    const fake = createFakeAbiExecutor();
+    const store = createSignageStore(fake.executor);
+
+    await store.insertSelection({ ...selection(), pictures: [] });
+    await store.updateSelection(SELECTION, { bumpRevision: true, pictures: [] });
+
+    const [insert] = fake.statements;
+    const update = fake.statements.find(({ summary }) => summary === "update signage_selections");
+    // Null, never an empty list, so a row reads the same whether or not it predates pictures.
+    expect(insert?.values).not.toContain("[]");
+    expect(update?.text).toContain('"pictures" = ');
+    expect(update?.values).not.toContain("[]");
   });
 
   it("decodes the ABI's raw int8, timestamptz, and jsonb text into the values Signage reads", async () => {
@@ -246,7 +267,9 @@ describe("Signage's production store over the Module Database ABI v1", () => {
             group_id: GROUP,
             id: SELECTION,
             item_id: IMAGE,
+            item_label: "Bake sale",
             item_revision: "1",
+            pictures: '[{"key":"poster","width":1200,"height":630,"revision":"sha-1"}]',
             presentation: '{"tone":"warm"}',
             provider_id: "signage.native-images",
             renderer_contribution_id: null,
@@ -283,6 +306,8 @@ describe("Signage's production store over the Module Database ABI v1", () => {
 
     const found = await store.findSelection(SELECTION);
     expect(found).toMatchObject({
+      itemLabel: "Bake sale",
+      pictures: [{ height: 630, key: "poster", revision: "sha-1", width: 1200 }],
       presentation: { tone: "warm" },
       resolvedAt: INSTANT,
       sequence: 9_007_199_254_740_000,

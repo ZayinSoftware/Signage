@@ -194,6 +194,7 @@ export function registerPlaybackRoutes(
                   durationMs: selection.durationMs,
                   id: selection.id,
                   itemId: selection.itemId,
+                  itemLabel: selection.itemLabel,
                   itemRevision: selection.itemRevision,
                   providerId: selection.providerId,
                   rendererContributionId: selection.rendererContributionId,
@@ -207,6 +208,7 @@ export function registerPlaybackRoutes(
           history: history.map((entry) => ({
             id: entry.id,
             itemId: entry.itemId,
+            itemLabel: entry.itemLabel,
             providerId: entry.providerId,
             sequence: entry.sequence,
             startedAtMs: entry.startedAt?.getTime() ?? null,

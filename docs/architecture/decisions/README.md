@@ -28,3 +28,4 @@ artifacts, contributions, and request bodies — and are never restated here.
 - [0015: No pop-up notices, a number box for a slide's length, a card that does not move, and a folder bar](0015-no-pop-up-notices-a-number-box-for-slide-length-and-a-folder-bar.md) — Accepted
 - [0016: Releases on GitHub, with Signage's own release App and a signed release authorization](0016-github-native-releases-with-a-signed-release-authorization.md) — Accepted (supersedes 0009 in part; amended by 0017)
 - [0017: `verify` checks the draft through what `record` read back](0017-verify-reads-the-draft-through-records-read-back.md) — Accepted (amends 0016)
+- [0018: Another module's pictures are named by it, and fetched and kept by Signage](0018-another-modules-pictures-are-named-by-it-and-fetched-by-signage.md) — Accepted (extends 0002)

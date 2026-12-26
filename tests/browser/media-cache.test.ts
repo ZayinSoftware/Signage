@@ -1,5 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createBrowserMediaCache, type SignageMediaCache } from "../../src/browser/storage.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  createBrowserMediaCache,
+  createMemoryMediaCache,
+  SIGNAGE_ADDRESS_REUSE_MS,
+  SIGNAGE_DOWNLOAD_LIMIT_MS,
+  type SignageMediaCache,
+} from "../../src/browser/storage.js";
 
 /**
  * The Cache Storage media cache hands out object URLs, and every live one pins its blob in the
@@ -36,6 +42,22 @@ function fakeCacheStorage() {
   };
   return { open: async () => cache } as unknown as CacheStorage;
 }
+
+describe("the preview's memory of addresses", () => {
+  it("uses an address again for a while, and never one old enough to have expired", async () => {
+    let clock = 0;
+    const media = createMemoryMediaCache(() => clock);
+    await media.store("slide/a", "https://cdn.invalid/a?sig=1");
+
+    clock = SIGNAGE_ADDRESS_REUSE_MS - 1;
+    expect(await media.find("slide/a")).toBe("https://cdn.invalid/a?sig=1");
+    clock = SIGNAGE_ADDRESS_REUSE_MS;
+    expect(await media.find("slide/a")).toBeUndefined();
+
+    await media.store("slide/a", "https://cdn.invalid/a?sig=2");
+    expect(await media.find("slide/a")).toBe("https://cdn.invalid/a?sig=2");
+  });
+});
 
 describe("Signage's media cache and object URLs", () => {
   const realCreate = URL.createObjectURL;
@@ -202,5 +224,43 @@ describe("Signage's media cache on an origin without Cache Storage", () => {
 
     media.release();
     expect(live.size).toBe(0);
+  });
+});
+
+/** Whoever asks for bytes that are on their way waits for them, so a download may not last forever. */
+describe("a download on a connection that died without saying so", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each([
+    { name: "with Cache Storage", scope: { caches: fakeCacheStorage() } },
+    { name: "without it", scope: {} },
+  ])("is given up after a while, $name", async ({ scope }) => {
+    let aborted = false;
+    const media = createBrowserMediaCache({
+      ...scope,
+      fetch: (_url: string, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            aborted = true;
+            reject(new DOMException("The operation was aborted.", "AbortError"));
+          });
+        }),
+      location: { origin: "https://api.example.test" },
+    } as unknown as typeof globalThis);
+
+    const stored = media.store("slide/a", "https://files.example.test/a?sig=1");
+    await vi.advanceTimersByTimeAsync(SIGNAGE_DOWNLOAD_LIMIT_MS - 1);
+    expect(aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(await stored).toBeUndefined();
+    expect(aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

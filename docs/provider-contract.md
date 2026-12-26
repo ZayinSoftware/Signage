@@ -2,10 +2,13 @@
 
 Signage decides **when** something is on screen. Your module decides **what**.
 
-This document is the published contract for `signage.content-providers` version **1.0.0**, and for
+This document is the published contract for `signage.content-providers` version **1.1.0**, and for
 the renderer input Signage hands your browser contribution. It is written to be implementable from
 here alone — you will not import a line of Signage's code, because Ekklesia modules are independently
 installed peers and `pnpm boundaries` refuses a module that imports another module.
+
+**1.1.0** added pictures (§7), `displayName` and an item's `label`. All are optional, so a provider
+written against 1.0.0 works unchanged.
 
 ---
 
@@ -16,9 +19,8 @@ In your own `ekklesia.module.json`:
 ```json
 {
   "dependencies": {
-    "modules": { "required": { "signage": "^0.1.0" } },
     "capabilities": {
-      "required": {
+      "optional": {
         "signage.content-providers": "^1.0.0",
         "signage.slide-renderer": "^1.0.0"
       }
@@ -36,9 +38,15 @@ In your own `ekklesia.module.json`:
 }
 ```
 
-The module dependency is what makes the platform start Signage before you and stop you before
-Signage — so your registration always has something to register with, and your unregistration always
-happens first.
+Declaring the capabilities, even as optional, is what makes the platform start Signage before you and
+stop you before Signage — so your registration always has something to register with, and your
+unregistration always happens first. **Optional** is right for a module that is useful without a
+screen: it installs and runs where Signage is not installed. Declare them `required` only if it does not.
+You need no dependency on the `signage` module itself.
+
+The range is checked whenever Signage is installed, optional or not. With `^1.0.0` your module also runs
+beside a Signage that knows no pictures: it ignores yours, and your renderer is given none. With
+`^1.1.0` the platform refuses your module until Signage is updated.
 
 ## 2. What you register
 
@@ -53,13 +61,15 @@ const registry = signage.implementation as SignageContentProviders;
 this.handle = registry.register({
   providerId: "announcements",
   providerVersion: "1.0.0",
-  contractVersion: "1.0.0",
+  contractVersion: "1.1.0",
+  displayName: "Announcements",
   renderer: { contributionId: "announcements.signage-slide", contributionVersion: "1.0.0" },
   defaultDurationMs: 10_000,
   listSources,
   listItems,
   resolveNext,
   refresh,
+  readPicture,
 });
 ```
 
@@ -93,13 +103,15 @@ interface SignageProviderHandle {
 interface SignageProviderRegistration {
   providerId: string;              // stable, yours, `[\w][\w.:-]*`, ≤ 200 chars
   providerVersion: string;         // semantic version
-  contractVersion: string;         // "1.0.0"
+  contractVersion: string;         // "1.1.0"
+  displayName?: string;            // what people see you called, ≤ 200 chars
   renderer: { contributionId: string; contributionVersion: string };
   defaultDurationMs: number;       // 1000 … 3_600_000
   listSources(request: DiscoveryRequest): Awaitable<readonly SourceDescriptor[]>;
   listItems?(request: DiscoveryRequest & { sourceId?: string }): Awaitable<readonly ItemDescriptor[]>;
   resolveNext(request: ResolveRequest): Awaitable<Resolution | null>;
   refresh(request: RefreshRequest): Awaitable<Resolution | null>;
+  readPicture?(request: PictureRequest): Awaitable<PictureAddress | null>;
 }
 
 interface DiscoveryRequest { at: string; timezone: string }
@@ -125,13 +137,25 @@ interface RefreshRequest extends Omit<ResolveRequest, "sourceId" | "selectionSco
 
 interface Resolution {
   itemId: string;
-  itemRevision: string;                 // changes when the payload changes, item unchanged
+  itemRevision: string;                 // changes when the payload, pictures or label change, item unchanged
+  label?: string;                       // what staff see it called, such as its title, ≤ 200 chars
   durationMs?: number;                  // 1000 … 3_600_000
   availableUntil?: string | null;       // absolute ISO 8601 instant
   withdrawn?: boolean;
   presentation?: SignageJsonValue;      // yours, for your own renderer
   variants: readonly { audienceKey: string | null; payload: SignageJsonValue }[];
+  pictures?: readonly Picture[];        // at most 4 — see §7
 }
+
+interface Picture {
+  key: string;                          // yours, `[\w][\w.:-]*`, ≤ 200 chars
+  revision: string;                     // changes when the bytes change, ≤ 128 chars
+  width: number;                        // pixels, 1 … 20_000
+  height: number;
+}
+
+interface PictureRequest { itemId: string; key: string; revision: string }
+interface PictureAddress { url: string }  // http or https, ≤ 4096 chars
 ```
 
 ## 3. The selection scope is the whole idea
@@ -208,7 +232,48 @@ return {
 - Resolving once is what keeps every channel on the same slide with the same deadline. There is no
   per-channel resolution and no way to ask for one.
 
-## 7. Invalidation updates a slide without restarting it
+## 7. Pictures
+
+Your payload is words. A picture is **named** in the resolution, and Signage fetches and keeps it for
+you (ADR 0018):
+
+```ts
+return {
+  itemId: "advent-service",
+  itemRevision: "3",
+  variants: [{ audienceKey: null, payload: { headline: "Join us Sunday, 5pm", poster: "poster-42" } }],
+  pictures: [{ key: "poster-42", revision: "9f3c…", width: 1200, height: 630 }],
+};
+```
+
+When a display needs the bytes, Signage asks you for an address:
+
+```ts
+async readPicture({ key, revision }) {
+  const picture = await findPicture(key, revision);
+  return picture ? bucket.createReadUrl(picture.objectKey) : null;
+}
+```
+
+- **`key` and `revision` name bytes, for good.** Displays keep one copy for each pair, whatever item it
+  came with. If the bytes change, change the revision. A content hash is a good one.
+- **List every picture any variant draws**, and refer to it by key from the payload.
+- **Never put an address in a payload.** Payloads are stored and replayed, and an address stops working.
+- **`readPicture` only makes an address.** It is called while Signage answers a display, for each picture
+  of the current and recent slides, so it reads no bytes and changes nothing. It has the same deadline as
+  every other call.
+- **It is called for slides that are over too.** Keep a picture readable until its item has been off the
+  screen for a while, and return `null`, not an error, for one that is gone.
+- **Let an address live 15 minutes or longer.** That is what `createReadUrl` does if you say nothing.
+- **Return only pictures that may be on a public wall.** The address goes to the display.
+- Keep them the size a screen needs. A display downloads each one in full, and keeps the pictures of its
+  last 24 slides.
+
+A picture that is missing, slow, or gone never takes your slide down. A slide waits at most three seconds
+for pictures the display does not have yet. Then your renderer gets the ones it has, and is updated in
+place if another is there by the next state.
+
+## 8. Invalidation updates a slide without restarting it
 
 When your content changes — an event is cancelled, a countdown ticks past a threshold, a service time
 is corrected — tell Signage:
@@ -231,7 +296,7 @@ This is a **notification, not a command**. You cannot skip a slot, extend a dead
 timeline, or make something appear. That is deliberate: one provider must not be able to take over a
 channel group.
 
-## 8. What Signage validates, and rejects
+## 9. What Signage validates, and rejects
 
 Everything crossing the boundary, before it is believed:
 
@@ -240,9 +305,13 @@ Everything crossing the boundary, before it is believed:
   `SIGNAGE_PROVIDER_CONTRACT_UNSUPPORTED`, so an operator can see that your module needs an update
   rather than that it is broken.
 - A resolution is refused with `SIGNAGE_PROVIDER_RESULT_INVALID` when it has no default variant, a
-  duplicate audience key, more than 16 variants, payloads totalling over 32 KiB, a duration outside
-  1 s … 1 h, a non-absolute `availableUntil`, or a payload that is not genuinely finite JSON — a
-  `Date`, a function, `NaN`, `undefined`, a class instance, or a cycle.
+  duplicate audience key, more than 16 variants, a `label` that is empty or over 200 characters,
+  payloads totalling over 32 KiB, a duration outside 1 s … 1 h, a non-absolute `availableUntil`, or a
+  payload that is not genuinely finite JSON — a `Date`, a function, `NaN`, `undefined`, a class
+  instance, or a cycle. The same goes for more than 4 pictures, two with one key, a size that is not
+  whole pixels, or pictures from a provider that has no `readPicture`.
+- An address from `readPicture` is refused when it is not an absolute `http` or `https` address. The
+  slide is shown without that picture.
 - Every rejection carries a stable code and **nothing of your value**: not your payload, not your
   exception, not your message. Signage will not put your words on a screen or in a log.
 
@@ -250,7 +319,7 @@ None of this is a sandbox, and it is not described as one. Your module is truste
 process. This is the difference between your bug staying your bug and a malformed value reaching a
 television.
 
-## 9. Your renderer
+## 10. Your renderer
 
 Your browser contribution is the actual live renderer for your content. Signage mounts it through the
 platform's contribution ABI and treats it as completely opaque.
@@ -276,18 +345,19 @@ export default defineModuleContribution({
 font loaded, an image decoded, a layout measured. Signage waits for that promise before it fades your
 layer in, which is what makes a transition into a live renderer look like a transition into an image.
 
-### The input, version 1.0.0
+### The input, version 1.1.0
 
 ```ts
 interface SignageSlideRendererInput {
   contract: "signage.slide-renderer";
-  version: string;              // "1.0.0"
+  version: string;              // "1.1.0"
   providerId: string;
   itemId: string;
   itemRevision: string;
   audienceKey: string;
   payload: unknown;             // yours, exactly as you returned it
   presentation: unknown;        // yours, or null
+  pictures: Record<string, { url: string; width: number; height: number }>;  // by your key, since 1.1.0
   timing: {
     startedAtMs: number;        // absolute, server clock
     deadlineAtMs: number;
@@ -310,6 +380,16 @@ const serverNow = input.clock.serverNowMs + (Date.now() - input.clock.localNowMs
 That stays correct however wrong the device's clock is, and it is what makes a countdown on two
 screens agree.
 
+**Draw a picture from `input.pictures`**, by the key your payload names, and nowhere else:
+
+```tsx
+const poster = input.pictures?.[payload.poster];
+return poster ? <img src={poster.url} width={poster.width} height={poster.height} alt="" /> : <TextOnly />;
+```
+
+A picture this display does not have is absent, and a Signage before 1.1.0 passes no `pictures` at all.
+Wait for `image.decode()` before you resolve `mount`, and use a `url` only while you are mounted.
+
 ### What your renderer must and must not do
 
 Must:
@@ -324,7 +404,7 @@ Must not:
 
 - Reach the network, a database, storage, or a credential. **You are given none of them**, on
   purpose: mounting your renderer grants your module nothing, and everything you need arrives in
-  `payload` because Signage is the party that was authorized to fetch it.
+  `payload` and `pictures` because Signage is the party that was authorized to fetch it.
 - Assume your module's management UI is mounted, or that any other renderer exists.
 - Extend the slot. `deadlineAtMs` was decided before you mounted.
 - Depend on an external internet service. A renderer must work from its cached artifact and its
@@ -333,7 +413,7 @@ Must not:
 A provider that genuinely needs cloud access needs a **later** contract version. Version 1 will not
 be weakened to allow it.
 
-## 10. A checklist before you ship
+## 11. A checklist before you ship
 
 - [ ] `providerId` is stable and will never change for this module.
 - [ ] Cursor and no-repeat state live in your own tables, keyed by `selectionScopeId`.
@@ -341,7 +421,10 @@ be weakened to allow it.
 - [ ] `refresh` returns `{ withdrawn: true }` for content that is genuinely gone.
 - [ ] Every resolution has a default variant.
 - [ ] Payloads are finite JSON, well under 32 KiB for all variants together.
-- [ ] `itemRevision` changes exactly when the payload changes.
+- [ ] `itemRevision` changes exactly when the payload, the pictures or the label change.
+- [ ] `displayName` and `label` are set, so staff see names in the Dashboard and not ids.
+- [ ] A picture's `revision` changes exactly when its bytes change, and no payload holds an address.
+- [ ] The slide still reads well with a picture missing.
 - [ ] `invalidate` is called when your content changes, and never used to try to control playback.
 - [ ] Your renderer resolves `mount` only when it is ready, implements `update`, and cleans up.
 - [ ] Your renderer needs no network.
