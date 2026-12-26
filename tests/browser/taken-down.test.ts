@@ -339,7 +339,7 @@ describe("something that is taken down or changed", () => {
       await nextSlide();
       await look();
       expect(controller.diagnostics().renderedSelectionId).toBeUndefined();
-      expect(root.dataset.slate).toBe("true");
+      expect(root.dataset.slate).toBe("false");
       await controller.stop();
     });
 
@@ -357,22 +357,76 @@ describe("something that is taken down or changed", () => {
       await look();
 
       expect(controller.diagnostics().renderedSelectionId).toBeUndefined();
-      expect(root.dataset.slate).toBe("true");
+      expect(root.dataset.slate).toBe("false");
       await controller.stop();
     });
 
-    it("stays up when nobody took it down and the provider just has nothing", async () => {
+    it("leaves the wall black when the module has nothing now, and stays up when it fails", async () => {
       await play();
       const controller = display();
       await controller.start();
       await settle();
 
-      announcements.setItems([]);
+      // Its one slot is asked twice in a round.
+      announcements.failNext(2);
       await nextSlide();
       expect(await currentItem()).toBeUndefined();
       await look();
-
       expect(controller.diagnostics().renderedSelectionId).toBeDefined();
+
+      announcements.setItems([]);
+      endSlide?.();
+      await settle();
+      await look();
+      expect(controller.diagnostics().renderedSelectionId).toBeUndefined();
+      expect(root.dataset.slate).toBe("false");
+      await controller.stop();
+    });
+
+    it("goes black when its timeline is over, and is black after a restart with no network", async () => {
+      await play();
+      const { activeTimelineId } = await service.snapshot(groupId);
+      await store.updateTimeline(activeTimelineId ?? "", {
+        eligibleUntil: new Date(clock + SLIDE_MS),
+      });
+      const before = display();
+      await before.start();
+      await settle();
+      expect(before.diagnostics().renderedSelectionId).toBeDefined();
+
+      await nextSlide();
+      await look();
+      expect(before.diagnostics().renderedSelectionId).toBeUndefined();
+      await before.stop();
+
+      reachable = false;
+      const after = display();
+      await after.start();
+      await settle();
+      expect(after.diagnostics().offline).toBe(true);
+      expect(after.diagnostics().renderedSelectionId).toBeUndefined();
+      expect(root.dataset.slate).toBe("false");
+      await after.stop();
+    });
+
+    it("goes black without a network too, once its timeline is over", async () => {
+      await play();
+      const { activeTimelineId } = await service.snapshot(groupId);
+      await store.updateTimeline(activeTimelineId ?? "", {
+        eligibleUntil: new Date(clock + SLIDE_MS),
+      });
+      const controller = display();
+      await controller.start();
+      await settle();
+
+      reachable = false;
+      clock += 1000;
+      await look();
+      expect(controller.diagnostics().renderedSelectionId).toBeDefined();
+      clock += SLIDE_MS;
+      await look();
+
+      expect(controller.diagnostics().renderedSelectionId).toBeUndefined();
       expect(root.dataset.slate).toBe("false");
       await controller.stop();
     });
@@ -394,7 +448,7 @@ describe("something that is taken down or changed", () => {
       clock += SLIDE_MS;
       await look();
       expect(controller.diagnostics().renderedSelectionId).toBeUndefined();
-      expect(root.dataset.slate).toBe("true");
+      expect(root.dataset.slate).toBe("false");
       await controller.stop();
     });
 
@@ -403,13 +457,15 @@ describe("something that is taken down or changed", () => {
       const before = display();
       await before.start();
       await settle();
-      // Nothing to play, so the frame stays up. Only then is it taken down.
-      announcements.setItems([]);
+      // Its module fails, so the frame stays up. Only then is it taken down.
+      // Its one slot is asked twice in a round.
+      announcements.failNext(2);
       await nextSlide();
       await look();
+      expect(before.diagnostics().renderedSelectionId).toBeDefined();
       await takeDown("welcome");
       await look();
-      expect(root.dataset.slate).toBe("true");
+      expect(before.diagnostics().renderedSelectionId).toBeUndefined();
       await before.stop();
 
       reachable = false;

@@ -13,10 +13,10 @@ artifacts, contributions, and request bodies — and are never restated here.
 
 - [0001: Signage owns timing; a provider owns content](0001-signage-owns-timing-providers-own-content.md) — Accepted
 - [0002: The content-provider contract, and what it deliberately cannot express](0002-content-provider-contract.md) — Accepted
-- [0003: Timelines are ordered patterns; a source instance is a selection scope](0003-timelines-slots-and-selection-scopes.md) — Accepted
+- [0003: Timelines are ordered patterns; a source instance is a selection scope](0003-timelines-slots-and-selection-scopes.md) — Accepted (superseded in part by 0019)
 - [0004: A channel group is one clock; an audience channel is one rendering of it](0004-channel-groups-and-one-clock.md) — Accepted
 - [0005: Playback is absolute instants reconciled forward, never a countdown](0005-authoritative-playback.md) — Accepted
-- [0006: Two permanent layers, real readiness, and an offline continuation that never becomes authority](0006-display-rendering-and-offline-continuation.md) — Accepted
+- [0006: Two permanent layers, real readiness, and an offline continuation that never becomes authority](0006-display-rendering-and-offline-continuation.md) — Accepted (superseded in part by 0019)
 - [0007: A native image is content-addressed, archived once, and never baked](0007-native-images.md) — Accepted
 - [0008: Signage declares its Dashboard pages, and the host decides which one is showing](0008-dashboard-pages-are-declared-and-the-host-selects-them.md) — Accepted
 - [0009: A release is one workflow, and the version lives only in the release commit](0009-one-workflow-releases.md) — Accepted (superseded in part by 0010 and 0016)
@@ -28,3 +28,4 @@ artifacts, contributions, and request bodies — and are never restated here.
 - [0015: No pop-up notices, a number box for a slide's length, a card that does not move, and a folder bar](0015-no-pop-up-notices-a-number-box-for-slide-length-and-a-folder-bar.md) — Accepted
 - [0016: Releases on GitHub, with Signage's own release App and a signed release authorization](0016-github-native-releases-with-a-signed-release-authorization.md) — Accepted (supersedes 0009 in part; amended by 0017)
 - [0017: `verify` checks the draft through what `record` read back](0017-verify-reads-the-draft-through-records-read-back.md) — Accepted (amends 0016)
+- [0019: A screen with nothing to show is black; the slate is for content that failed](0019-a-screen-with-nothing-to-show-is-black.md) — Accepted (supersedes 0003 and 0006 in part)

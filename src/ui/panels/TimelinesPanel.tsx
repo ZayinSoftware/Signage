@@ -656,7 +656,7 @@ function TimelineEditor({
                   busy={edit.pending}
                   confirmLabel="Delete timeline"
                   data-testid="signage-timeline-delete-dialog"
-                  description="Its slides and rotations are deleted with it. Images stay in your library. If it is playing, screens go back to the holding slate."
+                  description="Its slides and rotations are deleted with it. Images stay in your library. If it is playing, screens go black."
                   onCancel={() => setConfirmingDelete(false)}
                   onConfirm={() =>
                     edit.run(async () => {

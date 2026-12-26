@@ -167,7 +167,7 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
       online,
       renderedKey: stage?.currentKey(),
       renderedSelectionId,
-      slate: stage?.currentKey() === undefined,
+      slate: (options.root as HTMLElement).dataset.slate === "true",
       unusableSelectionIds: [...unusable],
       viewerId: session?.viewerId,
     };
@@ -297,16 +297,24 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
 
     const target = state.staticHold ?? state.current;
     if (target === null) {
+      if (state.playback.emptyBecause === "nothing-now") {
+        // Nothing is meant to be on the wall, so it is black. What this screen goes on from without
+        // a network is this state too, not whatever played before.
+        await takeFrameDown();
+        await persist(state);
+        report();
+        return;
+      }
       const assignment = assignmentOf(state.channel);
-      // Nothing renderable from the server. A good frame of *this* assignment stays through the gap;
-      // a frame from an assignment this display no longer has is stale content, and comes down. So
-      // does one that was taken down or has ended.
+      // Something should be up and can't be fetched, or a new timeline is still being asked. A good
+      // frame of *this* assignment stays through the gap; a frame from an assignment this display no
+      // longer has is stale content, and comes down. So does one that was taken down or has ended.
       if (frameAssignment !== undefined && frameAssignment !== assignment) {
         await takeFrameDown();
       }
       await takeEndedFrameDown(state.selections, state.serverNowMs);
-      if (stage.currentKey() === undefined) {
-        stage.setSlate(true);
+      if (state.playback.emptyBecause === "content-failed") {
+        showSlateIfEmpty();
       }
       // What an outage or a restart resumes from must be this assignment too, never the old one, and
       // must know what was taken down meanwhile.
@@ -320,6 +328,9 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
     }
     stage.setSlate(false);
     await renderSelection(target, state);
+    if (unusable.has(target.id)) {
+      showSlateIfEmpty();
+    }
     // Everything else the server sent is staged for later: a reconnect should have nothing left to
     // download, and an outage should have something to continue from. The snapshot is written only
     // once the frame is up, so what a display resumes from is what it actually showed — and the
@@ -329,8 +340,16 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
     scheduleRefresh(state);
   }
 
+  /** Something should be on the wall and can't be, and there is no good frame to keep (ADR 0019). */
+  function showSlateIfEmpty(): void {
+    if (stage?.currentKey() === undefined) {
+      stage?.setSlate(true);
+    }
+  }
+
+  /** Leaves the wall black. */
   async function takeFrameDown(): Promise<void> {
-    stage?.setSlate(true);
+    stage?.setSlate(false);
     await stage?.clear();
     renderedSelectionId = undefined;
     frameAssignment = undefined;
@@ -411,17 +430,17 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
     const evaluation = resolveOffline({ atMs, snapshot, unusableSelectionIds: unusable });
     const resolution = evaluation.resolution;
 
-    if (
-      resolution.kind === "empty" ||
-      (resolution.kind === "hold" && resolution.reason === "no-cached-selection")
-    ) {
-      await takeEndedFrameDown(snapshot.selections, atMs);
-    }
     if (resolution.kind === "empty") {
-      // The cached timeline genuinely has nothing eligible. Black is correct, and only when nothing
-      // good is already up.
-      if (stage.currentKey() === undefined) {
-        stage.setSlate(true);
+      // The timeline is over, or none is playing: the same black wall as with a network.
+      await takeFrameDown();
+    } else if (resolution.kind === "hold" && resolution.reason === "no-cached-selection") {
+      await takeEndedFrameDown(snapshot.selections, atMs);
+      if (
+        snapshot.selections.some(
+          (selection) => unusable.has(selection.id) && !isOver(selection, atMs),
+        )
+      ) {
+        showSlateIfEmpty();
       }
     } else if (resolution.kind === "static" || resolution.kind === "selection") {
       await renderOfflineSelection(resolution.selection, atMs);
@@ -480,6 +499,7 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
       return;
     }
     if (outcome.kind !== "superseded") {
+      stage.setSlate(false);
       renderedSelectionId = selection.id;
       frameAssignment = assignmentOf(snapshot.channel);
     }

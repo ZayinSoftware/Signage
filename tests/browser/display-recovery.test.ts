@@ -87,6 +87,7 @@ function channelState(revision = 3): DisplayChannelStateView {
       currentSelectionId: current.id,
       currentSlotId: current.slotId,
       deadlineAtMs: 5000,
+      emptyBecause: null,
       pendingTimelineId: null,
       remainingMs: 5000,
       revision,

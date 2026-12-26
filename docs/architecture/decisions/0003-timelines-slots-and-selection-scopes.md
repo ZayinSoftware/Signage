@@ -1,6 +1,6 @@
 # 0003: Timelines are ordered patterns; a source instance is a selection scope
 
-- Status: Accepted
+- Status: Accepted (superseded in part by [0019](0019-a-screen-with-nothing-to-show-is-black.md))
 - Date: 2026-08-27
 - Related: [0002](0002-content-provider-contract.md), [0004](0004-channel-groups-and-one-clock.md)
 

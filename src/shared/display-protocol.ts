@@ -287,6 +287,15 @@ export interface DisplayTimeline {
   readonly slots: readonly DisplayTimelineSlot[];
 }
 
+/**
+ * Why nothing is current (ADR 0019). `null` while something is, and for the moment in which a new
+ * timeline is still being asked.
+ *
+ * - `nothing-now`: no timeline is playing, or everything in it is over, taken down, or not due.
+ * - `content-failed`: at least one slot's module failed or is gone, and no other slot had anything.
+ */
+export type PlaybackEmptyReason = "nothing-now" | "content-failed";
+
 /** The part of the group's playback a display acts on. The server sends its whole snapshot; this is
  * what a display may rely on being there. */
 export interface DisplayPlayback {
@@ -301,6 +310,7 @@ export interface DisplayPlayback {
   readonly pendingTimelineId: string | null;
   readonly startedAtMs: number | null;
   readonly deadlineAtMs: number | null;
+  readonly emptyBecause: PlaybackEmptyReason | null;
 }
 
 export interface DisplayChannelState {

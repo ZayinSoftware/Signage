@@ -6,7 +6,7 @@ import {
   type DisplayChannelStateView,
   type DisplayController,
 } from "../../src/display/controller.js";
-import type { ViewerSessionResponse } from "../../src/shared/display-protocol.js";
+import type { DisplayPlayback, ViewerSessionResponse } from "../../src/shared/display-protocol.js";
 import { createFakeHost, jsonResponse } from "./support/fake-host.js";
 
 /**
@@ -99,6 +99,7 @@ function state(overrides: Partial<DisplayChannelStateView> = {}): DisplayChannel
       currentSelectionId: current?.id ?? null,
       currentSlotId: current?.slotId ?? null,
       deadlineAtMs: 5000 as number | null,
+      emptyBecause: null as DisplayPlayback["emptyBecause"],
       pendingTimelineId: null as string | null,
       remainingMs: 5000 as number | null,
       revision: 3,
@@ -113,6 +114,12 @@ function state(overrides: Partial<DisplayChannelStateView> = {}): DisplayChannel
     timeline: overrides.timeline ?? null,
     ...(overrides.channel ? { channel: overrides.channel } : {}),
   };
+}
+
+/** Nothing is current, and why. */
+function empty(emptyBecause: DisplayPlayback["emptyBecause"]): DisplayChannelStateView {
+  const base = state({ current: null, selections: [] });
+  return { ...base, playback: { ...base.playback, emptyBecause } };
 }
 
 /** Typed as the shared protocol message, so a stub cannot drift from what the server sends. */
@@ -338,12 +345,12 @@ describe("display controller", () => {
     await controller.stop();
   });
 
-  it("shows the slate only when it has nothing at all, and never over a good frame", async () => {
+  it("shows the slate only when content failed, and never over a good frame", async () => {
     const host = createFakeHost({ permissions: [], routes: [] });
     const controller = build({ host, telemetry: false });
     await controller.start();
 
-    await controller.apply(state({ current: null, selections: [] }));
+    await controller.apply(empty("content-failed"));
     await settle();
     expect(root.dataset.slate).toBe("true");
     expect(controller.diagnostics().slate).toBe(true);
@@ -352,12 +359,70 @@ describe("display controller", () => {
     await settle();
     expect(root.dataset.slate).toBe("false");
 
-    // Content disappears again — but a good frame is up, so the wall keeps it rather than flashing
-    // the slate at a congregation.
-    await controller.apply(state({ current: null, selections: [] }));
+    // It fails again — but a good frame is up, so the wall keeps it rather than flashing the slate
+    // at a congregation.
+    await controller.apply(empty("content-failed"));
     await settle();
     expect(root.dataset.slate).toBe("false");
     expect(controller.diagnostics().renderedSelectionId).toBe("sel-1");
+    await controller.stop();
+  });
+
+  it("goes black when there is nothing to show, whatever was up before", async () => {
+    const host = createFakeHost({ permissions: [], routes: [] });
+    const controller = build({ host, telemetry: false });
+    await controller.start();
+
+    // From a slide, and from the slate.
+    for (const before of [state(), empty("content-failed")]) {
+      await controller.apply(before);
+      await settle();
+      await controller.apply(empty("nothing-now"));
+      await settle();
+      expect(root.dataset.slate).toBe("false");
+      expect(controller.diagnostics().renderedKey).toBeUndefined();
+      expect(root.querySelector("img.signage-layer__foreground[src]")).toBeNull();
+    }
+
+    await controller.apply(state());
+    await settle();
+    expect(controller.diagnostics().renderedSelectionId).toBe("sel-1");
+    await controller.stop();
+  });
+
+  it("keeps its slide while a new timeline is still being asked", async () => {
+    const host = createFakeHost({ permissions: [], routes: [] });
+    const controller = build({ host, telemetry: false });
+    await controller.start();
+    await controller.apply(state());
+    await settle();
+
+    await controller.apply(empty(null));
+    await settle();
+
+    expect(controller.diagnostics().renderedSelectionId).toBe("sel-1");
+
+    // And from a black wall it stays black, without bars in between.
+    await controller.apply(empty("nothing-now"));
+    await controller.apply(empty(null));
+    await settle();
+    expect(root.dataset.slate).toBe("false");
+    await controller.stop();
+  });
+
+  it("shows the slate when the only slide can't be drawn here", async () => {
+    // No renderer is published for it, so this screen has nothing to draw it with.
+    const host = createFakeHost({ contributions: [], permissions: [], routes: [] });
+    const controller = build({ host, telemetry: false });
+    await controller.start();
+
+    await controller.apply(state({ current: contributionSelection("sel-2", 1) }));
+    await settle();
+    expect(root.dataset.slate).toBe("true");
+
+    await controller.apply(state());
+    await settle();
+    expect(root.dataset.slate).toBe("false");
     await controller.stop();
   });
 
@@ -595,6 +660,7 @@ describe("display controller", () => {
                         currentSelectionId: null,
                         currentSlotId: null,
                         deadlineAtMs: null,
+                        emptyBecause: "nothing-now",
                         pendingTimelineId: null,
                         remainingMs: null,
                         revision: 1,
@@ -628,11 +694,10 @@ describe("display controller", () => {
     expect(scenario.fetches()).toBe(2);
     const diagnostics = controller.diagnostics();
     expect(diagnostics.channelId).toBe("chan-2");
-    // The old group's image is gone — not merely covered — and the wall says so plainly.
+    // The old group's image is gone — not merely covered — and the wall is black.
     expect(diagnostics.renderedSelectionId).toBeUndefined();
     expect(diagnostics.renderedKey).toBeUndefined();
-    expect(diagnostics.slate).toBe(true);
-    expect(root.dataset.slate).toBe("true");
+    expect(root.dataset.slate).toBe("false");
     expect(root.querySelector("img.signage-layer__foreground[src]")).toBeNull();
     await controller.stop();
   });
@@ -664,7 +729,7 @@ describe("display controller", () => {
     await settle();
 
     expect(restarted.diagnostics().renderedSelectionId).toBeUndefined();
-    expect(root.dataset.slate).toBe("true");
+    expect(root.dataset.slate).toBe("false");
     await restarted.stop();
   });
 

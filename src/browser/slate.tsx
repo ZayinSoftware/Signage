@@ -1,8 +1,8 @@
 import type { ReactElement } from "react";
 
 /**
- * The built-in slate a Signage display shows when it has nothing it can honestly render: no timeline
- * content, and no cached good frame to keep.
+ * The built-in slate a Signage display shows when something should be up and can't be: content that
+ * could not be fetched or drawn, and no good frame to keep.
  *
  * It is deliberately unmistakable and deliberately uninformative. Restrained broadcast-style bars
  * and four words tell anyone in the room that the screen is working and the content is not — while
@@ -13,7 +13,8 @@ import type { ReactElement } from "react";
  * Nothing here animates. A lobby television showing a flashing diagnostic for an hour is worse than
  * one showing a still frame, and an unattended screen is exactly the case this exists for.
  *
- * A deliberate blackout is **not** this: that renders pure black, and never reaches here.
+ * A deliberate blackout is **not** this, and neither is a timeline with nothing to show right now:
+ * both are pure black, and never reach here (ADR 0019).
  */
 export function SignageSlate(): ReactElement {
   return (
