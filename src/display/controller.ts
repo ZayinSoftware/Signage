@@ -71,6 +71,22 @@ function pictureCacheKey(providerId: string, picture: ScenePicture): string {
   });
 }
 
+function nativeCacheKey(selection: SceneSelection): string {
+  return signageMediaKey({
+    itemId: selection.itemId,
+    itemRevision: selection.itemRevision,
+    providerId: selection.providerId,
+    rendition: "display",
+  });
+}
+
+/** Everything a selection is drawn from that this display keeps its own copy of. */
+function mediaKeysOf(selection: SceneSelection): readonly string[] {
+  return selection.renderer.kind === "native-image"
+    ? [nativeCacheKey(selection)]
+    : (selection.pictures ?? []).map((picture) => pictureCacheKey(selection.providerId, picture));
+}
+
 /** What an operator can see about this screen, and what a test asserts on. Sanitized by
  * construction: identity, counts, and a code. */
 export interface DisplayDiagnostics {
@@ -166,6 +182,13 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
   /** Moves on with every state and every offline step. Fetching a slide's bytes takes time, and one
    * that was asked for earlier but arrives later must not go over the newer slide. */
   let renderTurn = 0;
+  /** The fetches under way, by stable key. A slide that stopped waiting for one leaves it running, and
+   * whoever asks for the same bytes next joins it: a second copy would take away the local address the
+   * first one gave out. */
+  const downloads = new Map<string, Promise<string | undefined>>();
+  /** The removal of unneeded bytes under way, or the last one. A lookup waits for it, so it is never
+   * given the address of bytes that are about to go. */
+  let removal: Promise<void> = Promise.resolve();
 
   function report(): void {
     // A quiet, honest state on the root, which the display renders as a small corner indicator. A
@@ -225,29 +248,67 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
     return storedUrlFor(nativeCacheKey(selection), selection.media?.display.url);
   }
 
-  function nativeCacheKey(selection: SceneSelection): string {
-    return signageMediaKey({
-      itemId: selection.itemId,
-      itemRevision: selection.itemRevision,
-      providerId: selection.providerId,
-      rendition: "display",
-    });
-  }
-
   async function storedUrlFor(
     key: string,
     remote: string | undefined,
   ): Promise<string | undefined> {
-    const cached = await media.find(key);
-    if (cached !== undefined) {
-      return cached;
-    }
     if (remote === undefined) {
-      return undefined;
+      return media.find(key);
     }
-    const stored = await media.store(key, remote);
-    cachedAssetCount = await media.count();
-    return stored ?? remote;
+    let download = downloads.get(key);
+    if (download === undefined) {
+      download = findOrFetch(key, remote);
+      downloads.set(key, download);
+    }
+    return (await download) ?? remote;
+  }
+
+  async function findOrFetch(key: string, remote: string): Promise<string | undefined> {
+    await removal;
+    try {
+      const cached = await media.find(key);
+      if (cached !== undefined) {
+        return cached;
+      }
+      const stored = await media.store(key, remote);
+      cachedAssetCount = await media.count();
+      return stored;
+    } finally {
+      downloads.delete(key);
+      if (!neededKeys().has(key)) {
+        // It took so long that no slide wants it any more.
+        void removeUnneeded();
+      }
+    }
+  }
+
+  /** What this display must not lose: what the newest state needs, and, until that state is up, what
+   * an outage or a restart would resume from. */
+  function neededKeys(): ReadonlySet<string> {
+    const selections = [
+      lastState?.current,
+      ...[lastState, snapshot].flatMap((from) =>
+        from ? [from.staticHold, ...from.selections] : [],
+      ),
+    ];
+    return new Set(selections.flatMap((selection) => (selection ? mediaKeysOf(selection) : [])));
+  }
+
+  /** Lets go of every byte nothing needs. What is needed is decided when the removal begins and not
+   * when it was asked for, so one that an older state asked for keeps what a newer one brought. Bytes
+   * still arriving are left alone: `findOrFetch` decides about those when they are here. */
+  function removeUnneeded(): Promise<void> {
+    const earlier = removal;
+    removal = (async () => {
+      await earlier;
+      try {
+        await media.prune([...neededKeys(), ...downloads.keys()]);
+        cachedAssetCount = await media.count();
+      } catch {
+        // This display keeps more than it needs, which is the safe direction.
+      }
+    })();
+    return removal;
   }
 
   /**
@@ -550,6 +611,11 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
       ? [state.staticHold, ...state.selections]
       : state.selections;
     for (const selection of wanted) {
+      const needed = neededKeys();
+      if (!mediaKeysOf(selection).some((key) => needed.has(key))) {
+        // Nothing to fetch, or a newer state arrived that has no use for it.
+        continue;
+      }
       try {
         await localUrlFor(selection);
         await localPicturesFor(selection);
@@ -560,16 +626,7 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
     }
     // Superseded bytes are removed **only now**, after everything this state needs is present: a
     // prune that ran first could leave a screen with less than it had.
-    await media.prune(
-      wanted.flatMap((selection) =>
-        selection.renderer.kind === "native-image"
-          ? [nativeCacheKey(selection)]
-          : (selection.pictures ?? []).map((picture) =>
-              pictureCacheKey(selection.providerId, picture),
-            ),
-      ),
-    );
-    cachedAssetCount = await media.count();
+    await removeUnneeded();
     report();
   }
 
