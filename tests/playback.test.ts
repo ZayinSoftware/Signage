@@ -812,6 +812,87 @@ describe("authoritative playback", () => {
     expect(await currentItem(group.group.id)).toBe("greeting");
   });
 
+  describe("telling several channel groups that a provider changed", () => {
+    const revised = { headline: "Welcome, everyone" };
+
+    /** Two groups on the same timeline, in the order an invalidation reaches them. */
+    async function playInTwoGroups(): Promise<{ first: string; second: string }> {
+      await seedGroup();
+      const timeline = await seedPattern();
+      await store.createChannelGroup({
+        channelId: newId(),
+        channelName: "Default",
+        groupId: newId(),
+        name: "Foyer",
+      });
+      const [first = "", second = ""] = (await store.listChannelGroups()).map(
+        (group) => group.group.id,
+      );
+      await service.activate(first, timeline.timeline.id, "now");
+      await service.activate(second, timeline.timeline.id, "now");
+      published = [];
+      return { first, second };
+    }
+
+    it("reaches the others when one is deleted while its slide is refreshed", async () => {
+      const { first, second } = await playInTwoGroups();
+      for (const groupId of [first, second]) {
+        announcements.reviseItem((await currentItem(groupId)) ?? "", revised);
+      }
+      const { updateSelection } = store;
+      store.updateSelection = async () => {
+        // The deletion commits after this group's turn began, and before its last read.
+        store.updateSelection = updateSelection;
+        await store.deleteChannelGroup(first, "");
+      };
+
+      await service.invalidate({ providerId: "fixture.announcements" });
+
+      expect(await store.findChannelGroup(first)).toBeUndefined();
+      expect(published).toMatchObject([{ reason: "invalidated", snapshot: { groupId: second } }]);
+    });
+
+    it("reaches the others when one is deleted while it waits for content", async () => {
+      for (const provider of [announcements, trivia, scripture]) {
+        provider.setItems([]);
+      }
+      const { first, second } = await playInTwoGroups();
+      announcements.setItems([{ id: "welcome", label: "Welcome", payload: revised }]);
+      const { findTimeline } = store;
+      store.findTimeline = async (timelineId) => {
+        const timeline = await findTimeline(timelineId);
+        // The deletion commits after the group's first read, and before it is reconciled.
+        store.findTimeline = findTimeline;
+        await store.deleteChannelGroup(first, "");
+        return timeline;
+      };
+
+      await service.invalidate({ providerId: "fixture.announcements" });
+
+      expect(await store.findChannelGroup(first)).toBeUndefined();
+      expect(await currentItem(second)).toBe("welcome");
+    });
+
+    it("reaches the others when one fails, and still reports the failure", async () => {
+      const { first, second } = await playInTwoGroups();
+      for (const groupId of [first, second]) {
+        announcements.reviseItem((await currentItem(groupId)) ?? "", revised);
+      }
+      const { updateSelection } = store;
+      store.updateSelection = () => {
+        store.updateSelection = updateSelection;
+        return Promise.reject(new Error("the database is briefly away"));
+      };
+
+      await expect(service.invalidate({ providerId: "fixture.announcements" })).rejects.toThrow(
+        "the database is briefly away",
+      );
+
+      expect(await store.findChannelGroup(first)).toBeDefined();
+      expect(published).toMatchObject([{ reason: "invalidated", snapshot: { groupId: second } }]);
+    });
+  });
+
   it("publishes a compact snapshot, with no payload or timeline in it", async () => {
     const group = await seedGroup();
     const timeline = await seedPattern();

@@ -811,14 +811,12 @@ export function createPlaybackService(
 
     async invalidate(notice): Promise<void> {
       const groups = await options.store.listChannelGroups();
-      for (const group of groups) {
-        await withGroupLock(group.group.id, async () => {
+      const failures: unknown[] = [];
+
+      const tell = (groupId: string) =>
+        withGroupLock(groupId, async () => {
           const atMs = now();
-          const detail = await options.store.findChannelGroup(group.group.id);
-          if (!detail) {
-            // Deleted since it was listed. The other groups still hear of this.
-            return;
-          }
+          const detail = await requireGroup(groupId);
           const { activeTimelineId, currentSelectionId: selectionId } = detail.playback;
           if (selectionId === null) {
             // Nothing is showing. If this provider is part of what should be, it may have it now.
@@ -829,7 +827,7 @@ export function createPlaybackService(
             if (
               timeline?.slots.some((slot) => providerIdFor(slot, timeline) === notice.providerId)
             ) {
-              await reconcileLocked(group.group.id, atMs, "invalidated");
+              await reconcileLocked(groupId, atMs, "invalidated");
             }
             return;
           }
@@ -848,11 +846,29 @@ export function createPlaybackService(
             // A source-wide notification is about what comes next as much as what is showing, so the
             // current item is refreshed rather than assumed unaffected.
           }
-          const result = await refreshCurrent(group.group.id, atMs);
+          const result = await refreshCurrent(groupId, atMs);
           if (result.changed) {
-            publish(await buildSnapshot(group.group.id, atMs), "invalidated");
+            publish(await buildSnapshot(groupId, atMs), "invalidated");
           }
         });
+
+      for (const { group } of groups) {
+        try {
+          await tell(group.id);
+        } catch (error) {
+          // One group's trouble never keeps the others from hearing. A group can be deleted at any
+          // point in its turn, and one that is gone has nothing to hear; anything else is reported.
+          const gone = await options.store.findChannelGroup(group.id).then(
+            (detail) => detail === undefined,
+            () => false,
+          );
+          if (!gone) {
+            failures.push(error);
+          }
+        }
+      }
+      if (failures.length > 0) {
+        throw failures[0];
       }
     },
 
