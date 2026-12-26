@@ -74,9 +74,9 @@ decision gets a new ADR that supersedes the old one; never rewrite a historical 
   and CI workflows. Before a PR merges, fetch `origin/main`, bring it into the branch when it has
   advanced, resolve and review every overlap, and get every check passing on the resulting commit
   (platform ADR 0106 rule 5). Signage is developed, versioned, and released on its own, against
-  published Ekklesia contracts only, never an unreleased Ekklesia branch. This authorizes no work:
-  Stage 2.6's module implementation (Track B) waits until Ekklesia 0.2.11 is published, and use in a
-  real church installation waits until Ekklesia's Stage 2.5a is complete (platform ADR 0137). Every
+  published Ekklesia contracts only, never an unreleased Ekklesia branch. Stage 2.6's module
+  implementation (Track B) may start, because Ekklesia 0.2.12 is published (platform ADRs 0137 and
+  0140). Use in a real church installation still waits until Ekklesia's Stage 2.5a is complete. Every
   review, verification, and release requirement here still applies.
 - Never start the **Release Signage** workflow (other than as a dry run you were asked for). A release
   is made only by that workflow, started by a maintainer listed in `.github/release-maintainers.txt`
@@ -99,9 +99,7 @@ decision gets a new ADR that supersedes the old one; never rewrite a historical 
 
 ## Verification
 
-`package.json` and `.github/workflows/ci.yml` are the source of truth. From a clean checkout
-(temporarily, until `@ekklesia/*` are on npm, #14: `bash ci/install-from-core-source.sh` in place of
-the `pnpm install` line; README.md says what it does):
+`package.json` and `.github/workflows/ci.yml` are the source of truth. From a clean checkout:
 
 ```bash
 pnpm install --frozen-lockfile

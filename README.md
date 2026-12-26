@@ -77,33 +77,26 @@ Ekklesia's module-development packages (`@ekklesia/module-sdk`, `@ekklesia/modul
 `@ekklesia/module-pack`, `@ekklesia/typescript-config`) come from Ekklesia's public package registry.
 The committed `.npmrc` points the `@ekklesia` scope at it, and reading it needs **no token** and no
 login (platform ADRs 0053 and 0054); never add a credential to that file. Everything else comes from
-the public npm registry. `package.json` takes the Ekklesia packages as `^0.2.10` ranges, except
+the public npm registry. `package.json` takes the Ekklesia packages as `^0.2.12` ranges, except
 `@ekklesia/module-pack`, which is pinned exactly; `pnpm-lock.yaml` pins every package's exact version
 and integrity, so always install with `--frozen-lockfile` unless you mean to change a dependency.
-
-**Temporarily (#14),** npm has no `@ekklesia/*` release yet, so `pnpm install` cannot fetch them.
-Until Ekklesia's first release made on GitHub is there, `bash ci/install-from-core-source.sh` installs
-instead: it builds those packages from Ekklesia's public source at the commit `ci/platform-main.env`
-pins and installs them in place of 0.2.10, exactly as CI does, publishing nothing. It leaves
-`pnpm-lock.yaml` naming the built packages' integrity; `git checkout -- pnpm-lock.yaml` undoes that.
 
 `pnpm-workspace.yaml` holds this repository's own pnpm settings: it allows esbuild's install script,
 exempts exactly the Ekklesia package train in the lockfile from pnpm's minimum release age, and keeps
 one narrowly scoped advisory override. It does not make Signage part of any other workspace.
 
-Signage requires **Ekklesia 0.2.10 or newer, before 0.3.0** (`compatibility.platform` `>=0.2.10 <0.3.0`):
-manifest version 10, which Ekklesia reads from 0.2.10 (0.2.9 and older refuse the package), and the
-Module Database ABI v1 (platform ADR 0050). Its range stops before 0.3.0 until Signage has been tested on
-that line (platform #153). `compatibility.moduleSdk` (`>=0.2.6 <0.3.0`) is the oldest Module SDK whose
-API Signage's code uses.
+Signage requires **Ekklesia 0.2.12 or newer, before 0.3.0** (`compatibility.platform` `>=0.2.12 <0.3.0`).
+0.2.12 is the first Ekklesia published from GitHub, so it is the oldest one CI can install Signage into.
+It reads manifest version 10 and provides the Module Database ABI v1 (platform ADR 0050), which Signage
+uses. The range stops before 0.3.0 until Signage has been tested on that line (platform #153).
+`compatibility.moduleSdk` (`>=0.2.6 <0.3.0`) is the oldest Module SDK whose API Signage's code uses.
 
 Manifest version 10 classifies every permission and storage bucket (platform ADR 0078). All six of
 Signage's permissions and its `native-images` bucket are `internal`: church schedules and announcement
 images, with nothing protected. Signage declares no scopes, implications, role templates, or account or
 audit requests, so every existing grant means exactly what it meant under manifest 9. CI proves the
 package against every Ekklesia its range claims: the minimum release by its tag (`ci/platform.env`) and
-Ekklesia `main` at a pinned commit (`ci/platform-main.env`). Until Ekklesia's first release made on
-GitHub (#14), only the `main` leg runs: the 0.2.10 tag is not in Ekklesia's GitHub repository.
+Ekklesia `main` at a pinned commit (`ci/platform-main.env`).
 It reaches PostgreSQL only through the ABI v1 executor the platform hands it, with its own Drizzle
 tables and the module-side adapter from `@ekklesia/module-database/drizzle`. Core receives SQL text,
 bound values, and plain schema metadata, never a Drizzle object.
