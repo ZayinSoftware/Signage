@@ -7,8 +7,8 @@ the renderer input Signage hands your browser contribution. It is written to be 
 here alone — you will not import a line of Signage's code, because Ekklesia modules are independently
 installed peers and `pnpm boundaries` refuses a module that imports another module.
 
-**1.1.0** added pictures (§7) and `displayName`. Both are optional, so a provider written against 1.0.0
-works unchanged.
+**1.1.0** added pictures (§7), `displayName` and an item's `label`. All are optional, so a provider
+written against 1.0.0 works unchanged.
 
 ---
 
@@ -137,7 +137,8 @@ interface RefreshRequest extends Omit<ResolveRequest, "sourceId" | "selectionSco
 
 interface Resolution {
   itemId: string;
-  itemRevision: string;                 // changes when the payload or pictures change, item unchanged
+  itemRevision: string;                 // changes when the payload, pictures or label change, item unchanged
+  label?: string;                       // what staff see it called, such as its title, ≤ 200 chars
   durationMs?: number;                  // 1000 … 3_600_000
   availableUntil?: string | null;       // absolute ISO 8601 instant
   withdrawn?: boolean;
@@ -299,11 +300,11 @@ Everything crossing the boundary, before it is believed:
   `SIGNAGE_PROVIDER_CONTRACT_UNSUPPORTED`, so an operator can see that your module needs an update
   rather than that it is broken.
 - A resolution is refused with `SIGNAGE_PROVIDER_RESULT_INVALID` when it has no default variant, a
-  duplicate audience key, more than 16 variants, payloads totalling over 32 KiB, a duration outside
-  1 s … 1 h, a non-absolute `availableUntil`, or a payload that is not genuinely finite JSON — a
-  `Date`, a function, `NaN`, `undefined`, a class instance, or a cycle. The same goes for more than 4
-  pictures, two with one key, a size that is not whole pixels, or pictures from a provider that has no
-  `readPicture`.
+  duplicate audience key, more than 16 variants, a `label` that is empty or over 200 characters,
+  payloads totalling over 32 KiB, a duration outside 1 s … 1 h, a non-absolute `availableUntil`, or a
+  payload that is not genuinely finite JSON — a `Date`, a function, `NaN`, `undefined`, a class
+  instance, or a cycle. The same goes for more than 4 pictures, two with one key, a size that is not
+  whole pixels, or pictures from a provider that has no `readPicture`.
 - An address from `readPicture` is refused when it is not an absolute `http` or `https` address. The
   slide is shown without that picture.
 - Every rejection carries a stable code and **nothing of your value**: not your payload, not your
@@ -415,7 +416,8 @@ be weakened to allow it.
 - [ ] `refresh` returns `{ withdrawn: true }` for content that is genuinely gone.
 - [ ] Every resolution has a default variant.
 - [ ] Payloads are finite JSON, well under 32 KiB for all variants together.
-- [ ] `itemRevision` changes exactly when the payload or the pictures change.
+- [ ] `itemRevision` changes exactly when the payload, the pictures or the label change.
+- [ ] `displayName` and `label` are set, so staff see names in the Dashboard and not ids.
 - [ ] A picture's `revision` changes exactly when its bytes change, and no payload holds an address.
 - [ ] The slide still reads well with a picture missing.
 - [ ] `invalidate` is called when your content changes, and never used to try to control playback.

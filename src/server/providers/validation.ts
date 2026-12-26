@@ -261,6 +261,7 @@ export function parseItemDescriptors(value: unknown): readonly SignageProviderIt
 export interface ParsedProviderResolution {
   readonly itemId: string;
   readonly itemRevision: string;
+  readonly label: string | null;
   readonly durationMs: number | undefined;
   readonly availableUntil: Date | null;
   readonly withdrawn: boolean;
@@ -340,7 +341,9 @@ export function parseProviderResolution(value: unknown): ParsedProviderResolutio
   }
   if (
     !isIdentifier(value.itemId) ||
-    !isBoundedString(value.itemRevision, SIGNAGE_PROVIDER_LIMITS.maxRevisionLength)
+    !isBoundedString(value.itemRevision, SIGNAGE_PROVIDER_LIMITS.maxRevisionLength) ||
+    (value.label !== undefined &&
+      !isBoundedString(value.label, SIGNAGE_PROVIDER_LIMITS.maxLabelLength))
   ) {
     throw new SignageProviderError("SIGNAGE_PROVIDER_RESULT_INVALID");
   }
@@ -414,6 +417,7 @@ export function parseProviderResolution(value: unknown): ParsedProviderResolutio
     durationMs: typeof value.durationMs === "number" ? value.durationMs : undefined,
     itemId: value.itemId,
     itemRevision: value.itemRevision,
+    label: value.label ?? null,
     pictures,
     presentation:
       value.presentation === undefined ? undefined : (value.presentation as SignageJsonValue),

@@ -77,6 +77,7 @@ function toSelection(
     groupId: row.groupId,
     id: row.id,
     itemId: row.itemId,
+    itemLabel: row.itemLabel,
     itemRevision: row.itemRevision,
     // Written only by this store, from pictures that were validated on the way in.
     pictures: (row.pictures as readonly StoredSelectionPicture[] | null) ?? [],
@@ -230,6 +231,7 @@ export function createPlaybackStore(database: ModuleDrizzleDatabase): SignagePla
           groupId: selection.groupId,
           id: selection.id,
           itemId: selection.itemId,
+          itemLabel: selection.itemLabel,
           itemRevision: selection.itemRevision,
           pictures: selection.pictures.length === 0 ? null : selection.pictures,
           presentation: selection.presentation,
@@ -349,6 +351,7 @@ export function createPlaybackStore(database: ModuleDrizzleDatabase): SignagePla
           "availableUntil",
           "deadlineAt",
           "durationMs",
+          "itemLabel",
           "itemRevision",
           "presentation",
           "stale",

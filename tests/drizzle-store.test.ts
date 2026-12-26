@@ -74,6 +74,7 @@ function selection(): NewStoredSelection {
     groupId: GROUP,
     id: SELECTION,
     itemId: IMAGE,
+    itemLabel: "Bake sale",
     itemRevision: "1",
     pictures: [{ height: 630, key: "poster", revision: "sha-1", width: 1200 }],
     presentation: { tone: "warm" },
@@ -150,6 +151,7 @@ describe("Signage's production store over the Module Database ABI v1", () => {
     expect(selectionInsert?.values).toContain("2026-10-08T12:34:56.789Z");
     expect(selectionInsert?.values).toContain("2026-10-08T12:35:03.789Z");
     expect(selectionInsert?.values).toContain('{"tone":"warm"}');
+    expect(selectionInsert?.values).toContain("Bake sale");
     expect(selectionInsert?.values).toContain(
       '[{"height":630,"key":"poster","revision":"sha-1","width":1200}]',
     );
@@ -265,6 +267,7 @@ describe("Signage's production store over the Module Database ABI v1", () => {
             group_id: GROUP,
             id: SELECTION,
             item_id: IMAGE,
+            item_label: "Bake sale",
             item_revision: "1",
             pictures: '[{"key":"poster","width":1200,"height":630,"revision":"sha-1"}]',
             presentation: '{"tone":"warm"}',
@@ -303,6 +306,7 @@ describe("Signage's production store over the Module Database ABI v1", () => {
 
     const found = await store.findSelection(SELECTION);
     expect(found).toMatchObject({
+      itemLabel: "Bake sale",
       pictures: [{ height: 630, key: "poster", revision: "sha-1", width: 1200 }],
       presentation: { tone: "warm" },
       resolvedAt: INSTANT,
