@@ -316,7 +316,7 @@ describe("Signage dashboard", () => {
     expect(buttonNamed("Active")?.disabled).toBe(true);
   });
 
-  it("calls another module's content by the name that module gives", async () => {
+  it("calls another module and its slides by the names that module gives", async () => {
     const provider = {
       consecutiveFailures: 0,
       contractVersion: "1.1.0",
@@ -333,7 +333,14 @@ describe("Signage dashboard", () => {
     const answers: Readonly<Record<string, unknown>> = {
       "channel-groups": { groups: [GROUP] },
       images: { images: [] },
-      "playback/group-1": PLAYBACK_DETAIL,
+      "playback/group-1": {
+        ...PLAYBACK_DETAIL,
+        current: { ...PLAYBACK_DETAIL.current, itemLabel: "Bake sale" },
+        history: [
+          { ...PLAYBACK_DETAIL.history[0], itemLabel: "Youth camp" },
+          { ...PLAYBACK_DETAIL.history[0], id: "sel-unnamed", itemLabel: null },
+        ],
+      },
       providers: { providers: [provider] },
       settings: FAKE_SETTINGS,
       timelines: { timelines: [TIMELINE] },
@@ -350,8 +357,15 @@ describe("Signage dashboard", () => {
     await render(dashboard(host.context));
 
     expect(container.querySelector("[data-testid='signage-current']")?.textContent).toContain(
-      "SourceAnnouncements",
+      "SourceAnnouncementsItemBake sale",
     );
+    expect(container.querySelector(".signage-playback__item h3")?.textContent).toBe("Bake sale");
+    // One that was given no name is still told apart by its id.
+    expect(
+      [...container.querySelectorAll(".signage-playback__history .signage-row__name")].map(
+        (row) => row.textContent,
+      ),
+    ).toEqual(["Youth camp", "giving"]);
     expect(container.querySelector(".signage-playback__history-meta")?.textContent).toMatch(
       /^Announcements · /u,
     );

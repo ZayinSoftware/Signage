@@ -168,6 +168,8 @@ export interface PlaybackDetailView {
   readonly current: {
     readonly id: string;
     readonly itemId: string;
+    /** What its module calls it, when that module says. */
+    readonly itemLabel: string | null;
     readonly itemRevision: string;
     readonly providerId: string;
     readonly rendererContributionId: string | null;
@@ -181,6 +183,7 @@ export interface PlaybackDetailView {
   readonly history: readonly {
     readonly id: string;
     readonly itemId: string;
+    readonly itemLabel: string | null;
     readonly providerId: string;
     readonly sequence: number;
     readonly startedAtMs: number | null;
