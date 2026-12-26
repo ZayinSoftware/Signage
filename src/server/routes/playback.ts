@@ -105,6 +105,7 @@ export function registerPlaybackRoutes(
           throw new SignageError("SIGNAGE_CONFLICT", { reason: "no-fallback-channel" });
         }
         await store.deleteChannelGroup(groupId, fallbackChannel.id);
+        await playback().forgetGroup(groupId);
         return new Response(null, { status: 204 });
       });
     },

@@ -144,6 +144,9 @@ export function createSignageModuleRuntime(
           // is the only thing that knows what is on screen.
           void playback?.invalidate(notice).catch(() => undefined);
         },
+        onRegister: (providerId) => {
+          void playback?.invalidate({ providerId }).catch(() => undefined);
+        },
         timeoutMs: settings.providerTimeoutMs,
       });
 
@@ -232,6 +235,11 @@ export function createSignageModuleRuntime(
 
       playback = createPlaybackService({
         now: () => now().getTime(),
+        onGroupForgotten: (groupId) => {
+          if (snapshots.delete(groupId)) {
+            publish(context);
+          }
+        },
         onSnapshot: (snapshot) => {
           snapshots.set(snapshot.groupId, snapshot);
           publish(context);

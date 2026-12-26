@@ -62,6 +62,9 @@ export interface SignageProviderRegistryOptions {
   readonly timeoutMs: number;
   readonly now?: () => Date;
   readonly onInvalidate?: SignageInvalidationListener;
+  /** A provider can be asked from now on. Modules start one after another, so a provider often
+   * registers after playback has already looked for it. */
+  readonly onRegister?: (providerId: string) => void;
 }
 
 interface RegisteredProvider {
@@ -198,6 +201,7 @@ export function createProviderRegistry(
         registration,
       };
       providers.set(registration.providerId, entry);
+      options.onRegister?.(registration.providerId);
 
       return Object.freeze({
         invalidate(change?: SignageProviderInvalidation): void {
