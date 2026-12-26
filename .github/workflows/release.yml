@@ -158,8 +158,7 @@ jobs:
 
       # One release at a time (ADR 0016 decision 7): `plan` verifies every other version's published
       # release, and every `unavailable` record on main, with Ekklesia's code from the released Core
-      # ci/platform.env pins and its pinned verifier. Until that is a Core released on GitHub, this
-      # fails and nothing runs.
+      # ci/platform.env pins and its pinned verifier. If that Core cannot be fetched, nothing runs.
       - name: Set up Node.js
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
         with:
@@ -503,8 +502,7 @@ jobs:
           path: build/release-prepared/
 
       # Ekklesia's release authorization code and its verifier's pin, from the released Core
-      # ci/platform.env names. Until that is a Core released on GitHub, this step fails and nothing
-      # is signed.
+      # ci/platform.env names. If that Core cannot be fetched, nothing is signed.
       - name: Fetch Ekklesia's release authorization code
         run: bash ci/fetch-platform.sh
 
