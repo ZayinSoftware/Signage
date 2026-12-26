@@ -222,6 +222,11 @@ Signage decides what to do: it re-resolves the affected selection through `refre
 A mounted React renderer receives new input **in place**, with the slot's authoritative deadline
 unchanged.
 
+When a playing timeline has nothing at all to show, there is no selection to refresh. Signage then asks
+again by itself every few seconds, and at once when a provider in that timeline registers or calls
+`invalidate`. So register before or after Signage starts playing, and call `invalidate` when your first
+content appears; you need no retry of your own.
+
 This is a **notification, not a command**. You cannot skip a slot, extend a deadline, reorder a
 timeline, or make something appear. That is deliberate: one provider must not be able to take over a
 channel group.
