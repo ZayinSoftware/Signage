@@ -90,7 +90,7 @@ function ProviderHealthList({
                   <li className="signage-provider" key={provider.providerId}>
                     <div className="signage-provider__identity">
                       <span className="signage-provider__id">
-                        {providerLabel(provider.providerId)}
+                        {providerLabel(provider.providerId, value.providers)}
                       </span>
                       <span className="signage-provider__version">{`Version ${provider.providerVersion} · contract ${provider.contractVersion}`}</span>
                     </div>

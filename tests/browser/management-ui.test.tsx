@@ -316,6 +316,48 @@ describe("Signage dashboard", () => {
     expect(buttonNamed("Active")?.disabled).toBe(true);
   });
 
+  it("calls another module's content by the name that module gives", async () => {
+    const provider = {
+      consecutiveFailures: 0,
+      contractVersion: "1.1.0",
+      defaultDurationMs: 8000,
+      displayName: "Announcements",
+      lastFailureAt: null,
+      lastFailureCode: null,
+      lastSuccessAt: null,
+      providerId: "fixture.announcements",
+      providerVersion: "1.0.0",
+      registeredAt: "2026-08-30T14:00:00.000Z",
+      renderer: { contributionId: "fixture.announcements.slide", contributionVersion: "1.0.0" },
+    };
+    const answers: Readonly<Record<string, unknown>> = {
+      "channel-groups": { groups: [GROUP] },
+      images: { images: [] },
+      "playback/group-1": PLAYBACK_DETAIL,
+      providers: { providers: [provider] },
+      settings: FAKE_SETTINGS,
+      timelines: { timelines: [TIMELINE] },
+    };
+    const host = createFakeHost({
+      permissions: ["signage.view"],
+      routes: Object.entries(answers).map(([path, body]) => ({
+        method: "GET",
+        path,
+        respond: () => jsonResponse(body),
+      })),
+    });
+
+    await render(dashboard(host.context));
+
+    expect(container.querySelector("[data-testid='signage-current']")?.textContent).toContain(
+      "SourceAnnouncements",
+    );
+    expect(container.querySelector(".signage-playback__history-meta")?.textContent).toMatch(
+      /^Announcements · /u,
+    );
+    expect(container.textContent).not.toContain("fixture.announcements");
+  });
+
   it("keeps a failed activation visible instead of pretending it succeeded", async () => {
     const inactiveGroup = {
       ...GROUP,

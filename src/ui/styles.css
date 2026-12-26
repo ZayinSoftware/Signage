@@ -591,6 +591,11 @@
   min-width: 0;
 }
 
+.signage-picker__item-note {
+  display: block;
+  font-weight: var(--ekklesia-typography-weight-regular);
+}
+
 /* One slide in the loop: its place, a picture, what it is, and what can be done with it. */
 /* One slide in the loop: its place, a picture, what it is, how long it shows, and its controls. */
 .signage-slot {

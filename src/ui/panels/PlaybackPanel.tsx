@@ -7,6 +7,7 @@ import type {
   ChannelGroupView,
   ImageRecord,
   PlaybackDetailView,
+  ProviderHealth,
   SettingsResponse,
   TimelineSummary,
 } from "../types.js";
@@ -115,6 +116,12 @@ export function PlaybackPanel({
       (providerId === NATIVE_PROVIDER_ID ? imageById.get(itemId)?.displayName : undefined) ?? itemId
     );
   }
+  const providers = useResource(
+    () => api.get<{ providers: readonly ProviderHealth[] }>("providers"),
+    [],
+    "providers",
+  );
+  const providerList = providers.state.status === "ready" ? providers.state.value.providers : [];
   const timelinesLink = context.navigation?.link("timelines");
   const groupList = groups.state.status === "ready" ? groups.state.value.groups : [];
 
@@ -217,7 +224,7 @@ export function PlaybackPanel({
                         </div>
                         <dl className="signage-playback__current" data-testid="signage-current">
                           <dt>Source</dt>
-                          <dd>{providerLabel(value.current.providerId)}</dd>
+                          <dd>{providerLabel(value.current.providerId, providerList)}</dd>
                           <dt>Item</dt>
                           <dd>{itemLabel(value.current.providerId, value.current.itemId)}</dd>
                           <dt>Shown for</dt>
@@ -354,7 +361,7 @@ export function PlaybackPanel({
                                 {itemLabel(entry.providerId, entry.itemId)}
                               </span>
                               <span className="signage-playback__history-meta">
-                                {`${providerLabel(entry.providerId)} · ${formatInstant(entry.startedAtMs, settings.timezone)}`}
+                                {`${providerLabel(entry.providerId, providerList)} · ${formatInstant(entry.startedAtMs, settings.timezone)}`}
                               </span>
                             </li>
                           ))}

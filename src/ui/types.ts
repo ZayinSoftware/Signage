@@ -101,6 +101,8 @@ export interface TimelineDetail {
 
 export interface ProviderHealth {
   readonly providerId: string;
+  /** What people see it called, when its module says. */
+  readonly displayName: string | null;
   readonly providerVersion: string;
   readonly contractVersion: string;
   readonly renderer: { readonly contributionId: string; readonly contributionVersion: string };
