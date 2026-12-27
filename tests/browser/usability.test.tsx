@@ -77,6 +77,7 @@ function playbackSnapshot(overrides: Record<string, unknown> = {}) {
     currentSelectionId: "sel-1",
     currentSlotId: "slot-1",
     deadlineAtMs: 1_700_000_007_000,
+    emptyBecause: null,
     groupId: "group-1",
     pendingTimelineId: null,
     remainingMs: 5000,
@@ -249,6 +250,36 @@ describe("Playback speaks in the operator's words", () => {
     );
     // A real link into the Timelines page, built by the host: Signage draws no address of its own.
     expect(link?.getAttribute("href")).toBe("/signage/timelines");
+  });
+
+  it.each([
+    ["nothing-now", "Screens are black until it does."],
+    ["content-failed", "This timeline's content can't be loaded right now."],
+  ])("says what the screens show when a timeline has nothing up: %s", async (reason, words) => {
+    const snapshot = playbackSnapshot({
+      currentSelectionId: null,
+      emptyBecause: reason,
+      transport: "idle",
+    });
+    const host = createFakeHost({
+      navigation: createFakeNavigation(),
+      permissions: ["signage.view"],
+      routes: baseRoutes([
+        {
+          method: "GET",
+          path: "channel-groups",
+          respond: () => jsonResponse({ groups: [{ ...group(), playback: snapshot }] }),
+        },
+        {
+          method: "GET",
+          path: "playback/group-1",
+          respond: () => jsonResponse({ current: null, history: [], snapshot }),
+        },
+      ]),
+    });
+    await mount(host);
+
+    expect(container.textContent).toContain(words);
   });
 });
 

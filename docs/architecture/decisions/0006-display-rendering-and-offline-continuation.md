@@ -1,6 +1,6 @@
 # 0006: Two permanent layers, real readiness, and an offline continuation that never becomes authority
 
-- Status: Accepted
+- Status: Accepted (superseded in part by [0019](0019-a-screen-with-nothing-to-show-is-black.md))
 - Date: 2026-08-27
 - Related: [0005](0005-authoritative-playback.md), Ekklesia
   [ADR 0043](https://github.com/ZayinSoftware/Ekklesia) (display offline code)

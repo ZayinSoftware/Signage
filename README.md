@@ -39,8 +39,9 @@ Signage is feature-complete for its declared scope, and has run in production si
 - A management-UI artifact and a full-viewport display artifact, both built through the canonical
   Ekklesia module UI pipeline and mounted through the platform's browser ABI.
 - Two permanent scene layers with a crossfade that never fades the outgoing slide, provider
-  renderers mounted as browser contributions, the built-in "Content unavailable" slate, deliberate
-  blackout, and offline continuation from this display's own persisted state.
+  renderers mounted as browser contributions, a black screen when there is nothing to show, the
+  built-in "Content unavailable" slate when content fails, deliberate blackout, and offline
+  continuation from this display's own persisted state.
 
 No cutover from the legacy Announcements container has happened or is planned by this repository.
 Video, audio, MQTT, Home Assistant, Companion, and a notification outbox are out of scope; so is

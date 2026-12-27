@@ -204,7 +204,9 @@ Signage asks "what is next in this scope?" and shows what you hand back.
 
 Collapsing these is the single most damaging mistake a provider can make. An empty question pool that
 throws becomes an error on a lobby wall; a genuine outage that returns `null` silently rewrites the
-running order and nobody finds out.
+running order and nobody finds out. It also decides what an otherwise empty wall shows: when every slot
+says `null` the screens go black, and when a slot fails they keep the last good slide, or show "Content
+unavailable" (ADR 0019).
 
 Every call is bounded by a deadline (an installation setting, 2 seconds by default). A call that
 never settles is a temporary failure — Signage does not wait, and does not cancel your work.

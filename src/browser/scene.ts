@@ -76,7 +76,8 @@ export interface SceneStage {
   show(request: SceneRequest): Promise<SceneOutcome>;
   /** Covers the output with pure black. The caller's timeline keeps running underneath. */
   setBlackout(on: boolean): void;
-  /** The built-in broadcast slate. Shown only when there is nothing renderable *and* no good frame. */
+  /** The built-in broadcast slate. Shown only when something should be up, can't be, and there is no
+   * good frame. A wall with nothing to show is black. */
   setSlate(on: boolean): void;
   /** What is on screen now, or `undefined` if nothing ever was. */
   currentKey(): string | undefined;

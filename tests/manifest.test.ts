@@ -247,7 +247,7 @@ describe("Signage's manifest version 10 classification (platform ADRs 0076, 0078
     );
   });
 
-  it("changes nothing the released 0.2.0 manifest declared except its version, range, classification, entry labels, and the Providers page", async () => {
+  it("changes nothing the released 0.2.0 manifest declared except its version, range, sentence, classification, entry labels, and the Providers page", async () => {
     const released = JSON.parse(
       await readFile(new URL("./fixtures/signage-0.2.0.module.json", import.meta.url), "utf8"),
     ) as Record<string, unknown>;
@@ -257,10 +257,12 @@ describe("Signage's manifest version 10 classification (platform ADRs 0076, 0078
     expect(released.manifestVersion).toBe(9);
     const unclassify = (value: Record<string, unknown>) => {
       // Signage's own version is whatever release this is: never part of what the release declares.
+      // Its sentence is only what the Dashboard's list of modules shows.
       const {
         manifestVersion: _manifest,
         version: _release,
         compatibility: _range,
+        description: _sentence,
         ...rest
       } = value;
       const permissions = (rest.permissions as Record<string, unknown>[]).map(
@@ -454,7 +456,7 @@ describe("Released Signage 0.1.5 (manifest v8)", () => {
     expect(moduleManifestNavigation(released)).toEqual({ icon: undefined, pages: [] });
   });
 
-  it("changes nothing a v8 document declared except its versions, range, and navigation", async () => {
+  it("changes nothing a v8 document declared except its versions, range, sentence, and navigation", async () => {
     const released = JSON.parse(
       await readFile(new URL("./fixtures/signage-0.1.5.module.json", import.meta.url), "utf8"),
     ) as Record<string, unknown>;
@@ -462,11 +464,19 @@ describe("Released Signage 0.1.5 (manifest v8)", () => {
       await readFile(new URL("../ekklesia.module.json", import.meta.url), "utf8"),
     ) as Record<string, unknown>;
     // The module's own release version (0.1.5 -> 0.2.0) is not part of what a manifest schema changed.
-    const { manifestVersion: _v8, version: _s8, compatibility: _c8, ...before } = released;
+    // Nor is the sentence that the Dashboard's list of modules shows.
+    const {
+      manifestVersion: _v8,
+      version: _s8,
+      compatibility: _c8,
+      description: _d8,
+      ...before
+    } = released;
     const {
       manifestVersion: _v10,
       version: _s10,
       compatibility: _c10,
+      description: _d10,
       navigation: _navigation,
       ...rest
     } = current;
