@@ -6,7 +6,7 @@ import {
   resolveOffline,
   serverNowFrom,
   snapshotFrom,
-  withLatestSelections,
+  withLatestAnswers,
 } from "../browser/offline.js";
 import { createSceneStage, type SceneStage } from "../browser/scene.js";
 import {
@@ -454,11 +454,14 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
         showSlateIfEmpty();
       }
       // What an outage or a restart resumes from must be this assignment too, never the old one, and
-      // must know what was taken down meanwhile.
-      if (snapshot !== undefined) {
-        await (assignmentOf(snapshot.channel) === assignment
-          ? keep(withLatestSelections(snapshot, state.selections))
-          : persist(state));
+      // must know what was taken down meanwhile, and that content failed.
+      if (snapshot !== undefined && assignmentOf(snapshot.channel) === assignment) {
+        const { blackout, emptyBecause } = state.playback;
+        await keep(
+          withLatestAnswers(snapshot, { blackout, emptyBecause, selections: state.selections }),
+        );
+      } else if (snapshot !== undefined || state.playback.emptyBecause !== null) {
+        await persist(state);
       }
       scheduleRefresh(state);
       report();
@@ -526,6 +529,7 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
         currentSelectionId: state.playback.currentSelectionId,
         currentSlotId: state.playback.currentSlotId,
         deadlineAtMs: state.playback.deadlineAtMs,
+        emptyBecause: state.playback.emptyBecause,
         pendingTimelineId: state.playback.pendingTimelineId,
         remainingMs: state.playback.remainingMs,
         revision: state.playback.revision,
@@ -573,20 +577,20 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
     const resolution = evaluation.resolution;
 
     if (resolution.kind === "empty") {
-      // The timeline is over, or none is playing: the same black wall as with a network.
+      // The timeline is over, or the server's last word was that there is nothing to show: the same
+      // black wall as with a network.
       await takeFrameDown();
     } else if (resolution.kind === "hold" && resolution.reason !== "slot-not-over") {
       await takeEndedFrameDown(snapshot.selections, atMs);
       if (
+        snapshot.playback.emptyBecause === "content-failed" ||
         snapshot.selections.some(
           (selection) => unusable.has(selection.id) && !isOver(selection, atMs),
         )
       ) {
         showSlateIfEmpty();
       }
-    } else if (resolution.kind === "static" || resolution.kind === "selection") {
-      await renderOfflineSelection(resolution.selection, atMs);
-    } else if (resolution.kind === "paused" && resolution.selection) {
+    } else if (resolution.kind !== "hold") {
       await renderOfflineSelection(resolution.selection, atMs);
     }
     // `hold` is deliberate: keep the last good frame and say nothing.

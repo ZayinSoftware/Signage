@@ -467,6 +467,115 @@ describe("something that is taken down or changed", () => {
       await controller.stop();
     });
 
+    /** Without a network: at once, a slide later, and after a restart. */
+    async function expectOffline(
+      before: ReturnType<typeof display>,
+      wall: { readonly headline: boolean; readonly slate: boolean },
+    ): Promise<ReturnType<typeof display>> {
+      const expectWall = (controller: typeof before) => {
+        const { offline, renderedSelectionId, slate } = controller.diagnostics();
+        expect({ headline: renderedSelectionId !== undefined, offline, slate }).toEqual({
+          ...wall,
+          offline: true,
+        });
+      };
+      reachable = false;
+      for (const laterMs of [1000, SLIDE_MS]) {
+        clock += laterMs;
+        await look();
+        expectWall(before);
+      }
+      await before.stop();
+      // A restarted screen is a new page.
+      root = document.createElement("div");
+      const after = display();
+      await after.start();
+      await settle();
+      expectWall(after);
+      return after;
+    }
+
+    /** Its timeline still plays and nobody took "welcome" down: its module just has nothing now. */
+    async function goBlack(): Promise<ReturnType<typeof display>> {
+      await play();
+      const controller = display();
+      await controller.start();
+      await settle();
+      expect(controller.diagnostics().renderedSelectionId).toBeDefined();
+      announcements.setItems([]);
+      await nextSlide();
+      await look();
+      expect(controller.diagnostics().renderedSelectionId).toBeUndefined();
+      return controller;
+    }
+
+    it("stays black without a network and after a restart, until the server says otherwise", async () => {
+      const after = await expectOffline(await goBlack(), { headline: false, slate: false });
+
+      // Back, and there is still nothing. Then there is something.
+      reachable = true;
+      await look();
+      expect(after.diagnostics().offline).toBe(false);
+      expect(after.diagnostics().renderedSelectionId).toBeUndefined();
+      announcements.setItems([WELCOME]);
+      endSlide?.();
+      await settle();
+      await look();
+      expect(after.diagnostics().renderedSelectionId).toBeDefined();
+      await after.stop();
+    });
+
+    it("stays black without a network while a new timeline was still being asked", async () => {
+      const controller = await goBlack();
+      const between = await stateNow();
+      await controller.apply({
+        ...between,
+        playback: { ...between.playback, emptyBecause: null },
+      });
+
+      const after = await expectOffline(controller, { headline: false, slate: false });
+      await after.stop();
+    });
+
+    it("keeps saying that content failed without a network, instead of what was gone before", async () => {
+      const controller = await goBlack();
+      announcements.failNext(2);
+      endSlide?.();
+      await settle();
+      await look();
+      expect(root.dataset.slate).toBe("true");
+
+      const after = await expectOffline(controller, { headline: false, slate: true });
+      await after.stop();
+    });
+
+    it("remembers that content failed when that is all it ever heard", async () => {
+      announcements.failNext(2);
+      await play();
+      const controller = display();
+      await controller.start();
+      await settle();
+      expect(root.dataset.slate).toBe("true");
+
+      const after = await expectOffline(controller, { headline: false, slate: true });
+      await after.stop();
+    });
+
+    it("keeps a good slide without a network when its module failed, and a blackout over it", async () => {
+      await play();
+      const controller = display();
+      await controller.start();
+      await settle();
+      announcements.failNext(2);
+      await nextSlide();
+      await service.setBlackout(groupId, true);
+      await look();
+
+      const after = await expectOffline(controller, { headline: true, slate: false });
+      expect(root.dataset.blackout).toBe("true");
+      await after.stop();
+    });
+
     it("goes black when its timeline is over, and is black after a restart with no network", async () => {
       await play();
       const { activeTimelineId } = await service.snapshot(groupId);

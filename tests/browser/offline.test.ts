@@ -262,6 +262,74 @@ describe("offline continuation", () => {
     expect(evaluation.resolution).toEqual({ kind: "empty" });
   });
 
+  /** Nothing was current when the server last spoke, on a timeline that still plays, with every
+   * earlier answer still at hand. */
+  function emptySnapshot(
+    emptyBecause: "nothing-now" | "content-failed" | undefined,
+    overrides: Partial<OfflineSnapshot> & { readonly transport?: string } = {},
+  ): OfflineSnapshot {
+    const { transport = "idle", ...rest } = overrides;
+    return snapshot({
+      ...rest,
+      playback: {
+        blackout: false,
+        currentSelectionId: null,
+        currentSlotId: null,
+        deadlineAtMs: null,
+        ...(emptyBecause === undefined ? {} : { emptyBecause }),
+        pendingTimelineId: null,
+        remainingMs: null,
+        revision: 3,
+        startedAtMs: null,
+        transport,
+      },
+    });
+  }
+
+  it("replays nothing once the server has said there is nothing to show", () => {
+    for (const transport of ["idle", "paused"]) {
+      for (const atMs of [0, 5000, 7 * 24 * 60 * 60 * 1000]) {
+        expect(
+          resolveOffline({ atMs, snapshot: emptySnapshot("nothing-now", { transport }) }),
+        ).toEqual({ nextBoundaryMs: null, resolution: { kind: "empty" } });
+      }
+    }
+
+    // A held image is not something that is due: an operator put it up, and it stays.
+    const held = emptySnapshot("nothing-now", { staticHold: selection({ id: "sel-held" }) });
+    expect(resolveOffline({ atMs: 0, snapshot: held }).resolution.kind).toBe("static");
+  });
+
+  it("holds when content failed with nothing up, until its timeline is over", () => {
+    const failed = emptySnapshot("content-failed", {
+      timeline: {
+        eligibleFromMs: null,
+        eligibleUntilMs: 60_000,
+        id: "timeline-1",
+        revision: 2,
+        slots: [slot("slot-a", 0), slot("slot-b", 1)],
+      },
+    });
+
+    const { nextBoundaryMs, resolution } = resolveOffline({ atMs: 5000, snapshot: failed });
+    expect(resolution).toEqual({ kind: "hold", reason: "no-cached-selection" });
+    expect(nextBoundaryMs).toBeLessThanOrEqual(60_000);
+    expect(resolveOffline({ atMs: 60_000, snapshot: failed }).resolution.kind).toBe("empty");
+
+    const paused = emptySnapshot("content-failed", { transport: "paused" });
+    expect(resolveOffline({ atMs: 5000, snapshot: paused }).resolution.kind).toBe("hold");
+  });
+
+  it("goes on from a snapshot of an earlier release, which has no reason, as before", () => {
+    const older = emptySnapshot(undefined);
+    expect("emptyBecause" in older.playback).toBe(false);
+
+    expect(resolveOffline({ atMs: 0, snapshot: older }).resolution).toMatchObject({
+      kind: "selection",
+      selection: { id: "sel-a" },
+    });
+  });
+
   it("persists no delivery URL, because a stored one is a credential that stops working", () => {
     const persisted = snapshotFrom({
       channel: { groupId: "group-1", id: "chan-1", key: "default" },

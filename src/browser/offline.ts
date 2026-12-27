@@ -1,3 +1,4 @@
+import type { PlaybackEmptyReason } from "../shared/display-protocol.js";
 import {
   advanceCursor,
   eligibleSlots,
@@ -58,6 +59,9 @@ export interface OfflineSnapshot {
     readonly startedAtMs: number | null;
     readonly deadlineAtMs: number | null;
     readonly pendingTimelineId: string | null;
+    /** The server's last word on why nothing is current (ADR 0019). Absent from a snapshot that an
+     * earlier release wrote, which is read as it always was. */
+    readonly emptyBecause?: PlaybackEmptyReason | null;
   };
   readonly selections: readonly SceneSelection[];
   readonly staticHold: SceneSelection | null;
@@ -76,12 +80,13 @@ export type OfflineResolution =
     }
   /** The held static image. */
   | { readonly kind: "static"; readonly selection: SceneSelection }
-  /** Frozen: whatever is on screen stays, with its remainder preserved. */
-  | { readonly kind: "paused"; readonly selection: SceneSelection | undefined }
+  /** Frozen: this selection stays, with its remainder preserved. */
+  | { readonly kind: "paused"; readonly selection: SceneSelection }
   /** Keep the last good frame. Something is genuinely unknown — a queued activation whose timeline
    * this display never received, or a slot with no cached answer. Holding is the honest response. */
   | { readonly kind: "hold"; readonly reason: string }
-  /** The cached timeline really has nothing eligible. Black is correct. */
+  /** The cached timeline really has nothing eligible, or the server said there is nothing to show.
+   * Black is correct. */
   | { readonly kind: "empty" };
 
 /** The server's clock, reconstructed from the anchor. Correct however far off the device's is. */
@@ -257,12 +262,24 @@ export function resolveOffline(input: {
     }
   }
 
+  const { emptyBecause = null } = snapshot.playback;
+  if (emptyBecause === "nothing-now") {
+    // The server asked everybody and there was nothing. What played before that is no longer an
+    // answer, and only the server can say that something is due again.
+    return { nextBoundaryMs: null, resolution: { kind: "empty" } };
+  }
+
   if (snapshot.playback.transport === "paused") {
     const current = snapshot.selections.find(
       (selection) => selection.id === snapshot.playback.currentSelectionId,
     );
     // Frozen means frozen: the remainder is preserved and nothing advances.
-    return { nextBoundaryMs: null, resolution: { kind: "paused", selection: current } };
+    return {
+      nextBoundaryMs: null,
+      resolution: current
+        ? { kind: "paused", selection: current }
+        : { kind: "hold", reason: "paused-with-nothing-current" },
+    };
   }
 
   if (snapshot.playback.pendingTimelineId !== null) {
@@ -298,6 +315,10 @@ export function resolveOffline(input: {
     slotId: snapshot.playback.currentSlotId,
     startedAtMs: snapshot.playback.startedAtMs,
   };
+
+  // A module failed when nothing was up. There is no good frame to go on from then, and what played
+  // earlier may be exactly what its module had stopped offering.
+  const mayReplay = emptyBecause === null || snapshot.playback.currentSelectionId !== null;
 
   // Bounded by the number of slots: a slot with no cached answer is skipped exactly as the server
   // skips a provider with nothing available, and one pass proves there is nothing to show.
@@ -339,13 +360,15 @@ export function resolveOffline(input: {
       };
     }
 
-    const cached = cachedForSlot(
-      snapshot,
-      advance.slotId,
-      playsSinceAnchor(timing, anchor, advance.slotId, advance.startedAtMs),
-      atMs,
-      unusable,
-    );
+    const cached = mayReplay
+      ? cachedForSlot(
+          snapshot,
+          advance.slotId,
+          playsSinceAnchor(timing, anchor, advance.slotId, advance.startedAtMs),
+          atMs,
+          unusable,
+        )
+      : undefined;
     if (cached) {
       const nextCursor = {
         deadlineAtMs: advance.deadlineAtMs,
@@ -404,12 +427,25 @@ export function snapshotFrom(input: {
 }
 
 /** The same snapshot with the server's latest answers in it, for a state that has nothing to show:
- * where the timeline was is still what a display continues from, but not with what was taken down. */
-export function withLatestSelections(
+ * where the timeline was is still what a display continues from, but not with what was taken down.
+ * While a new timeline is still being asked there is no reason yet, and the last one stands. */
+export function withLatestAnswers(
   snapshot: OfflineSnapshot,
-  selections: readonly SceneSelection[],
+  latest: {
+    readonly blackout: boolean;
+    readonly emptyBecause: PlaybackEmptyReason | null;
+    readonly selections: readonly SceneSelection[];
+  },
 ): OfflineSnapshot {
-  return { ...snapshot, selections: selections.map(withoutDeliveryUrls) };
+  return {
+    ...snapshot,
+    playback: {
+      ...snapshot.playback,
+      blackout: latest.blackout,
+      emptyBecause: latest.emptyBecause ?? snapshot.playback.emptyBecause ?? null,
+    },
+    selections: latest.selections.map(withoutDeliveryUrls),
+  };
 }
 
 function withoutDeliveryUrls(selection: SceneSelection): SceneSelection {

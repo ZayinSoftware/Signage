@@ -30,7 +30,7 @@ The maintainer decided on 2026-12-26: black now, and the church's logo later.
 
 When no timeline is playing, or everything in the playing one is over, taken down, or not due yet, the
 screen is black, and whatever was up comes down at the end of its slide. The same holds without a
-network once the timeline a screen goes on from is over.
+network, when that was the last thing the server said or once the timeline a screen goes on from is over.
 
 A provider that answers `null` says "nothing right now", which is ordinary (ADR 0002). When every slot
 says so, that is nothing to show.
@@ -49,7 +49,10 @@ A display can't tell the two apart from an empty answer, so the group's playback
 still being asked. The last one keeps the frame, so changing timelines never flashes black. A change of
 reason moves the group's revision, which is what makes screens ask.
 
-The reason is not stored. The first look after a restart finds it again.
+The server does not store the reason: its first look after a restart finds it again. A screen does,
+with everything else it goes on from without a network. A black screen then stays black and a slate stays
+a slate until the server speaks again, because what played before is no longer an answer. Only a good
+slide that stayed through a failure is gone on from.
 
 ## Consequences
 
@@ -57,9 +60,10 @@ The reason is not stored. The first look after a restart finds it again.
   screens are black, and why.
 - A rotation whose only module has nothing for a moment goes black for that moment, instead of keeping an
   item that the module no longer offers.
-- A screen that restarts or loses its network goes on from what it was last told, black included. Without
-  a network it can still show an item that nobody took down and whose last day has not come, because
-  only its module could say that there is nothing now.
+- A screen that restarts or loses its network goes on from what it was last told, black included. It
+  stays black even if its timeline would have something again meanwhile, because only the server can ask.
+- A screen that loses its network while something is up goes on with the items it has, and can still show
+  one that its module has stopped offering since.
 - The logo needs the platform first: a module's display has no way to read the installation's branding,
   and Signage does not keep a second logo of its own.
 
