@@ -68,16 +68,33 @@ decision gets a new ADR that supersedes the old one; never rewrite a historical 
   `origin/main`.
 - One branch per PR off an up-to-date `origin/main`. Never push to `main`, never merge your own PR,
   and never create or push a release tag — release tags belong to the human maintainer.
+- `main` merges only through its merge queue, and only the maintainer approves. An agent adds a pull
+  request to the queue, through the automation account only, when all of this holds:
+  - the ruleset of `main` requires the merge queue, and that rule is active;
+  - the maintainer approved the latest commit, and every required check passed on that commit;
+  - the maintainer has not asked to hold it: no `hold` label, and no such request in the pull request or
+    the project;
+  - the overlap review below found nothing unresolved;
+  - its base is `main`, and every pull request it depends on has merged;
+  - the independent reviewer has no "Changes requested" review outstanding on that commit, unless the
+    maintainer has answered it. The author's own reply does not count.
+
+  Where the maintainer has set an order, queue in that order. GitHub does the merge: an agent never
+  merges, never bypasses a rule, and never moves a pull request to the front of the queue. The
+  independent reviewer's account stays read-only and queues nothing.
 - Independent tasks may run concurrently; dependencies decide the order, not a limit on open PRs
   (platform ADR 0106). Work each PR in **its own Git worktree and branch**, never one another
   thread is using. Coordinate changes another thread also makes, such as shared files, migrations,
-  and CI workflows. Before a PR merges, fetch `origin/main`, bring it into the branch when it has
-  advanced, resolve and review every overlap, and get every check passing on the resulting commit
-  (platform ADR 0106 rule 5). Signage is developed, versioned, and released on its own, against
-  published Ekklesia contracts only, never an unreleased Ekklesia branch. Stage 2.6's module
-  implementation (Track B) may start, because Ekklesia 0.2.12 is published (platform ADRs 0137 and
-  0140). Use in a real church installation still waits until Ekklesia's Stage 2.5a is complete. Every
-  review, verification, and release requirement here still applies.
+  and CI workflows. Signage is developed, versioned, and released on its own, against published
+  Ekklesia contracts only, never an unreleased Ekklesia branch. Stage 2.6's module implementation
+  (Track B) may start, because Ekklesia 0.2.12 is published (platform ADRs 0137 and 0140). Use in a
+  real church installation still waits until Ekklesia's Stage 2.5a is complete. Every review,
+  verification, and release requirement here still applies.
+- Before a pull request enters the queue, fetch `main` and review its overlaps with everything merged
+  since the branch last took `main`, and with every pull request ahead of it in the queue. Where they
+  overlap, wait for the other to merge, bring `main` into the branch, and resolve and review them.
+  Otherwise leave the branch as it is: the queue tests it on the current `main`, and a push would cancel
+  the maintainer's approval.
 - Never start the **Release Signage** workflow (other than as a dry run you were asked for). A release
   is made only by that workflow, started by a maintainer listed in `.github/release-maintainers.txt`
   (`docs/releasing.md`, ADR 0009): there is no version-bump pull request. Do not edit the version in
