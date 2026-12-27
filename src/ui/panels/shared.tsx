@@ -13,6 +13,7 @@ import {
 import { type ReactElement, type ReactNode, useEffect, useRef, useState } from "react";
 import type { SignageApiFailure } from "../api.js";
 import type { Loadable } from "../hooks.js";
+import type { ProviderHealth } from "../types.js";
 
 /**
  * The one place a panel's loading, failure, and ready states are turned into elements.
@@ -152,9 +153,14 @@ export function SelectField<Value extends string>({
 }
 
 /** The friendly name of a content provider. Signage's own images are not "signage.native-images" to
- * the people who use them; another module's provider keeps the name that module registered. */
-export function providerLabel(providerId: string): string {
-  return providerId === NATIVE_PROVIDER_ID ? "Signage images" : providerId;
+ * the people who use them; another module's provider has the name it gives. One that gives none, or is
+ * not running now, is known only by its id. */
+export function providerLabel(providerId: string, providers: readonly ProviderHealth[]): string {
+  if (providerId === NATIVE_PROVIDER_ID) {
+    return "Signage images";
+  }
+  const provider = providers.find((candidate) => candidate.providerId === providerId);
+  return provider?.displayName ?? providerId;
 }
 
 export const NATIVE_PROVIDER_ID = "signage.native-images";
