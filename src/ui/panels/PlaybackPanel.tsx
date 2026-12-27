@@ -8,6 +8,7 @@ import type {
   ImageRecord,
   PlaybackDetailView,
   PlaybackSnapshotView,
+  ProviderHealth,
   SettingsResponse,
   TimelineSummary,
 } from "../types.js";
@@ -109,13 +110,22 @@ export function PlaybackPanel({
       ? images.state.value.images.map((image) => [image.id, image])
       : [],
   );
-  // A native image is known by its name; anything else is another module's item, known only by the
-  // identifier that module gave it.
-  function itemLabel(providerId: string, itemId: string): string {
-    return (
-      (providerId === NATIVE_PROVIDER_ID ? imageById.get(itemId)?.displayName : undefined) ?? itemId
-    );
+  // A native image is known by the name it has now, and another module's item by the one it had when it
+  // was shown. Only an item with no name at all is known by its identifier.
+  function itemLabel(item: {
+    readonly itemId: string;
+    readonly itemLabel: string | null;
+    readonly providerId: string;
+  }): string {
+    const image = item.providerId === NATIVE_PROVIDER_ID ? imageById.get(item.itemId) : undefined;
+    return image?.displayName ?? item.itemLabel ?? item.itemId;
   }
+  const providers = useResource(
+    () => api.get<{ providers: readonly ProviderHealth[] }>("providers"),
+    [],
+    "providers",
+  );
+  const providerList = providers.state.status === "ready" ? providers.state.value.providers : [];
   const timelinesLink = context.navigation?.link("timelines");
   const groupList = groups.state.status === "ready" ? groups.state.value.groups : [];
 
@@ -210,13 +220,13 @@ export function PlaybackPanel({
                                 : undefined
                             }
                           />
-                          <h3>{itemLabel(value.current.providerId, value.current.itemId)}</h3>
+                          <h3>{itemLabel(value.current)}</h3>
                         </div>
                         <dl className="signage-playback__current" data-testid="signage-current">
                           <dt>Source</dt>
-                          <dd>{providerLabel(value.current.providerId)}</dd>
+                          <dd>{providerLabel(value.current.providerId, providerList)}</dd>
                           <dt>Item</dt>
-                          <dd>{itemLabel(value.current.providerId, value.current.itemId)}</dd>
+                          <dd>{itemLabel(value.current)}</dd>
                           <dt>Shown for</dt>
                           <dd>{formatDuration(value.current.durationMs)}</dd>
                           <dt>Time left</dt>
@@ -347,11 +357,9 @@ export function PlaybackPanel({
                         <ul className="ek-list">
                           {value.history.slice(0, 5).map((entry) => (
                             <li className="ek-list__item signage-row" key={entry.id}>
-                              <span className="signage-row__name">
-                                {itemLabel(entry.providerId, entry.itemId)}
-                              </span>
+                              <span className="signage-row__name">{itemLabel(entry)}</span>
                               <span className="signage-playback__history-meta">
-                                {`${providerLabel(entry.providerId)} · ${formatInstant(entry.startedAtMs, settings.timezone)}`}
+                                {`${providerLabel(entry.providerId, providerList)} · ${formatInstant(entry.startedAtMs, settings.timezone)}`}
                               </span>
                             </li>
                           ))}
@@ -379,8 +387,7 @@ export function PlaybackPanel({
   );
 }
 
-/** What the playback panel looks like before its first answer: a block for each part of the real
- * thing, at about its height, so the preview below it is not pushed down when the answer arrives. */
+/** Why nothing is up, and what that looks like on the screens (ADR 0019). */
 function nothingOnScreen(snapshot: PlaybackSnapshotView): string {
   if (snapshot.activeTimelineId === null) {
     return "No timeline is playing. Screens are black until one is chosen.";
@@ -390,6 +397,8 @@ function nothingOnScreen(snapshot: PlaybackSnapshotView): string {
     : "The timeline has nothing to show right now. Screens are black until it does.";
 }
 
+/** What the playback panel looks like before its first answer: a block for each part of the real
+ * thing, at about its height, so the preview below it is not pushed down when the answer arrives. */
 function PlaybackPlaceholder(): ReactElement {
   return (
     <SkeletonGroup className="signage-placeholder" label="Loading playback…">

@@ -82,8 +82,8 @@ function secondsText(milliseconds: number): string {
  * The timeline screens.
  *
  * A timeline is an ordered loop of slides. An operator arranges it here: pictures in a fixed order,
- * and — optionally — a rotation, one slot that shows a different picture from the whole library each
- * time its turn comes round. Everything about *how* that is stored (provider sources, repeated
+ * and — optionally — a rotation, one slot that shows something different each time its turn comes round:
+ * a picture from the whole library, or the next item of another module's. Everything about *how* that is stored (provider sources, repeated
  * source slots) stays behind two plain actions: Add images and Add rotation.
  */
 export function TimelinesPanel({
@@ -537,9 +537,10 @@ function TimelineEditor({
                 </div>
                 <p className="signage-muted">
                   <strong>Add images</strong> puts the pictures you pick in the loop, in order.{" "}
-                  <strong>Add rotation</strong> adds one slot that shows a different picture from
-                  your whole library each time its turn comes round, so new images join in by
-                  themselves.
+                  <strong>Add rotation</strong>{" "}
+                  {providers.some((provider) => provider.providerId !== NATIVE_PROVIDER_ID)
+                    ? "adds one slot that shows something different each turn, from your library or another module."
+                    : "adds one slot that shows a different picture from your whole library each time its turn comes round, so new images join in by themselves."}
                 </p>
               </div>
             ) : undefined}
@@ -575,7 +576,7 @@ function TimelineEditor({
                       }
                       index={index}
                       key={slot.id}
-                      label={slotLabel(slot, value, imageById)}
+                      label={slotLabel(slot, value, imageById, providers)}
                       last={index === value.slots.length - 1}
                       onDuration={(durationMs) =>
                         edit.run(() =>
@@ -607,7 +608,7 @@ function TimelineEditor({
                           api.send("DELETE", `timelines/${timelineId}/slots/${slot.id}`),
                         )
                       }
-                      settings={settings}
+                      origin={slotOrigin(slot, value, providers, settings)}
                       slot={slot}
                     />
                   ))}
@@ -716,7 +717,12 @@ function TimelineEditor({
                       >
                         <span className="signage-picker__item-name">
                           {offer.source.label}
-                          <span className="signage-muted">{` · ${providerLabel(offer.providerId)}`}</span>
+                          <span className="signage-muted">{` · ${providerLabel(offer.providerId, providers)}`}</span>
+                          {offer.source.description === undefined ? undefined : (
+                            <span className="signage-picker__item-note signage-muted">
+                              {offer.source.description}
+                            </span>
+                          )}
                         </span>
                         <Button
                           onClick={() => {
@@ -749,6 +755,7 @@ function slotLabel(
   slot: TimelineSlot,
   detail: TimelineDetail,
   imageById: ReadonlyMap<string, ImageRecord>,
+  providers: readonly ProviderHealth[],
 ): string {
   if (slot.kind === "provider-source") {
     return (
@@ -759,7 +766,42 @@ function slotLabel(
     slot.providerId === NATIVE_PROVIDER_ID && slot.itemId !== null
       ? imageById.get(slot.itemId)
       : undefined;
-  return image?.displayName ?? `${providerLabel(slot.providerId ?? "")} · ${slot.itemId}`;
+  return (
+    image?.displayName ?? `${providerLabel(slot.providerId ?? "", providers)} · ${slot.itemId}`
+  );
+}
+
+interface SlotOrigin {
+  /** Where the slide's content comes from, in a few words. */
+  readonly description: string | undefined;
+  /** How long the slide is shown when the slot sets no length of its own. */
+  readonly defaultMilliseconds: number;
+}
+
+/** What a slide is and how long it runs, from whichever module provides it. The length is worked out
+ * the way the server does: the provider's own, or Signage's image length when it is not running. */
+function slotOrigin(
+  slot: TimelineSlot,
+  detail: TimelineDetail,
+  providers: readonly ProviderHealth[],
+  settings: SettingsResponse,
+): SlotOrigin {
+  const rotation = slot.kind === "provider-source";
+  const providerId = rotation
+    ? detail.sources.find((candidate) => candidate.id === slot.sourceId)?.providerId
+    : (slot.providerId ?? undefined);
+  const provider = providers.find((candidate) => candidate.providerId === providerId);
+  const defaultMilliseconds = provider?.defaultDurationMs ?? settings.nativeImageDurationMs;
+  if (providerId === undefined) {
+    return { defaultMilliseconds, description: undefined };
+  }
+  if (providerId !== NATIVE_PROVIDER_ID) {
+    return { defaultMilliseconds, description: `From ${providerLabel(providerId, providers)}` };
+  }
+  return {
+    defaultMilliseconds,
+    description: rotation ? "A different picture from the library each turn" : "Fixed picture",
+  };
 }
 
 /** How many times each picture is already a slide, so the picker can say so. */
@@ -784,7 +826,7 @@ function SlotRow({
   onEnabled,
   onMove,
   onRemove,
-  settings,
+  origin,
   slot,
 }: {
   readonly busy: boolean;
@@ -797,7 +839,7 @@ function SlotRow({
   readonly onEnabled: (enabled: boolean) => void;
   readonly onMove: (to: number) => void;
   readonly onRemove: () => void;
-  readonly settings: SettingsResponse;
+  readonly origin: SlotOrigin;
   readonly slot: TimelineSlot;
 }): ReactElement {
   const rotation = slot.kind === "provider-source";
@@ -811,13 +853,13 @@ function SlotRow({
         <span className="signage-slot__name">{label}</span>
         <span className="signage-slot__meta">
           {rotation ? <Badge tone="info">Rotation</Badge> : undefined}
-          {rotation ? "A different picture from the library each turn" : "Fixed picture"}
+          {origin.description}
         </span>
       </div>
       {canManage ? (
         <SlideLength
           busy={busy}
-          defaultMilliseconds={settings.nativeImageDurationMs}
+          defaultMilliseconds={origin.defaultMilliseconds}
           label={label}
           milliseconds={slot.durationOverrideMs}
           onChange={onDuration}
@@ -825,7 +867,7 @@ function SlotRow({
       ) : (
         <span className="signage-slot__meta">
           {slot.durationOverrideMs === null
-            ? `Shown for ${formatDuration(settings.nativeImageDurationMs)} (the default)`
+            ? `Shown for ${formatDuration(origin.defaultMilliseconds)} (the default)`
             : `Shown for ${formatDuration(slot.durationOverrideMs)}`}
         </span>
       )}

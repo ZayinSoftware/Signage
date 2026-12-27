@@ -103,6 +103,8 @@ export interface TimelineDetail {
 
 export interface ProviderHealth {
   readonly providerId: string;
+  /** What people see it called, when its module says. */
+  readonly displayName: string | null;
   readonly providerVersion: string;
   readonly contractVersion: string;
   readonly renderer: { readonly contributionId: string; readonly contributionVersion: string };
@@ -169,6 +171,8 @@ export interface PlaybackDetailView {
   readonly current: {
     readonly id: string;
     readonly itemId: string;
+    /** What its module calls it, when that module says. */
+    readonly itemLabel: string | null;
     readonly itemRevision: string;
     readonly providerId: string;
     readonly rendererContributionId: string | null;
@@ -182,6 +186,7 @@ export interface PlaybackDetailView {
   readonly history: readonly {
     readonly id: string;
     readonly itemId: string;
+    readonly itemLabel: string | null;
     readonly providerId: string;
     readonly sequence: number;
     readonly startedAtMs: number | null;
