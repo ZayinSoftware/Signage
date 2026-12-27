@@ -280,19 +280,16 @@ describe("something that is taken down or changed", () => {
       for (let press = 0; press < 6; press += 1) {
         const { currentSelectionId } = await service.previous(groupId);
         const selection = await store.findSelection(currentSelectionId ?? "");
-        seen.push((selection?.variants[0]?.payload as { headline: string }).headline);
+        seen.push(selection?.variants[0]?.payload);
       }
 
       // Back through both rounds, past every "welcome", and with today's words.
       const { greeting } = HEADLINES;
-      expect(seen).toEqual([
-        "Giving online",
-        greeting,
-        "Giving online",
-        greeting,
-        greeting,
-        greeting,
-      ]);
+      expect(seen).toEqual(
+        ["Giving online", greeting, "Giving online", greeting, greeting, greeting].map(
+          (headline) => ({ headline }),
+        ),
+      );
     });
 
     it("is not gone back to when it was up longer ago than any screen remembers", async () => {
