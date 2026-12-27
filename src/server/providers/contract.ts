@@ -22,8 +22,9 @@
  * reaching a television.
  */
 
-/** The contract version Signage implements, and the only one it accepts a registration for. */
-export const SIGNAGE_PROVIDER_CONTRACT_VERSION = "1.0.0";
+/** The contract version Signage implements. 1.1.0 added pictures, and names for a provider and its
+ * items (ADR 0018). All are optional, so a provider written against 1.0.0 is unchanged. */
+export const SIGNAGE_PROVIDER_CONTRACT_VERSION = "1.1.0";
 
 /** Major-version compatibility: a provider written against `1.x` works, `2.x` does not. Stated as a
  * predicate rather than a range string so no semantic-version parser has to cross this boundary. */
@@ -70,6 +71,31 @@ export interface SignageProviderVariant {
   readonly payload: SignageJsonValue;
 }
 
+/** One picture an item is drawn with (contract 1.1.0, ADR 0018). A name for bytes, never an address:
+ * a resolution is stored and replayed, and an address stops working. */
+export interface SignageProviderPicture {
+  /** The provider's own name for the picture. With {@link revision} it always means the same bytes,
+   * across every item of this provider, which is what lets a display keep one copy of them. */
+  readonly key: string;
+  /** Changes whenever the bytes change. */
+  readonly revision: string;
+  /** In pixels, so a renderer can lay the slide out before the picture is decoded. */
+  readonly width: number;
+  readonly height: number;
+}
+
+/** What Signage asks for when a display needs a picture's bytes. */
+export interface SignageProviderPictureRequest {
+  readonly itemId: string;
+  readonly key: string;
+  readonly revision: string;
+}
+
+/** A temporary read address for one picture: what the platform's `createReadUrl` returns, as it is. */
+export interface SignageProviderPictureAddress {
+  readonly url: string;
+}
+
 /**
  * What a provider hands back for one slot occurrence: **one logical item**, never one per channel.
  *
@@ -81,6 +107,9 @@ export interface SignageProviderResolution {
   readonly itemId: string;
   /** Changes whenever the payload changes and the item stays the same thing. */
   readonly itemRevision: string;
+  /** What staff see this item called, such as its title. Shown in the Dashboard, never on a screen.
+   * Without it, its id. */
+  readonly label?: string;
   /** Overrides this provider's default duration for this one item. */
   readonly durationMs?: number;
   /** When this selection stops being valid, as an absolute ISO 8601 instant. */
@@ -91,6 +120,8 @@ export interface SignageProviderResolution {
   /** Presentation values the provider supplies to its **own** renderer. Opaque to Signage, which
    * never interprets, merges, or overrides them. */
   readonly presentation?: SignageJsonValue;
+  /** Every picture any variant draws, which a payload names by key. Needs `readPicture`. */
+  readonly pictures?: readonly SignageProviderPicture[];
   /** At least the default variant. */
   readonly variants: readonly SignageProviderVariant[];
 }
@@ -148,6 +179,8 @@ export interface SignageProviderRegistration {
   readonly providerVersion: string;
   /** Which version of this contract the provider was written against. */
   readonly contractVersion: string;
+  /** What people see this provider called. Without it, its id. */
+  readonly displayName?: string;
   readonly renderer: SignageProviderRenderer;
   /** How long this provider's content is shown when no slot overrides it. */
   readonly defaultDurationMs: number;
@@ -169,6 +202,12 @@ export interface SignageProviderRegistration {
   refresh(
     request: SignageProviderRefreshRequest,
   ): Promise<SignageProviderResolution | null> | SignageProviderResolution | null;
+  /** Optional. A fresh address for one of the provider's pictures, or `null` when it has none now.
+   * Asked while Signage answers a display, for every picture that display may show, so it only
+   * mints an address: it changes nothing and reads no bytes. */
+  readPicture?(
+    request: SignageProviderPictureRequest,
+  ): Promise<SignageProviderPictureAddress | null> | SignageProviderPictureAddress | null;
 }
 
 /** What a provider may tell Signage has changed. A **notification**, never a command: Signage

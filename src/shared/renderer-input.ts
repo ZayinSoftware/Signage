@@ -12,16 +12,17 @@
  * ## What is deliberately absent
  *
  * No API client, no realtime subscription, no principal, no permissions, no configuration, no
- * database, no storage, no credential, and no URL that is not already inside `payload`. Mounting a
- * renderer grants its module nothing: everything it needs arrives here, because Signage is the party
- * that was authorized to obtain it. A renderer that needed to reach the network would need a later
- * contract version, and this one does not weaken to accommodate it.
+ * database, no storage, and no credential. Mounting a renderer grants its module nothing: everything
+ * it needs arrives here, because Signage is the party that was authorized to obtain it. That includes
+ * its pictures, which Signage has already fetched and stored on this device (ADR 0018). A renderer
+ * that needed to reach the network would need a later contract version, and this one does not weaken
+ * to accommodate it.
  */
 
 export const SIGNAGE_SLIDE_RENDERER_CONTRACT = "signage.slide-renderer";
 
-/** Bumped when the shape below changes in a way a renderer can observe. */
-export const SIGNAGE_SLIDE_RENDERER_INPUT_VERSION = "1.0.0";
+/** Bumped when the shape below changes in a way a renderer can observe. 1.1.0 added `pictures`. */
+export const SIGNAGE_SLIDE_RENDERER_INPUT_VERSION = "1.1.0";
 
 /** Both clocks at the moment this input was built, so a renderer can compute the authoritative time
  * without trusting the local one.
@@ -48,6 +49,14 @@ export interface SignageRendererTiming {
   readonly remainingMs: number | null;
 }
 
+/** One picture, ready to draw in an `<img>`. `url` is normally this device's own copy, which needs no
+ * network. It is an address for this page only: use it, never keep it. */
+export interface SignageRendererPicture {
+  readonly url: string;
+  readonly width: number;
+  readonly height: number;
+}
+
 export interface SignageSlideRendererInput {
   readonly contract: typeof SIGNAGE_SLIDE_RENDERER_CONTRACT;
   readonly version: string;
@@ -63,6 +72,9 @@ export interface SignageSlideRendererInput {
   /** Presentation values the provider supplied to its own renderer, or `null`. Signage never
    * interprets, merges, or overrides them, and never restyles a provider's output. */
   readonly presentation: unknown;
+  /** The item's pictures this device has, by the key the provider gave each. One it could not fetch
+   * is absent. Empty for an item without pictures. */
+  readonly pictures: Readonly<Record<string, SignageRendererPicture>>;
   readonly timing: SignageRendererTiming;
   readonly clock: SignageRendererClock;
   /**
@@ -82,8 +94,16 @@ export function signageRendererGeneration(input: {
   readonly revision: number;
   readonly audienceKey: string;
   readonly paused: boolean;
+  /** The keys of the pictures at hand, so one that arrives late is a change too. */
+  readonly pictures: readonly string[];
 }): string {
-  return `${input.selectionId}:${input.revision}:${input.audienceKey}:${input.paused ? "p" : "r"}`;
+  return [
+    input.selectionId,
+    input.revision,
+    input.audienceKey,
+    input.paused ? "p" : "r",
+    ...[...input.pictures].sort(),
+  ].join(":");
 }
 
 /** Whether two inputs describe the same logical slide, so a consumer can update in place rather than

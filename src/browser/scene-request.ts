@@ -1,6 +1,7 @@
 import {
   SIGNAGE_SLIDE_RENDERER_CONTRACT,
   SIGNAGE_SLIDE_RENDERER_INPUT_VERSION,
+  type SignageRendererPicture,
   type SignageSlideRendererInput,
   signageRendererGeneration,
 } from "../shared/renderer-input.js";
@@ -51,6 +52,13 @@ export interface SceneSelection {
     readonly display: { readonly url: string };
     readonly thumbnail: { readonly url: string };
   };
+  readonly pictures?: readonly {
+    readonly key: string;
+    readonly revision: string;
+    readonly width: number;
+    readonly height: number;
+    readonly url?: string;
+  }[];
   readonly scene?: {
     readonly fit: "fill" | "contain";
     readonly backgroundMode: "blurred" | "solid" | "black" | "none";
@@ -77,9 +85,13 @@ export function sceneKeyFor(selection: SceneSelection, context: SceneContext): s
   return `${selection.id}:${context.audienceKey}`;
 }
 
+/** The pictures of one selection that this device has, by their provider's keys. */
+export type ScenePictures = Readonly<Record<string, SignageRendererPicture>>;
+
 export function rendererInputFor(
   selection: SceneSelection,
   context: SceneContext,
+  pictures: ScenePictures = {},
 ): SignageSlideRendererInput {
   return {
     audienceKey: context.audienceKey,
@@ -88,12 +100,14 @@ export function rendererInputFor(
     generation: signageRendererGeneration({
       audienceKey: context.audienceKey,
       paused: context.paused,
+      pictures: Object.keys(pictures),
       revision: selection.revision,
       selectionId: selection.id,
     }),
     itemId: selection.itemId,
     itemRevision: selection.itemRevision,
     payload: selection.payload,
+    pictures,
     presentation: selection.presentation,
     providerId: selection.providerId,
     timing: {
@@ -142,7 +156,10 @@ export function nativeSceneRequestFor(
 export function sceneRequestFor(
   selection: SceneSelection,
   context: SceneContext,
-  options: { readonly canMountContribution: (contributionId: string) => boolean },
+  options: {
+    readonly canMountContribution: (contributionId: string) => boolean;
+    readonly pictures?: ScenePictures;
+  },
 ): SceneRequest | undefined {
   const key = sceneKeyFor(selection, context);
 
@@ -170,7 +187,7 @@ export function sceneRequestFor(
   }
   return {
     contributionId: selection.renderer.contributionId,
-    input: rendererInputFor(selection, context),
+    input: rendererInputFor(selection, context, options.pictures),
     key,
     kind: "contribution",
   };

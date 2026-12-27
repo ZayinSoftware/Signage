@@ -325,7 +325,9 @@ export function createPlaybackService(
       groupId: input.group.group.id,
       id,
       itemId: input.resolution.itemId,
+      itemLabel: input.resolution.label,
       itemRevision: input.resolution.itemRevision,
+      pictures: input.resolution.pictures,
       presentation: input.resolution.presentation ?? null,
       providerId: input.providerId,
       rendererContributionId: renderer?.contributionId ?? null,
@@ -821,7 +823,9 @@ export function createPlaybackService(
     }
     return {
       availableUntil: resolution.availableUntil,
+      itemLabel: resolution.label,
       itemRevision: resolution.itemRevision,
+      pictures: resolution.pictures,
       presentation: resolution.presentation ?? null,
       stale: false,
       variants: variantsOf(

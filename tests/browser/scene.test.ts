@@ -355,7 +355,7 @@ describe("scene requests", () => {
     expect(input.timing).toMatchObject({ deadlineAtMs: 5000, paused: false, startedAtMs: 0 });
     expect(input.contract).toBe("signage.slide-renderer");
     // Everything the renderer is given, and nothing else: no API client, no principal, no
-    // credential, no URL.
+    // credential, no delivery address.
     expect(Object.keys(input).sort()).toEqual([
       "audienceKey",
       "clock",
@@ -364,6 +364,7 @@ describe("scene requests", () => {
       "itemId",
       "itemRevision",
       "payload",
+      "pictures",
       "presentation",
       "providerId",
       "timing",
@@ -390,6 +391,30 @@ describe("scene requests", () => {
     expect(reAnchored).toBe(first);
     expect(revised).not.toBe(first);
     expect(paused).not.toBe(first);
+  });
+
+  it("hands over the pictures at hand, and changes the key when a late one arrives", () => {
+    const selection = {
+      ...base,
+      renderer: { contributionId: "a.slide", contributionVersion: "1.0.0", kind: "contribution" },
+    } as const;
+    const poster = { height: 630, url: "blob:poster", width: 1200 };
+    const flyer = { height: 900, url: "blob:flyer", width: 600 };
+
+    const none = rendererInputFor(selection, context);
+    const one = rendererInputFor(selection, context, { poster });
+    const both = rendererInputFor(selection, context, { flyer, poster });
+
+    expect(none.pictures).toEqual({});
+    expect(one.pictures).toEqual({ poster });
+    expect(new Set([none, one, both].map(({ generation }) => generation)).size).toBe(3);
+    // The order pictures finished in is no change, and neither is a new address for the same one.
+    expect(rendererInputFor(selection, context, { poster, flyer }).generation).toBe(
+      both.generation,
+    );
+    expect(
+      rendererInputFor(selection, context, { poster: { ...poster, url: "blob:again" } }).generation,
+    ).toBe(one.generation);
   });
 
   it("declines to build a scene for a renderer the platform did not publish", () => {

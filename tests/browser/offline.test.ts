@@ -285,6 +285,15 @@ describe("offline continuation", () => {
             display: { url: "https://cdn.invalid/a?sig=secret" },
             thumbnail: { url: "https://cdn.invalid/a-t?sig=secret" },
           },
+          pictures: [
+            {
+              height: 630,
+              key: "poster",
+              revision: "sha-1",
+              url: "https://cdn.invalid/poster?sig=secret",
+              width: 1200,
+            },
+          ],
         },
       ],
       serverNowMs: 0,
@@ -294,6 +303,10 @@ describe("offline continuation", () => {
 
     expect(JSON.stringify(persisted)).not.toContain("sig=secret");
     expect(JSON.stringify(persisted)).not.toContain("https://");
+    // What names a picture stays: it is how its stored bytes are found with no network.
+    expect(persisted.selections[0]?.pictures).toEqual([
+      { height: 630, key: "poster", revision: "sha-1", width: 1200 },
+    ]);
   });
 
   /**

@@ -2,6 +2,8 @@ import type {
   SignageJsonValue,
   SignageProviderDiscoveryRequest,
   SignageProviderItemDescriptor,
+  SignageProviderPicture,
+  SignageProviderPictureRequest,
   SignageProviderRefreshRequest,
   SignageProviderRegistration,
   SignageProviderResolution,
@@ -25,12 +27,15 @@ import type {
 export interface FixtureItem {
   readonly id: string;
   readonly label: string;
+  /** Send the label with the item, as a 1.1.0 provider may. */
+  readonly named?: boolean;
   /** Payload for the default audience. */
   readonly payload: Record<string, SignageJsonValue>;
   /** Payload for one specific audience, when this item has one. */
   readonly audiencePayloads?: Readonly<Record<string, Record<string, SignageJsonValue>>>;
   readonly availableUntil?: string | null;
   readonly durationMs?: number;
+  readonly pictures?: readonly SignageProviderPicture[];
 }
 
 export type FixtureRepeatPolicy =
@@ -48,6 +53,7 @@ export interface FixtureProviderOptions {
   readonly defaultDurationMs?: number;
   readonly contractVersion?: string;
   readonly rendererVersion?: string;
+  readonly displayName?: string;
 }
 
 export interface FixtureProvider {
@@ -57,6 +63,10 @@ export interface FixtureProvider {
   /** Every `resolveNext` request it received, so a test can prove what Signage supplied. */
   readonly resolveRequests: SignageProviderResolveRequest[];
   readonly refreshRequests: SignageProviderRefreshRequest[];
+  /** Every picture it was asked for. Each answer is a new address, as a signed one is. */
+  readonly pictureRequests: SignageProviderPictureRequest[];
+  /** Take one picture away, so asking for it answers "none now". */
+  removePicture(key: string): void;
   /** Replace the available set at run time — an announcement expiring, a question pool refilling. */
   setItems(items: readonly FixtureItem[]): void;
   /** Make the next `n` calls fail the way a briefly unavailable provider does. */
@@ -82,6 +92,8 @@ export function createFixtureProvider(options: FixtureProviderOptions): FixtureP
   const served: string[] = [];
   const resolveRequests: SignageProviderResolveRequest[] = [];
   const refreshRequests: SignageProviderRefreshRequest[] = [];
+  const pictureRequests: SignageProviderPictureRequest[] = [];
+  const removedPictures = new Set<string>();
   let failures = 0;
   let hanging = false;
 
@@ -121,8 +133,10 @@ export function createFixtureProvider(options: FixtureProviderOptions): FixtureP
       availableUntil: item.availableUntil ?? null,
       itemId: item.id,
       itemRevision: revisionOf(item),
+      ...(item.named === true ? { label: item.label } : {}),
       variants,
       ...(item.durationMs === undefined ? {} : { durationMs: item.durationMs }),
+      ...(item.pictures === undefined ? {} : { pictures: item.pictures }),
     };
   }
 
@@ -157,6 +171,7 @@ export function createFixtureProvider(options: FixtureProviderOptions): FixtureP
   const registration: SignageProviderRegistration = {
     contractVersion: options.contractVersion ?? "1.0.0",
     defaultDurationMs: options.defaultDurationMs ?? 5000,
+    ...(options.displayName === undefined ? {} : { displayName: options.displayName }),
 
     listItems(request: SignageProviderDiscoveryRequest): readonly SignageProviderItemDescriptor[] {
       guard();
@@ -174,6 +189,22 @@ export function createFixtureProvider(options: FixtureProviderOptions): FixtureP
 
     providerId: options.providerId,
     providerVersion: "1.0.0",
+
+    async readPicture(request: SignageProviderPictureRequest) {
+      pictureRequests.push(request);
+      if (hanging) {
+        await new Promise(() => undefined);
+      }
+      guard();
+      if (removedPictures.has(request.key)) {
+        return null;
+      }
+      // What a provider has to hand is the platform's own signed read, expiry and all.
+      return {
+        expiresAt: "2026-08-27T15:10:00.000Z",
+        url: `https://cdn.invalid/${request.key}?sig=${pictureRequests.length}`,
+      };
+    },
 
     async refresh(
       request: SignageProviderRefreshRequest,
@@ -229,8 +260,12 @@ export function createFixtureProvider(options: FixtureProviderOptions): FixtureP
     hang(value: boolean): void {
       hanging = value;
     },
+    pictureRequests,
     refreshRequests,
     registration,
+    removePicture(key: string): void {
+      removedPictures.add(key);
+    },
     resolveRequests,
     restore(itemId: string): void {
       withdrawn.delete(itemId);
