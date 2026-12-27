@@ -37,7 +37,7 @@ function SignageDisplay({ context }: { readonly context: ModuleUiHostContext }):
   return (
     <main className="signage-display" data-testid="signage-display">
       <div className="signage-stage" data-testid="signage-stage" ref={stageRef}>
-        {/* Shown only when the stage says there is nothing renderable *and* no good frame. */}
+        {/* Shown only when something should be up, can't be, and there is no good frame. */}
         <div className="signage-slate-host">
           <SignageSlate />
         </div>

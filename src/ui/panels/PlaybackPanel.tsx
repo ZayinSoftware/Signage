@@ -7,6 +7,7 @@ import type {
   ChannelGroupView,
   ImageRecord,
   PlaybackDetailView,
+  PlaybackSnapshotView,
   ProviderHealth,
   SettingsResponse,
   TimelineSummary,
@@ -206,11 +207,7 @@ export function PlaybackPanel({
                             </a>
                           )
                         }
-                        description={
-                          value.snapshot.activeTimelineId === null
-                            ? "No timeline is playing. Until one is chosen, screens show a holding slate."
-                            : "The timeline has nothing to show right now. Screens show a holding slate."
-                        }
+                        description={nothingOnScreen(value.snapshot)}
                         title="Nothing on screen"
                       />
                     ) : (
@@ -388,6 +385,16 @@ export function PlaybackPanel({
       />
     </div>
   );
+}
+
+/** Why nothing is up, and what that looks like on the screens (ADR 0019). */
+function nothingOnScreen(snapshot: PlaybackSnapshotView): string {
+  if (snapshot.activeTimelineId === null) {
+    return "No timeline is playing. Screens are black until one is chosen.";
+  }
+  return snapshot.emptyBecause === "content-failed"
+    ? "This timeline's content can't be loaded right now. Signage keeps trying."
+    : "The timeline has nothing to show right now. Screens are black until it does.";
 }
 
 /** What the playback panel looks like before its first answer: a block for each part of the real

@@ -2,7 +2,7 @@
   "manifestVersion": 10,
   "id": "signage",
   "name": "Signage",
-  "description": "Visual programming, timelines, synchronized channels, and display delivery for church screens.",
+  "description": "Slides and schedules for your church's screens.",
   "version": "0.0.0-development",
   "compatibility": {
     "platform": ">=0.2.12 <0.3.0",

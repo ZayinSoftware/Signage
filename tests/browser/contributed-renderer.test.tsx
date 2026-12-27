@@ -290,6 +290,7 @@ describe("a provider's contributed renderer", () => {
         currentSelectionId: SELECTION.id,
         currentSlotId: SELECTION.slotId,
         deadlineAtMs: 20_000,
+        emptyBecause: null,
         pendingTimelineId: null,
         remainingMs: 20_000,
         revision: 1,

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import type { PlaybackEmptyReason } from "../../shared/display-protocol.js";
 import { SIGNAGE_NATIVE_PROVIDER_ID, SIGNAGE_NATIVE_RENDERER } from "../../shared/native-images.js";
 import {
   advanceCursor,
@@ -61,7 +62,19 @@ export interface PlaybackSnapshot {
    * what updates a mounted renderer in place rather than restarting its slot. */
   readonly selectionRevision: number | null;
   readonly staticAssetId: string | null;
+  readonly emptyBecause: PlaybackEmptyReason | null;
 }
+
+/** What one slot came to: something to show, nothing now, or a module that could not say. */
+type SlotAnswer =
+  | {
+      readonly kind: "content";
+      readonly resolution: ParsedProviderResolution;
+      readonly providerId: string;
+      readonly selectionScope: string | null;
+    }
+  | { readonly kind: "nothing" }
+  | { readonly kind: "failed" };
 
 export type PlaybackReason =
   | "activated"
@@ -147,6 +160,9 @@ export function createPlaybackService(
   /** One promise chain per group. Serialization is the property every guarantee below rests on. */
   const locks = new Map<string, Promise<unknown>>();
   const timers = new Map<string, unknown>();
+  /** Why each group whose timeline has nothing to show has nothing. Not stored: the first look after
+   * a restart finds it again. */
+  const emptyReasons = new Map<string, PlaybackEmptyReason>();
   let running = false;
 
   function withGroupLock<Result>(groupId: string, run: () => Promise<Result>): Promise<Result> {
@@ -236,22 +252,18 @@ export function createPlaybackService(
     return variants;
   }
 
-  /** Resolves one slot's content. `null` means "skip this slot": a provider with nothing available,
-   * an unregistered provider, or one that failed. Which of those it was is already recorded in
-   * provider health; playback's only decision is to move on. */
+  /** Resolves one slot's content. Anything but content means "skip this slot"; playback's only
+   * decision is to move on. Whether it had nothing or could not say matters only when no slot has
+   * anything, because that is what the screens then show (ADR 0019). */
   async function resolveSlot(
     group: StoredChannelGroupDetail,
     timeline: StoredTimelineDetail,
     slot: StoredSlot,
     atMs: number,
-  ): Promise<{
-    readonly resolution: ParsedProviderResolution;
-    readonly providerId: string;
-    readonly selectionScope: string | null;
-  } | null> {
+  ): Promise<SlotAnswer> {
     const providerId = providerIdFor(slot, timeline);
     if (providerId === undefined) {
-      return null;
+      return { kind: "failed" };
     }
     const audienceKeys = group.channels.map((channel) => channel.key);
     const request = {
@@ -272,7 +284,7 @@ export function createPlaybackService(
     } else {
       const source = timeline.sources.find((candidate) => candidate.id === slot.sourceId);
       if (!source) {
-        return null;
+        return { kind: "failed" };
       }
       selectionScope = source.selectionScope;
       outcome = await options.registry.resolveNext(providerId, {
@@ -282,10 +294,13 @@ export function createPlaybackService(
       });
     }
 
-    if (outcome.kind !== "resolved" || !outcome.resolution || outcome.resolution.withdrawn) {
-      return null;
+    if (outcome.kind !== "resolved") {
+      return { kind: "failed" };
     }
-    return { providerId, resolution: outcome.resolution, selectionScope };
+    if (!outcome.resolution || outcome.resolution.withdrawn) {
+      return { kind: "nothing" };
+    }
+    return { kind: "content", providerId, resolution: outcome.resolution, selectionScope };
   }
 
   function durationFor(
@@ -370,6 +385,15 @@ export function createPlaybackService(
     return state.currentSelectionId === null ? "idle" : "playing";
   }
 
+  function emptyReasonFor(state: StoredPlaybackState): PlaybackEmptyReason | null {
+    if (state.currentSelectionId !== null) {
+      return null;
+    }
+    return state.activeTimelineId === null
+      ? "nothing-now"
+      : (emptyReasons.get(state.groupId) ?? null);
+  }
+
   async function buildSnapshot(groupId: string, atMs: number): Promise<PlaybackSnapshot> {
     const detail = await requireGroup(groupId);
     const state = detail.playback;
@@ -388,6 +412,7 @@ export function createPlaybackService(
       currentSelectionId: state.currentSelectionId,
       currentSlotId: state.currentSlotId,
       deadlineAtMs: cursor.deadlineAtMs,
+      emptyBecause: emptyReasonFor(state),
       groupId,
       pendingTimelineId: state.pendingTimelineId,
       remainingMs:
@@ -435,6 +460,7 @@ export function createPlaybackService(
 
   function forget(groupId: string): void {
     armTimer(groupId, null, now());
+    emptyReasons.delete(groupId);
     try {
       options.onGroupForgotten?.(groupId);
     } catch {
@@ -559,9 +585,16 @@ export function createPlaybackService(
 
     const timing = timingTimelineFor(timeline);
 
+    /** A slot was skipped because its module could not answer, not because it had nothing. */
+    let failed = false;
+
     /** Nothing can be shown now, so this looks again soon as well as at the next window. A look that
      * finds the group idle as it was writes nothing and tells nobody (ADR 0005). */
     const goIdle = async (from: TimingCursor): Promise<PlaybackSnapshot> => {
+      const emptyBecause = failed ? "content-failed" : "nothing-now";
+      // Known before the revision moves: a screen that asks at the new revision asks only once.
+      const reasonChanged = emptyReasons.get(groupId) !== emptyBecause;
+      emptyReasons.set(groupId, emptyBecause);
       if (
         state.currentSelectionId !== null ||
         state.currentSlotId !== null ||
@@ -574,6 +607,9 @@ export function createPlaybackService(
           slotDeadlineAt: null,
           slotStartedAt: null,
         });
+      } else if (reasonChanged) {
+        // Still nothing to show, but for another reason, and screens show that differently.
+        await options.store.updatePlayback(groupId, {});
       }
       const snapshot = await buildSnapshot(groupId, atMs);
       const boundaryMs = nextTimingBoundary(timing, from, atMs) ?? Number.POSITIVE_INFINITY;
@@ -606,9 +642,10 @@ export function createPlaybackService(
         break;
       }
       const resolved = await resolveSlot(detail, timeline, slot, advance.startedAtMs);
-      if (!resolved) {
+      if (resolved.kind !== "content") {
         // Nothing available for this slot right now. Skip it **immediately** — no error, no gap, no
         // slate — by continuing from exactly where it would have started.
+        failed ||= resolved.kind === "failed";
         cursor = {
           deadlineAtMs: advance.startedAtMs,
           slotId: slot.id,
@@ -633,6 +670,7 @@ export function createPlaybackService(
         slotDeadlineAt: selection.deadlineAt,
         slotStartedAt: selection.startedAt,
       });
+      emptyReasons.delete(groupId);
       const snapshot = await buildSnapshot(groupId, atMs);
       armTimer(
         groupId,
@@ -651,7 +689,8 @@ export function createPlaybackService(
       return snapshot;
     }
 
-    // Every eligible slot had nothing available. The display shows its slate; nothing is invented.
+    // Every eligible slot had nothing available. The screens go black, or show the slate if a module
+    // could not answer; nothing is invented.
     return goIdle(cursor);
   }
 
@@ -659,7 +698,7 @@ export function createPlaybackService(
     return withGroupLock(groupId, () => reconcileLocked(groupId, now(), reason));
   }
 
-  /** A timeline is active and running, and there was nothing to show: the slate is up, waiting. */
+  /** A timeline is active and running, and there was nothing to show: the screens are waiting. */
   function isWaitingForContent(state: StoredPlaybackState): boolean {
     return (
       state.activeTimelineId !== null &&
@@ -1112,6 +1151,7 @@ export function createPlaybackService(
           slotDeadlineAt: new Date(atMs + target.durationMs),
           slotStartedAt: new Date(atMs),
         });
+        emptyReasons.delete(groupId);
         const snapshot = await buildSnapshot(groupId, atMs);
         armTimer(groupId, atMs + target.durationMs, atMs);
         publish(snapshot, "previous");

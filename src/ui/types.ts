@@ -6,6 +6,8 @@
  * rather than a compiler does.
  */
 
+import type { PlaybackEmptyReason } from "../shared/display-protocol.js";
+
 export interface SettingsResponse {
   readonly crossfadeMs: number;
   readonly moduleVersion: string;
@@ -146,6 +148,7 @@ export interface PlaybackSnapshotView {
   readonly remainingMs: number | null;
   readonly selectionRevision: number | null;
   readonly staticAssetId: string | null;
+  readonly emptyBecause: PlaybackEmptyReason | null;
 }
 
 export interface ChannelView {

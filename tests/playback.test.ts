@@ -287,7 +287,8 @@ describe("authoritative playback", () => {
 
     expect(snapshot.transport).toBe("idle");
     expect(snapshot.currentSelectionId).toBeNull();
-    // The display shows its slate. Signage did not fabricate a slide to fill the gap.
+    // The screens go black. Signage did not fabricate a slide to fill the gap.
+    expect(snapshot.emptyBecause).toBe("nothing-now");
   });
 
   describe("a timeline that had nothing to show", () => {
@@ -331,6 +332,42 @@ describe("authoritative playback", () => {
 
       expect(published).toHaveLength(messages);
       expect((await service.snapshot(groupId)).revision).toBe(before.revision);
+    });
+
+    it("says when a module failed instead, and tells the screens when that changes", async () => {
+      const groupId = await playNothing();
+      const before = await service.snapshot(groupId);
+      const messages = published.length;
+
+      // One of several slots is enough: nobody can say that there is nothing.
+      trivia.failNext(1);
+      await tick(15_000);
+      const failed = await service.snapshot(groupId);
+      expect(failed.emptyBecause).toBe("content-failed");
+      expect(failed.revision).toBe(before.revision + 1);
+      expect(published.slice(messages).map(({ snapshot }) => snapshot)).toEqual([failed]);
+
+      await tick(15_000);
+      const answered = await service.snapshot(groupId);
+      expect(answered.emptyBecause).toBe("nothing-now");
+      expect(answered.revision).toBe(before.revision + 2);
+    });
+
+    it("gives no reason while something is up or a new timeline is still being asked", async () => {
+      const groupId = await playNothing();
+      announcements.setItems(items);
+      await tick(15_000);
+      expect((await service.snapshot(groupId)).emptyBecause).toBeNull();
+
+      announcements.hang(true);
+      const other = await seedPattern();
+      const activated = service.activate(groupId, other.timeline.id, "now");
+      await Promise.resolve();
+      await new Promise((resolve) => setImmediate(resolve));
+      const meanwhile = await service.snapshot(groupId);
+      expect(meanwhile).toMatchObject({ currentSelectionId: null, emptyBecause: null });
+      announcements.hang(false);
+      await activated;
     });
 
     it("looks sooner when a slide's own window opens sooner", async () => {
