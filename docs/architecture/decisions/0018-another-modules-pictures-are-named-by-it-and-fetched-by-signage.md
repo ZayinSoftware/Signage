@@ -47,6 +47,8 @@ display fetches the bytes, keeps them, and hands them to the renderer.
    the key, and the revision. A new address for the same picture is not a new download. Pictures of the
    slides that come next are fetched ahead, and a picture no recent slide uses is removed, after the new
    state is usable (0006).
+   A picture is fetched once at a time, whoever asks for it, and a download that takes two minutes is
+   given up. Removing never touches what the newest state needs, or what the display would resume from.
 6. **The renderer receives `pictures`**, a map from key to `{ url, width, height }`, in renderer input
    1.1.0. `url` is normally the display's own copy, so it works with no network. When a display cannot
    keep a copy, it is the address itself, as for Signage's own images.

@@ -170,6 +170,23 @@ export function createBrowserStore(scope: typeof globalThis = globalThis): Signa
   };
 }
 
+/** The longest one download may take. A connection that dies without saying so would otherwise keep it
+ * open, and everything that waits for the same bytes with it. Given up, it is tried again with the
+ * next state's fresh address. */
+export const SIGNAGE_DOWNLOAD_LIMIT_MS = 2 * 60_000;
+
+async function withinDownloadLimit<Result>(
+  download: (signal: AbortSignal) => Promise<Result>,
+): Promise<Result> {
+  const limit = new AbortController();
+  const timer = setTimeout(() => limit.abort(), SIGNAGE_DOWNLOAD_LIMIT_MS);
+  try {
+    return await download(limit.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Image bytes held in this page's memory, for a browser that offers no Cache Storage — a display
  * opened over plain `http://` on a LAN address is not a secure context, and gets none.
@@ -210,12 +227,14 @@ function createPageMediaCache(fetchFn: typeof fetch): SignageMediaCache {
     },
     async store(key: string, url: string): Promise<string | undefined> {
       try {
-        const response = await fetchFn(url);
-        // The same rule as Cache Storage: only a complete, successful response is kept.
-        if (!response.ok || response.status !== 200) {
+        const blob = await withinDownloadLimit(async (signal) => {
+          const response = await fetchFn(url, { signal });
+          // The same rule as Cache Storage: only a complete, successful response is kept.
+          return response.ok && response.status === 200 ? await response.blob() : undefined;
+        });
+        if (blob === undefined) {
           return undefined;
         }
-        const blob = await response.blob();
         forget(key);
         const local = URL.createObjectURL(blob);
         objectUrls.set(key, local);
@@ -348,15 +367,21 @@ export function createBrowserMediaCache(scope: typeof globalThis = globalThis): 
         return undefined;
       }
       try {
-        const response = await fetchFn(url);
-        // Only a complete, successful response is stored. A `404` or a redirect replayed later as a
-        // slide would be worse than having nothing cached.
-        if (!response.ok || response.status !== 200) {
+        const stored = await withinDownloadLimit(async (signal) => {
+          const response = await fetchFn(url, { signal });
+          // Only a complete, successful response is stored. A `404` or a redirect replayed later as a
+          // slide would be worse than having nothing cached.
+          if (!response.ok || response.status !== 200) {
+            return false;
+          }
+          // Stored under the *stable* key, so the next refresh's freshly signed URL finds these
+          // bytes instead of downloading them again.
+          await cache.put(cacheRequest(key), response.clone());
+          return true;
+        });
+        if (!stored) {
           return undefined;
         }
-        // Stored under the *stable* key, so the next refresh's freshly signed URL finds these
-        // bytes instead of downloading them again.
-        await cache.put(cacheRequest(key), response.clone());
         // New bytes under this key: the URL for the old ones is given back before one is made.
         forget(cacheRequest(key));
         return localUrl(cache, cacheRequest(key));
