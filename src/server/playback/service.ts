@@ -752,6 +752,38 @@ export function createPlaybackService(
     return { changed: changed.length > 0 };
   }
 
+  /**
+   * The first of these that may still go on a wall, as it is now. What was taken down or has ended
+   * since is passed over: nobody goes back for that.
+   *
+   * Each item is asked about first, because its answer here can be older than any that a change was
+   * applied to. A provider that can't answer leaves the stored one standing.
+   */
+  async function firstStillShown(
+    detail: StoredChannelGroupDetail,
+    candidates: readonly StoredSelection[],
+    atMs: number,
+  ): Promise<StoredSelection | undefined> {
+    const gone = new Set<string>();
+    for (const candidate of candidates) {
+      const item = JSON.stringify([candidate.providerId, candidate.itemId]);
+      if (gone.has(item)) {
+        continue;
+      }
+      await refreshAnswers(detail, [candidate], atMs);
+      const answer = await options.store.findSelection(candidate.id);
+      if (
+        answer &&
+        !answer.withdrawn &&
+        (answer.availableUntil === null || answer.availableUntil.getTime() > atMs)
+      ) {
+        return answer;
+      }
+      gone.add(item);
+    }
+    return undefined;
+  }
+
   /** What a provider's new answer changes about one it gave before, or `undefined` for nothing: no
    * revision moves, so no client is woken by nothing. */
   function changesFrom(
@@ -981,16 +1013,14 @@ export function createPlaybackService(
           (selection) => selection.id === detail.playback.currentSelectionId,
         );
         // `previous` walks **actual resolved playback**, not the slot order: what was on screen
-        // before is what an operator means, including a slot that was skipped for being empty. What
-        // was taken down or has ended since is passed over: nobody goes back to put that on a wall.
-        const target = history
-          .slice(currentIndex + 1)
-          .find(
-            ({ availableUntil, withdrawn }) =>
-              !withdrawn && (availableUntil === null || availableUntil.getTime() > atMs),
-          );
+        // before is what an operator means, including a slot that was skipped for being empty.
+        const target = await firstStillShown(detail, history.slice(currentIndex + 1), atMs);
         if (!target) {
-          return buildSnapshot(groupId, atMs);
+          const snapshot = await buildSnapshot(groupId, atMs);
+          if (snapshot.revision !== detail.playback.revision) {
+            publish(snapshot, "previous");
+          }
+          return snapshot;
         }
         // The same occurrence is re-anchored rather than duplicated, so pressing previous twice
         // continues backwards instead of oscillating.

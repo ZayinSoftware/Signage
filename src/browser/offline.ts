@@ -270,8 +270,15 @@ export function resolveOffline(input: {
     if (deadline !== null && atMs >= deadline) {
       // The next boundary belongs to a timeline this display never received. Going further into the
       // old one would show known-wrong content, so the last good frame stays until the server can
-      // speak again.
-      return { nextBoundaryMs: null, resolution: { kind: "hold", reason: "pending-activation" } };
+      // speak again, or until its own time is over.
+      const shown = snapshot.selections.find(
+        (selection) => selection.id === snapshot.playback.currentSelectionId,
+      );
+      const endsAtMs = shown?.availableUntilMs ?? null;
+      return {
+        nextBoundaryMs: endsAtMs !== null && endsAtMs > atMs ? endsAtMs : null,
+        resolution: { kind: "hold", reason: "pending-activation" },
+      };
     }
   }
 

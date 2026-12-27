@@ -48,6 +48,8 @@ const SNAPSHOT_STORAGE = "last-known-good";
 /** A safety-net refetch. Realtime drives every transition, but a display that missed one message
  * must not sit on a stale frame until the next; and a delivery URL has a finite life. */
 const REFRESH_INTERVAL_MS = 4 * 60 * 1000;
+/** The longest wait before looking again. A browser fires a timer of more than about 24 days at once. */
+const MAX_TIMER_MS = 24 * 60 * 60 * 1000;
 
 /** The channel state a display renders, exactly as the server sends it (`src/shared`). */
 export type DisplayChannelStateView = DisplayChannelState;
@@ -413,7 +415,7 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
 
     if (
       resolution.kind === "empty" ||
-      (resolution.kind === "hold" && resolution.reason === "no-cached-selection")
+      (resolution.kind === "hold" && resolution.reason !== "slot-not-over")
     ) {
       await takeEndedFrameDown(snapshot.selections, atMs);
     }
@@ -498,7 +500,7 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
         offlineHandle = undefined;
         void runOffline();
       },
-      Math.max(250, boundaryMs - atMs),
+      Math.min(MAX_TIMER_MS, Math.max(250, boundaryMs - atMs)),
     );
   }
 
