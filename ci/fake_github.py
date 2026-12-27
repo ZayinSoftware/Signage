@@ -14,12 +14,14 @@ administrator. Drafts are listed only to a credential that can write. The reposi
 enforced on every push by a `pre-receive` hook, with the release App as their only bypass actor where a
 ruleset names it, and are read back through the API as the release's pre-flight reads them; as on
 GitHub, only an administrator is shown who may bypass a ruleset, and every change to a ruleset moves
-the time GitHub says it was last updated. Publishing makes a release immutable
-when the repository has immutable releases.
+the time GitHub says it was last updated, which it writes in the reader's time zone. An edit of a draft
+that does not name its tag unbinds the tag. Publishing makes a release immutable when the repository
+has immutable releases.
 """
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import http.server
 import json
@@ -43,6 +45,9 @@ WRITE_TOKEN = "test-write-token-not-a-secret"
 ADMIN_TOKEN = "test-admin-token-not-a-secret"
 IDENTITIES = {APP_TOKEN: "app", READ_TOKEN: "reader", WRITE_TOKEN: "writer", ADMIN_TOKEN: "admin"}
 WRITERS = frozenset({"app", "writer"})
+# GitHub writes a ruleset's times in the time zone it knows for the person who reads them, and in UTC for
+# an app, so the administrator who verifies a ruleset and the release App read one moment differently.
+ADMIN_ZONE = datetime.timezone(datetime.timedelta(hours=-6))
 ZERO = "0" * 40
 
 HOOK = '''#!{python}
@@ -82,6 +87,13 @@ if refused:
         print(f"- {{reason}}", file=sys.stderr)
     sys.exit(1)
 '''
+
+
+def ruleset_time(stamp: str, identity: str | None) -> str:
+    """A ruleset's time as GitHub writes it for this reader."""
+    if identity != "admin":
+        return stamp
+    return datetime.datetime.fromisoformat(stamp).astimezone(ADMIN_ZONE).isoformat(timespec="milliseconds")
 
 
 def default_rulesets() -> list[dict]:
@@ -341,6 +353,7 @@ class FakeGitHub:
                     return 404, {}, {"message": "Not Found"}
                 # The bypass list is shown only to administrators; the caller learns whether it may bypass.
                 view = {key: value for key, value in ruleset.items() if key != "bypass_actors" or identity == "admin"}
+                view.update({key: ruleset_time(view[key], identity) for key in ("created_at", "updated_at")})
                 if identity is not None:
                     bypasses = identity == "app" and any(actor["actor_type"] == "Integration" and actor["actor_id"] == APP_ID
                                                          for actor in ruleset["bypass_actors"])
@@ -383,9 +396,16 @@ class FakeGitHub:
                 return 204, {}, None
             if release["immutable"] and ("draft" in fields or "tag_name" in fields or "target_commitish" in fields):
                 return 422, {}, {"message": "Validation Failed", "errors": [{"code": "immutable"}]}
-            for key in ("name", "body", "prerelease", "target_commitish"):
+            if release["draft"] and "tag_name" not in fields and fields.get("draft") is False:
+                # Not known: which tag GitHub gives a draft published without naming one. Nothing may rely on it.
+                return 422, {}, {"message": "Validation Failed", "errors": [{"code": "missing_field"}]}
+            for key in ("name", "body", "prerelease", "target_commitish", "tag_name"):
                 if key in fields:
                     release[key] = fields[key]
+            # GitHub keeps a draft's tag only while every edit names it: any other edit makes the draft
+            # `untagged-<hash>`, which nothing finds by its tag.
+            if release["draft"] and "tag_name" not in fields:
+                release["tag_name"] = f"untagged-{hashlib.sha256(str(release['id']).encode()).hexdigest()[:20]}"
             if fields.get("draft") is False and release["draft"]:
                 self.publish(release, fields)
             return 200, {}, self.release_view(release)
