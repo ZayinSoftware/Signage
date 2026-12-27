@@ -75,6 +75,8 @@ export interface FixtureProvider {
   hang(hanging: boolean): void;
   /** Declare one item explicitly gone. */
   withdraw(itemId: string): void;
+  /** Leave one selection scope with nothing, while the others still have every item. */
+  endScope(selectionScopeId: string): void;
   /** Put back an item that was withdrawn, exactly as it was. */
   restore(itemId: string): void;
   /** Change an item's payload without changing which item it is — a cancellation, a countdown. */
@@ -85,6 +87,7 @@ export function createFixtureProvider(options: FixtureProviderOptions): FixtureP
   let items = [...options.items];
   const revisions = new Map<string, number>();
   const withdrawn = new Set<string>();
+  const endedScopes = new Set<string | undefined>();
   /** Per selection scope: which items have already been served in the current pass. This is the
    * provider's own state, exactly where the contract says it belongs — Signage stores none of it. */
   const seen = new Map<string, Set<string>>();
@@ -224,6 +227,9 @@ export function createFixtureProvider(options: FixtureProviderOptions): FixtureP
           withdrawn: true,
         };
       }
+      if (endedScopes.has(request.selectionScopeId)) {
+        return null;
+      }
       const item = available(request.at).find((candidate) => candidate.id === request.itemId);
       return item ? resolutionFor(item) : null;
     },
@@ -241,7 +247,7 @@ export function createFixtureProvider(options: FixtureProviderOptions): FixtureP
         await new Promise(() => undefined);
       }
       guard();
-      if (request.sourceId !== options.sourceId) {
+      if (request.sourceId !== options.sourceId || endedScopes.has(request.selectionScopeId)) {
         return null;
       }
       const item = pickNext(request.selectionScopeId, request.at);
@@ -254,6 +260,9 @@ export function createFixtureProvider(options: FixtureProviderOptions): FixtureP
   };
 
   return {
+    endScope(selectionScopeId: string): void {
+      endedScopes.add(selectionScopeId);
+    },
     failNext(count: number): void {
       failures = count;
     },

@@ -714,6 +714,10 @@ export function createPlaybackService(
     return JSON.stringify([providerId, itemId, timelineId, selectionScope]);
   }
 
+  function itemOf(selection: StoredSelection): string {
+    return JSON.stringify([selection.providerId, selection.itemId]);
+  }
+
   /**
    * Of these answers, newest first, the ones that something may still be taken from: what is current,
    * and for each slot the newest answer to each question. A display with no network plays on from them
@@ -738,25 +742,32 @@ export function createPlaybackService(
   }
 
   /**
-   * Asks again about answers already given and stores what is different, **without touching any
-   * deadline**. This is what turns a cancelled event into an updated React slide rather than a
-   * restarted slot, and what keeps a slide that was taken down from coming back on a screen that
-   * loses its network.
+   * Asks again about these and stores what is different, **without touching any deadline**. This is
+   * what turns a cancelled event into an updated React slide rather than a restarted slot, and what
+   * keeps a slide that was taken down from coming back on a screen that loses its network.
    *
-   * Each item is asked about once, and all of them together, so a slow provider costs the group one
+   * Every answer in the history that counts gets the new word, and not only these: the others are
+   * what screens hold and what `previous` goes by. Nothing available now is said of the one question.
+   * Taken down is said of the item, so it holds wherever that item was shown.
+   *
+   * Each question is asked once, and all of them together, so a slow provider costs the group one
    * provider deadline and not one for each item.
    */
   async function refreshAnswers(
     detail: StoredChannelGroupDetail,
-    answers: readonly StoredSelection[],
+    history: readonly StoredSelection[],
+    about: readonly StoredSelection[],
     atMs: number,
   ): Promise<{ readonly changed: boolean }> {
     const asked = new Map<string, Promise<ProviderCallOutcome>>();
-    const ask = (selection: StoredSelection, timelineId: string) => {
-      const { itemId, providerId, selectionScope } = selection;
+    for (const selection of about) {
+      const { itemId, providerId, selectionScope, timelineId } = selection;
       const question = questionOf(selection);
-      const outcome =
-        asked.get(question) ??
+      if (timelineId === null || asked.has(question)) {
+        continue;
+      }
+      asked.set(
+        question,
         options.registry.refresh(providerId, {
           at: new Date(atMs).toISOString(),
           audienceKeys: detail.channels.map((channel) => channel.key),
@@ -765,20 +776,25 @@ export function createPlaybackService(
           timelineId,
           timezone: options.settings.timezone,
           ...(selectionScope === null ? {} : { selectionScopeId: selectionScope }),
-        });
-      asked.set(question, outcome);
-      return outcome;
-    };
-    const outcomes = await Promise.all(
-      answers.map(async (selection) => ({
-        outcome:
-          selection.timelineId === null ? undefined : await ask(selection, selection.timelineId),
-        selection,
-      })),
-    );
+        }),
+      );
+    }
+    const answered = new Map<string, ProviderCallOutcome>();
+    const takenDown = new Map<string, ProviderCallOutcome>();
+    for (const selection of about) {
+      const question = questionOf(selection);
+      const outcome = await asked.get(question);
+      if (outcome) {
+        answered.set(question, outcome);
+        if (outcome.kind === "resolved" && outcome.resolution?.withdrawn) {
+          takenDown.set(itemOf(selection), outcome);
+        }
+      }
+    }
 
     const changed: string[] = [];
-    for (const { outcome, selection } of outcomes) {
+    for (const selection of latestAnswers(detail, history)) {
+      const outcome = takenDown.get(itemOf(selection)) ?? answered.get(questionOf(selection));
       const isCurrent = selection.id === detail.playback.currentSelectionId;
       const changes = outcome && changesFrom(selection, outcome, isCurrent, detail, atMs);
       if (changes) {
@@ -792,21 +808,6 @@ export function createPlaybackService(
       await options.store.updatePlayback(detail.group.id, {});
     }
     return { changed: changed.length > 0 };
-  }
-
-  /** Asks again about the item of one selection. Every answer that counts gets the new word, and not
-   * only this one: the others are what screens hold. */
-  function refreshItem(
-    detail: StoredChannelGroupDetail,
-    history: readonly StoredSelection[],
-    selection: StoredSelection,
-    atMs: number,
-  ): Promise<{ readonly changed: boolean }> {
-    const question = questionOf(selection);
-    const answers = latestAnswers(detail, history).filter(
-      (candidate) => questionOf(candidate) === question,
-    );
-    return refreshAnswers(detail, answers, atMs);
   }
 
   /**
@@ -823,24 +824,25 @@ export function createPlaybackService(
     atMs: number,
   ): Promise<StoredSelection | undefined> {
     const gone = new Set<string>();
+    let known = history;
     for (const candidate of candidates) {
-      const item = JSON.stringify([candidate.providerId, candidate.itemId]);
-      if (gone.has(item)) {
+      const question = questionOf(candidate);
+      if (gone.has(question)) {
         continue;
       }
-      await refreshItem(detail, history, candidate, atMs);
-      const question = questionOf(candidate);
-      const newest = history.find((selection) => questionOf(selection) === question) ?? candidate;
-      const latest = await options.store.findSelection(newest.id);
-      const stored = await options.store.findSelection(candidate.id);
-      if (latest && stored && mayBeShown(latest, atMs)) {
+      if ((await refreshAnswers(detail, known, [candidate], atMs)).changed) {
+        known = await historyOf(detail.group.id);
+      }
+      const latest = known.find((selection) => questionOf(selection) === question) ?? candidate;
+      if (mayBeShown(latest, atMs)) {
+        const stored = known.find((selection) => selection.id === candidate.id) ?? candidate;
         const answer = answerOf(latest);
         if (!isDeepStrictEqual(answer, answerOf(stored))) {
           await options.store.updateSelection(stored.id, { ...answer, bumpRevision: true });
         }
         return stored;
       }
-      gone.add(item);
+      gone.add(question);
     }
     return undefined;
   }
@@ -1025,14 +1027,15 @@ export function createPlaybackService(
           // names none is about what comes next as much as what was given already, so everything a
           // screen holds is asked about rather than assumed unaffected.
           const { currentSelectionId } = detail.playback;
-          const affected = (await historyOf(groupId)).filter(
+          const history = await historyOf(groupId);
+          const about = history.filter(
             (selection, index) =>
               selection.providerId === notice.providerId &&
               (notice.itemId === undefined
                 ? index < SIGNAGE_DISPLAY_SELECTION_LIMIT || selection.id === currentSelectionId
                 : selection.itemId === notice.itemId),
           );
-          const result = await refreshAnswers(detail, latestAnswers(detail, affected), atMs);
+          const result = await refreshAnswers(detail, history, about, atMs);
           if (result.changed) {
             publish(await buildSnapshot(groupId, atMs), "invalidated");
           }
@@ -1175,7 +1178,7 @@ export function createPlaybackService(
           (selection) => selection.id === detail.playback.currentSelectionId,
         );
         if (current) {
-          await refreshItem(detail, history, current, atMs);
+          await refreshAnswers(detail, history, [current], atMs);
         }
         const snapshot = await buildSnapshot(groupId, atMs);
         publish(snapshot, "reload");

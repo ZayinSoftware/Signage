@@ -199,7 +199,7 @@ Signage asks "what is next in this scope?" and shows what you hand back.
 | Return | Meaning | What Signage does |
 | --- | --- | --- |
 | `null` | Nothing available for this source right now | **Skips the slot immediately.** No error, no slate, no gap. |
-| `{ withdrawn: true, … }` | This item is explicitly gone | Removes it at the next safe reconciliation boundary, never mid-slide. |
+| `{ withdrawn: true, … }` | This item is explicitly gone, from every source that had it | Removes it at the next safe reconciliation boundary, never mid-slide. |
 | throw / reject / exceed the deadline | A temporary failure | **Keeps the last known good selection and marks it stale.** The slot is not reset and playback does not stop. |
 
 Collapsing these is the single most damaging mistake a provider can make. An empty question pool that

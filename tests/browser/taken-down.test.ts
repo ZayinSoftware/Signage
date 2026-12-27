@@ -16,7 +16,7 @@ import {
   createProviderRegistry,
   type SignageProviderRegistry,
 } from "../../src/server/providers/registry.js";
-import type { StoredImage } from "../../src/server/store/types.js";
+import type { StoredImage, StoredProviderSource } from "../../src/server/store/types.js";
 import { addProviderSource, addSlot, createTimeline } from "../../src/server/timelines/service.js";
 import type { ViewerSessionResponse } from "../../src/shared/display-protocol.js";
 import { SIGNAGE_DEFAULT_SETTINGS } from "../../src/shared/settings.js";
@@ -121,18 +121,27 @@ describe("something that is taken down or changed", () => {
     await settle();
   }
 
-  /** Plays the announcements in rotation, from as many slots as asked. */
-  async function play(slots = 1): Promise<void> {
+  /** A timeline that has the announcements added to it so many times, each going round by itself. */
+  async function timelineWith(additions: number) {
     const { timeline } = await createTimeline({ name: "Lobby", newId, store });
     const timelineId = timeline.id;
-    const { sources } = await addProviderSource({
-      label: "Announcements",
-      newId,
-      providerId: ANNOUNCEMENTS,
-      sourceId: "active-slides",
-      store,
-      timelineId,
-    });
+    let sources: readonly StoredProviderSource[] = [];
+    for (let count = 0; count < additions; count += 1) {
+      ({ sources } = await addProviderSource({
+        label: "Announcements",
+        newId,
+        providerId: ANNOUNCEMENTS,
+        sourceId: "active-slides",
+        store,
+        timelineId,
+      }));
+    }
+    return { sources, timelineId };
+  }
+
+  /** Plays the announcements in rotation, from as many slots as asked. */
+  async function play(slots = 1): Promise<void> {
+    const { sources, timelineId } = await timelineWith(1);
     for (let count = 0; count < slots; count += 1) {
       await addSlot({ newId, source: { sourceId: sources[0]?.id ?? "" }, store, timelineId });
     }
@@ -500,6 +509,90 @@ describe("something that is taken down or changed", () => {
 
         const seen = await goBack(SIGNAGE_DISPLAY_SELECTION_LIMIT + 6);
         expect(new Set(seen)).toEqual(new Set([greeting, giving]));
+      });
+    });
+
+    it("stays down after a notice for everything, when it was up longer ago than any screen remembers", async () => {
+      const { giving, greeting } = HEADLINES;
+      announcements.setItems([WELCOME, GREETING, GIVING]);
+      await play();
+      for (let slide = 0; slide < 8; slide += 1) {
+        await nextSlide();
+      }
+      announcements.setItems([GREETING, GIVING]);
+      for (let slide = 0; slide < SIGNAGE_DISPLAY_SELECTION_LIMIT + 2; slide += 1) {
+        await nextSlide();
+      }
+      announcements.setItems([WELCOME, GREETING, GIVING]);
+
+      // Back to the second of the three times it was up. No screen holds the third any more either.
+      for (let times = 0; times < 2; ) {
+        await service.previous(groupId);
+        times += (await currentItem()) === "welcome" ? 1 : 0;
+      }
+      announcements.withdraw("welcome");
+      await service.invalidate({ providerId: ANNOUNCEMENTS });
+      announcements.failNext(1000);
+
+      const seen: unknown[] = [];
+      for (let press = 0; press < 3; press += 1) {
+        const { currentSelectionId } = await service.previous(groupId);
+        seen.push((await store.findSelection(currentSelectionId ?? ""))?.variants[0]?.payload);
+      }
+      expect(seen).toEqual([giving, greeting, greeting].map((headline) => ({ headline })));
+    });
+
+    describe("when a timeline has the same announcements twice", () => {
+      let scopes: readonly string[];
+
+      beforeEach(async () => {
+        announcements.setItems([WELCOME, GREETING]);
+        const { sources, timelineId } = await timelineWith(2);
+        scopes = sources.map((source) => source.selectionScope);
+        for (const { id } of sources) {
+          await addSlot({ newId, source: { sourceId: id }, store, timelineId });
+        }
+        await service.activate(groupId, timelineId, "now");
+      });
+
+      it("is passed over only where it is not available, when an operator goes back", async () => {
+        const first = await service.snapshot(groupId);
+        await nextSlide();
+        await nextSlide();
+        expect(await currentItem()).toBe("greeting");
+
+        // "welcome" was up from both. The second has nothing any more, and the first still does.
+        announcements.endScope(scopes[1] ?? "");
+        const back = await service.previous(groupId);
+
+        expect(back.currentSelectionId).toBe(first.currentSelectionId);
+      });
+
+      it("stays down in both, though its module was asked about one", async () => {
+        await nextSlide();
+        await nextSlide();
+        await nextSlide();
+        expect(await currentItem()).toBe("greeting");
+        announcements.withdraw("greeting");
+        announcements.refreshRequests.length = 0;
+
+        await service.previous(groupId);
+
+        expect(await currentItem()).toBe("welcome");
+        const asked = announcements.refreshRequests.filter(({ itemId }) => itemId === "greeting");
+        expect(asked.map((request) => request.selectionScopeId)).toEqual([scopes[0]]);
+        expect(await headlinesOffline()).toEqual(new Set([HEADLINES.welcome]));
+      });
+
+      it("stays down in both, though its module could answer only one of the two times", async () => {
+        await nextSlide();
+        await nextSlide();
+        await nextSlide();
+        announcements.failNext(1);
+
+        await takeDown("greeting");
+
+        expect(await headlinesOffline()).toEqual(new Set([HEADLINES.welcome]));
       });
     });
 
