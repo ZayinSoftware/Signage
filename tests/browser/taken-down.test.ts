@@ -3,7 +3,10 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { resolveOffline, snapshotFrom } from "../../src/browser/offline.js";
 import { createMemoryMediaCache, createMemoryStore } from "../../src/browser/storage.js";
 import { createDisplayController } from "../../src/display/controller.js";
-import { buildDisplayChannelState } from "../../src/server/display/state.js";
+import {
+  buildDisplayChannelState,
+  SIGNAGE_DISPLAY_SELECTION_LIMIT,
+} from "../../src/server/display/state.js";
 import {
   createPlaybackService,
   type PlaybackSnapshot,
@@ -36,6 +39,9 @@ import { createFakeHost, jsonResponse } from "./support/fake-host.js";
 const SLIDE_MS = 5000;
 const ANNOUNCEMENTS = "fixture.announcements";
 const HEADLINES = { giving: "Giving", greeting: "Good morning", welcome: "Welcome" };
+const WELCOME = { id: "welcome", label: "", payload: { headline: HEADLINES.welcome } };
+const GREETING = { id: "greeting", label: "", payload: { headline: HEADLINES.greeting } };
+const GIVING = { id: "giving", label: "", payload: { headline: HEADLINES.giving } };
 
 describe("something that is taken down or changed", () => {
   let clock: number;
@@ -194,9 +200,7 @@ describe("something that is taken down or changed", () => {
 
     it("is passed over while it is not available, and no longer", async () => {
       await playToTheThird();
-      const welcome = { id: "welcome", label: "", payload: { headline: HEADLINES.welcome } };
-      const giving = { id: "giving", label: "", payload: { headline: HEADLINES.giving } };
-      announcements.setItems([giving]);
+      announcements.setItems([GIVING]);
       await service.invalidate({ providerId: ANNOUNCEMENTS });
       expect(await headlinesOffline()).toEqual(new Set([HEADLINES.giving]));
 
@@ -206,7 +210,7 @@ describe("something that is taken down or changed", () => {
       await service.invalidate({ providerId: ANNOUNCEMENTS });
       expect(published).toEqual([]);
 
-      announcements.setItems([welcome, giving]);
+      announcements.setItems([WELCOME, GIVING]);
       await service.invalidate({ providerId: ANNOUNCEMENTS });
       expect(await headlinesOffline()).toEqual(new Set([HEADLINES.welcome, HEADLINES.giving]));
     });
@@ -257,17 +261,91 @@ describe("something that is taken down or changed", () => {
       const before = await service.snapshot(groupId);
       expect(await service.previous(groupId)).toEqual(before);
     });
+
+    it("is not what an operator goes back to, however often and long ago it was up", async () => {
+      // Each has been up twice in the one slot, and only its last time is what a screen goes on from.
+      announcements.setItems([WELCOME, GREETING, GIVING]);
+      await play();
+      for (let slide = 0; slide < 6; slide += 1) {
+        await nextSlide();
+      }
+      expect(await currentItem()).toBe("welcome");
+      await nextSlide();
+      expect(await currentItem()).toBe("greeting");
+      await takeDown("welcome");
+      announcements.reviseItem("giving", { headline: "Giving online" });
+      await service.invalidate({ itemId: "giving", providerId: ANNOUNCEMENTS });
+
+      const seen: unknown[] = [];
+      for (let press = 0; press < 6; press += 1) {
+        const { currentSelectionId } = await service.previous(groupId);
+        const selection = await store.findSelection(currentSelectionId ?? "");
+        seen.push((selection?.variants[0]?.payload as { headline: string }).headline);
+      }
+
+      // Back through both rounds, past every "welcome", and with today's words.
+      const { greeting } = HEADLINES;
+      expect(seen).toEqual([
+        "Giving online",
+        greeting,
+        "Giving online",
+        greeting,
+        greeting,
+        greeting,
+      ]);
+    });
+
+    it("is not gone back to when it was up longer ago than any screen remembers", async () => {
+      await play();
+      expect(await currentItem()).toBe("welcome");
+      announcements.setItems([GREETING, GIVING]);
+      for (let slide = 0; slide < SIGNAGE_DISPLAY_SELECTION_LIMIT + 1; slide += 1) {
+        await nextSlide();
+      }
+      announcements.setItems([WELCOME, GREETING, GIVING]);
+      await takeDown("welcome");
+
+      const seen = new Set<string | undefined>();
+      for (let press = 0; press < SIGNAGE_DISPLAY_SELECTION_LIMIT + 5; press += 1) {
+        await service.previous(groupId);
+        seen.add(await currentItem());
+      }
+      expect(seen).toEqual(new Set(["greeting", "giving"]));
+    });
+
+    it("is noticed when an operator goes back, even if its module told nobody", async () => {
+      await play();
+      await nextSlide();
+      announcements.withdraw("welcome");
+      published = [];
+
+      const snapshot = await service.previous(groupId);
+
+      expect(await currentItem()).toBe("greeting");
+      expect(published).toEqual([snapshot]);
+      expect(await headlinesOffline()).not.toContain(HEADLINES.welcome);
+    });
+
+    it("can be gone back to while its module can't answer, if nobody took it down", async () => {
+      await playToTheThird();
+      announcements.failNext(1);
+
+      await service.previous(groupId);
+
+      expect(await currentItem()).toBe("greeting");
+    });
   });
 
   describe("when nothing follows it", () => {
-    const onlyItem = { id: "welcome", label: "", payload: { headline: HEADLINES.welcome } };
     let root: HTMLElement;
     let local: ReturnType<typeof createMemoryStore>;
     let reachable: boolean;
     let due: (() => void) | undefined;
+    let waits: number[];
 
     beforeEach(() => {
-      announcements.setItems([onlyItem]);
+      waits = [];
+      announcements.setItems([WELCOME]);
       root = document.createElement("div");
       local = createMemoryStore();
       reachable = true;
@@ -312,8 +390,9 @@ describe("something that is taken down or changed", () => {
         now: () => clock,
         root,
         // The last timer armed is the one that matters: the next fetch, or the next look offline.
-        setTimer: (handler) => {
+        setTimer: (handler, delayMs) => {
           due = handler;
+          waits.push(delayMs);
           return handler;
         },
         store: local,
@@ -345,7 +424,7 @@ describe("something that is taken down or changed", () => {
 
     it("leaves the wall when its own last day is over", async () => {
       announcements.setItems([
-        { ...onlyItem, availableUntil: new Date(clock + SLIDE_MS - 1000).toISOString() },
+        { ...WELCOME, availableUntil: new Date(clock + SLIDE_MS - 1000).toISOString() },
       ]);
       await play();
       const controller = display();
@@ -377,9 +456,17 @@ describe("something that is taken down or changed", () => {
       announcements.setItems([]);
       endSlide?.();
       await settle();
+      waits = [];
       await look();
       expect(controller.diagnostics().renderedSelectionId).toBeUndefined();
       expect(root.dataset.slate).toBe("false");
+      // It asks again by itself: a missed message must not leave a wall black for good.
+      expect(waits).toEqual([4 * 60 * 1000]);
+      announcements.setItems([WELCOME]);
+      endSlide?.();
+      await settle();
+      await look();
+      expect(controller.diagnostics().renderedSelectionId).toBeDefined();
       await controller.stop();
     });
 
@@ -449,6 +536,72 @@ describe("something that is taken down or changed", () => {
       await look();
       expect(controller.diagnostics().renderedSelectionId).toBeUndefined();
       expect(root.dataset.slate).toBe("false");
+      await controller.stop();
+    });
+
+    it("leaves the wall without a network too, when another timeline was to follow it", async () => {
+      await play();
+      const next = await createTimeline({ name: "Evening", newId, store });
+      await service.activate(groupId, next.timeline.id, "next-boundary");
+      const controller = display();
+      await controller.start();
+      await settle();
+      await takeDown("welcome");
+      await look();
+
+      reachable = false;
+      clock += 1000;
+      await look();
+      expect(controller.diagnostics().renderedSelectionId).toBeDefined();
+
+      clock += SLIDE_MS;
+      await look();
+      expect(controller.diagnostics().offline).toBe(true);
+      expect(controller.diagnostics().renderedSelectionId).toBeUndefined();
+      await controller.stop();
+    });
+
+    it("stays until its own last day when another timeline was to follow it", async () => {
+      const lastDay = clock + 3 * SLIDE_MS;
+      announcements.setItems([{ ...WELCOME, availableUntil: new Date(lastDay).toISOString() }]);
+      await play();
+      const next = await createTimeline({ name: "Evening", newId, store });
+      await service.activate(groupId, next.timeline.id, "next-boundary");
+      const controller = display();
+      await controller.start();
+      await settle();
+
+      // Nobody can say what follows, so a good slide stays past its end, and not past its last day.
+      reachable = false;
+      clock += SLIDE_MS + 1000;
+      await look();
+      expect(controller.diagnostics().offline).toBe(true);
+      expect(controller.diagnostics().renderedSelectionId).toBeDefined();
+      // It comes back for that by itself, and not only when the network is tried again.
+      expect(waits).toContain(lastDay - clock);
+
+      clock = lastDay;
+      await look();
+      expect(controller.diagnostics().renderedSelectionId).toBeUndefined();
+      await controller.stop();
+    });
+
+    it("never waits longer than a browser's timer can", async () => {
+      const inTwoMonths = new Date(clock + 60 * 24 * 60 * 60 * 1000);
+      announcements.setItems([{ ...WELCOME, availableUntil: inTwoMonths.toISOString() }]);
+      await play();
+      const next = await createTimeline({ name: "Evening", newId, store });
+      await service.activate(groupId, next.timeline.id, "next-boundary");
+      const controller = display();
+      await controller.start();
+      await settle();
+
+      reachable = false;
+      clock += SLIDE_MS + 1000;
+      await look();
+
+      expect(controller.diagnostics().offline).toBe(true);
+      expect(Math.max(...waits)).toBeLessThan(2 ** 31);
       await controller.stop();
     });
 

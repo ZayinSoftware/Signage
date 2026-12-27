@@ -162,12 +162,13 @@ describe("Signage schema", () => {
   });
 
   it("packages reviewed, non-destructive, forward-only migrations", async () => {
-    const [journalInput, policyInput, manifestInput, bytes, folderBytes] = await Promise.all([
+    const [journalInput, policyInput, manifestInput, ...migrations] = await Promise.all([
       readFile(new URL("../drizzle/meta/_journal.json", import.meta.url), "utf8"),
       readFile(new URL("../drizzle/meta/_ekklesia.json", import.meta.url), "utf8"),
       readFile(new URL("../ekklesia.module.json", import.meta.url), "utf8"),
       readFile(new URL("../drizzle/0000_initial.sql", import.meta.url)),
       readFile(new URL("../drizzle/0001_image_folders.sql", import.meta.url)),
+      readFile(new URL("../drizzle/0002_selection_pictures_and_label.sql", import.meta.url)),
     ]);
     const journal = parseDrizzleMigrationJournal(JSON.parse(journalInput) as unknown);
     const policy = parseModuleMigrationPolicy(JSON.parse(policyInput) as unknown);
@@ -176,24 +177,37 @@ describe("Signage schema", () => {
     expect(journal.entries.map((entry) => entry.tag)).toEqual([
       "0000_initial",
       "0001_image_folders",
+      "0002_selection_pictures_and_label",
     ]);
     expect(policy).toMatchObject({
       moduleId: "signage",
       entries: [
         { tag: "0000_initial", destructive: { mode: "none" } },
         { tag: "0001_image_folders", destructive: { mode: "none" } },
+        { tag: "0002_selection_pictures_and_label", destructive: { mode: "none" } },
       ],
     });
     expect(manifest.entrypoints.migrations).toBe("./drizzle");
     expect(manifest.entrypoints.schema).toBe("./dist/schema/index.js");
     // Pinned deliberately. Core compares the exact bytes against its applied history and refuses a
     // changed migration, so an accidental edit here must fail in this repository first.
-    expect(createHash("sha256").update(bytes).digest("hex")).toBe(
+    expect(migrations.map((bytes) => createHash("sha256").update(bytes).digest("hex"))).toEqual([
       "fbbc448f9a951818bf37e89849ccdbfb55f3221260db0f59d1a2b245cc126838",
-    );
-    expect(createHash("sha256").update(folderBytes).digest("hex")).toBe(
       "c5a1a6e14d42c629689ccba8ef3b7d750fa8813c525cffbc7d94d6bb2fba0e3b",
+      "23cf7390558ffeb6448e345530d5e29304b5b1bc560d5647d3b212be003463cd",
+    ]);
+  });
+
+  it("adds a selection's pictures and name as new columns that every existing row leaves empty", async () => {
+    const sql = await readFile(
+      new URL("../drizzle/0002_selection_pictures_and_label.sql", import.meta.url),
+      "utf8",
     );
+
+    expect(sql.split("--> statement-breakpoint").map((statement) => statement.trim())).toEqual([
+      'ALTER TABLE "signage_selections" ADD COLUMN "item_label" text;',
+      'ALTER TABLE "signage_selections" ADD COLUMN "pictures" jsonb;',
+    ]);
   });
 
   it("adds image folders without touching a row, a column's meaning, or a stored object", async () => {

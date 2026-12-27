@@ -66,8 +66,8 @@ describe("Signage module manifest", () => {
     // registration contract and its renderer's input contract have different lifecycles, and
     // versioning them together would force every provider to rebuild whenever either moved.
     expect(manifest.capabilities).toEqual([
-      { id: "signage.content-providers", version: "1.0.0" },
-      { id: "signage.slide-renderer", version: "1.0.0" },
+      { id: "signage.content-providers", version: "1.1.0" },
+      { id: "signage.slide-renderer", version: "1.1.0" },
       { id: "signage.playback", version: "1.0.0" },
       { id: "signage.displays", version: "1.0.0" },
     ]);
@@ -76,11 +76,12 @@ describe("Signage module manifest", () => {
   it("declares the module's product identity at the current manifest version", async () => {
     const manifest = await readManifest();
 
-    // Version 10 classifies every permission and bucket (platform ADR 0078), and the first release of
-    // Ekklesia that reads it is 0.2.10: 0.2.9 and older refuse the manifest outright, so the platform
-    // range starts there. It ends before 0.3.0, the next minor line, which Signage has not been tested
-    // on yet (Stage 2 plan decision D3; platform #153). The Module SDK range is the oldest SDK whose API
-    // Signage's code uses (it built against 0.2.6); at runtime the SDK is the platform's own version.
+    // Version 10 classifies every permission and bucket (platform ADR 0078). The platform range starts
+    // at 0.2.12, the first Ekklesia published from GitHub and the oldest one CI can install Signage
+    // into (ci/platform.env). It ends before 0.3.0, the next minor line, which Signage has not been
+    // tested on yet (Stage 2 plan decision D3; platform #153). The Module SDK range is the oldest SDK
+    // whose API Signage's code uses (it built against 0.2.6); at runtime the SDK is the platform's own
+    // version.
     expect(manifest.manifestVersion).toBe(10);
     expect(manifest.id).toBe("signage");
     expect(manifest.name).toBe("Signage");
@@ -90,7 +91,7 @@ describe("Signage module manifest", () => {
     expect(SIGNAGE_VERSION).toBe(packageVersion);
     expect(manifest.compatibility).toEqual({
       moduleSdk: ">=0.2.6 <0.3.0",
-      platform: ">=0.2.10 <0.3.0",
+      platform: ">=0.2.12 <0.3.0",
     });
   });
 
@@ -173,6 +174,20 @@ describe("Signage module manifest", () => {
     expect(manifest.configuration.some((entry) => entry.type === "secret")).toBe(false);
   });
 });
+
+/** What a release's document declares today: the seams gained pictures and a display name, which are
+ * optional, so both moved to 1.1.0 and nothing written against 1.0.0 stops matching (ADR 0018). */
+function withPictureSeams(value: Record<string, unknown>): Record<string, unknown> {
+  const capabilities = value.capabilities as { id: string; version: string }[];
+  return {
+    ...value,
+    capabilities: capabilities.map((capability) =>
+      ["signage.content-providers", "signage.slide-renderer"].includes(capability.id)
+        ? { ...capability, version: "1.1.0" }
+        : capability,
+    ),
+  };
+}
 
 describe("Signage's manifest version 10 classification (platform ADRs 0076, 0078)", () => {
   async function classified() {
@@ -278,9 +293,9 @@ describe("Signage's manifest version 10 classification (platform ADRs 0076, 0078
     };
     const currentPages = (current.navigation as { pages: { id: string }[] }).pages;
     expect(currentPages.map((page) => page.id)).not.toContain("providers");
-    // Ids, baselines, descriptions, capabilities, configuration, the other pages, entrypoints, and the
-    // database ABI are the release's, so every grant, setting, and paired display carries over.
-    expect(unclassify(current)).toEqual(withoutProviders(unclassify(released)));
+    // Ids, baselines, descriptions, configuration, the other pages, entrypoints, and the database ABI
+    // are the release's, so every grant, setting, and paired display carries over.
+    expect(unclassify(current)).toEqual(withPictureSeams(withoutProviders(unclassify(released))));
   });
 });
 
@@ -478,9 +493,9 @@ describe("Released Signage 0.1.5 (manifest v8)", () => {
       },
     };
 
-    // Permissions, capabilities, configuration, storage, entrypoints, and the database ABI are the
-    // same as the release's, so an administrator's grants and settings carry over untouched.
-    expect(after).toEqual(before);
+    // Permissions, configuration, storage, entrypoints, and the database ABI are the same as the
+    // release's, so an administrator's grants and settings carry over untouched.
+    expect(after).toEqual(withPictureSeams(before));
   });
 });
 
@@ -598,7 +613,7 @@ describe("Signage server runtime", () => {
       moduleVersion: SIGNAGE_VERSION,
       nativeImageDurationMs: 12_000,
       nativePresentation: SIGNAGE_DEFAULT_SETTINGS.nativePresentation,
-      rendererInputVersion: "1.0.0",
+      rendererInputVersion: "1.1.0",
       timezone: "America/Denver",
       // The dashboard is told the limits the server enforces rather than hardcoding them: a UI that
       // believed a stale limit would offer an upload the server refuses.

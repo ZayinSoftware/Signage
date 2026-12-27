@@ -1,6 +1,7 @@
 import type { ModuleStorage } from "@ekklesia/module-sdk";
 import type {
   DisplayChannelState as DisplayChannelStateWire,
+  DisplayPicture,
   DisplaySelection,
   DisplayTimeline,
 } from "../../shared/display-protocol.js";
@@ -18,6 +19,7 @@ import type {
   SignageStore,
   StoredChannel,
   StoredSelection,
+  StoredSelectionPicture,
   StoredSlot,
   StoredTimelineDetail,
 } from "../store/types.js";
@@ -28,7 +30,7 @@ import type {
  * Three groups of things travel together here, and each earns its place:
  *
  * - **What is on screen now**, resolved for this channel's audience, with fresh delivery URLs for a
- *   native image. This is the frame.
+ *   native image and for another module's pictures. This is the frame.
  * - **The timeline's shape** — slot identities, eligibility windows, and estimated durations. This
  *   is what lets a disconnected display advance its own cursor with the same arithmetic the server
  *   reconciles with, rather than guessing (ADR 0006).
@@ -116,9 +118,10 @@ export async function buildDisplayChannelState(
     input.channel.groupId,
     SIGNAGE_DISPLAY_SELECTION_LIMIT,
   );
+  const pictureUrl = createPictureReader(input.registry);
   const rendered = await Promise.all(
     history.map((selection) =>
-      renderSelection(input, selection, timelineDetail, input.channel.key),
+      renderSelection(input, selection, timelineDetail, input.channel.key, pictureUrl),
     ),
   );
   const current =
@@ -175,11 +178,28 @@ function describeTimeline(
   };
 }
 
+type PictureReader = (
+  selection: StoredSelection,
+  picture: StoredSelectionPicture,
+) => Promise<string | undefined>;
+
+/** Asks a provider for each picture once per state, however many recent selections show it. */
+function createPictureReader(registry: SignageProviderRegistry): PictureReader {
+  const asked = new Map<string, Promise<string | undefined>>();
+  return ({ itemId, providerId }, { key, revision }) => {
+    const id = JSON.stringify([providerId, key, revision]);
+    const url = asked.get(id) ?? registry.readPicture(providerId, { itemId, key, revision });
+    asked.set(id, url);
+    return url;
+  };
+}
+
 async function renderSelection(
   input: BuildDisplayStateInput,
   selection: StoredSelection,
   timeline: StoredTimelineDetail | undefined,
   audienceKey: string,
+  pictureUrl: PictureReader,
 ): Promise<DisplaySelection> {
   const slot =
     selection.slotId === null
@@ -217,7 +237,17 @@ async function renderSelection(
   };
 
   if (base.renderer.kind !== "native-image") {
-    return base;
+    if (selection.pictures.length === 0) {
+      return base;
+    }
+    const pictures = await Promise.all(
+      selection.pictures.map(async (picture): Promise<DisplayPicture> => {
+        // Without an address the picture still travels: a display may already hold its bytes.
+        const url = await pictureUrl(selection, picture);
+        return url === undefined ? picture : { ...picture, url };
+      }),
+    );
+    return { ...base, pictures };
   }
   const media = await nativeMediaFor(input, payload);
   const shape = payload as NativePayloadShape | null;

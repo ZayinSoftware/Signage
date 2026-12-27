@@ -463,6 +463,91 @@ describe("display channel state", () => {
     expect(JSON.stringify(state)).not.toContain("objectKey");
   });
 
+  it("gives another module's pictures a fresh address each time, and asks for each one once", async () => {
+    const poster = { height: 630, key: "poster", revision: "sha-1", width: 1200 };
+    const item = { label: "Slide", payload: { poster: "poster" } };
+    announcements.setItems([
+      { ...item, id: "one", pictures: [poster] },
+      { ...item, id: "two", pictures: [poster, { ...poster, key: "gone" }] },
+    ]);
+    announcements.removePicture("gone");
+    const groups = await store.listChannelGroups();
+    const groupId = groups[0]?.group.id as string;
+    let timeline = await createTimeline({ name: "Loop", newId, store });
+    const timelineId = timeline.timeline.id;
+    timeline = await addProviderSource({
+      label: "Announcements",
+      newId,
+      providerId: "fixture.announcements",
+      sourceId: "active-slides",
+      store,
+      timelineId,
+    });
+    const sourceId = timeline.sources[0]?.id as string;
+    await addSlot({ newId, source: { sourceId }, store, timelineId });
+    await service.activate(groupId, timelineId, "now");
+    clock += 5000;
+    await service.reconcile(groupId, "timer");
+    const [channel] = await channelsOf();
+    if (!channel) {
+      throw new Error("Expected a channel.");
+    }
+
+    const state = await stateFor(channel);
+
+    expect(state.current?.itemId).toBe("two");
+    // One address for the picture both slides share. The one that is gone still travels by name: a
+    // display may hold its bytes from before.
+    expect(announcements.pictureRequests.map(({ key }) => key)).toEqual(["poster", "gone"]);
+    expect(state.current?.pictures).toEqual([
+      { ...poster, url: "https://cdn.invalid/poster?sig=1" },
+      { ...poster, key: "gone" },
+    ]);
+    expect(state.selections.at(-1)?.pictures).toEqual([
+      { ...poster, url: "https://cdn.invalid/poster?sig=1" },
+    ]);
+    // An address is made for one answer and never stored.
+    expect((await stateFor(channel)).current?.pictures?.[0]?.url).toBe(
+      "https://cdn.invalid/poster?sig=3",
+    );
+    expect(JSON.stringify(await store.listSelections(groupId, 10))).not.toContain("cdn.invalid");
+  });
+
+  it("still answers a display when the module behind its pictures is not answering", async () => {
+    announcements.setItems([
+      {
+        id: "one",
+        label: "Slide",
+        payload: { headline: "Welcome" },
+        pictures: [{ height: 630, key: "poster", revision: "sha-1", width: 1200 }],
+      },
+    ]);
+    const groups = await store.listChannelGroups();
+    const groupId = groups[0]?.group.id as string;
+    const { timeline } = await createTimeline({ name: "Loop", newId, store });
+    const detail = await addProviderSource({
+      label: "Announcements",
+      newId,
+      providerId: "fixture.announcements",
+      sourceId: "active-slides",
+      store,
+      timelineId: timeline.id,
+    });
+    const sourceId = detail.sources[0]?.id as string;
+    await addSlot({ newId, source: { sourceId }, store, timelineId: timeline.id });
+    await service.activate(groupId, timeline.id, "now");
+    const [channel] = await channelsOf();
+    if (!channel) {
+      throw new Error("Expected a channel.");
+    }
+
+    announcements.failNext(1);
+    const state = await stateFor(channel);
+
+    expect(state.current).toMatchObject({ itemId: "one", payload: { headline: "Welcome" } });
+    expect(state.current?.pictures?.[0]).not.toHaveProperty("url");
+  });
+
   it("gives each channel its own audience's payload, from one logical selection", async () => {
     const groups = await store.listChannelGroups();
     const groupId = groups[0]?.group.id as string;

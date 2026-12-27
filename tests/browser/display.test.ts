@@ -1,6 +1,10 @@
 // @vitest-environment happy-dom
 import { beforeEach, describe, expect, it } from "vitest";
-import { createMemoryMediaCache, createMemoryStore } from "../../src/browser/storage.js";
+import {
+  createBrowserMediaCache,
+  createMemoryMediaCache,
+  createMemoryStore,
+} from "../../src/browser/storage.js";
 import {
   createDisplayController,
   type DisplayChannelStateView,
@@ -257,6 +261,33 @@ describe("display controller", () => {
     await controller.stop();
   });
 
+  it("keeps the bytes of a held image, which is no timeline's selection", async () => {
+    const media = createMemoryMediaCache();
+    const stored: string[] = [];
+    const wrapped = {
+      ...media,
+      store: (key: string, url: string) => {
+        stored.push(key);
+        return media.store(key, url);
+      },
+    };
+    const host = createFakeHost({ permissions: [], routes: [] });
+    const controller = build({ host, media: wrapped, telemetry: false });
+    await controller.start();
+    const held = { ...nativeSelection("held"), slotId: null };
+
+    await controller.apply(state({ staticHold: held }));
+    await settle();
+    await controller.apply(state({ staticHold: held }));
+    await settle();
+
+    // Fetched once, and still here for a restart with no network.
+    const key = "signage-media/signage.native-images/image-held/rev-1/display";
+    expect(stored.filter((candidate) => candidate === key)).toHaveLength(1);
+    expect(await media.find(key)).toBe("https://cdn.invalid/held?sig=a");
+    await controller.stop();
+  });
+
   it("updates a mounted renderer in place when only the payload changed", async () => {
     const mounts: unknown[] = [];
     const updates: unknown[] = [];
@@ -295,6 +326,493 @@ describe("display controller", () => {
     expect(mounts).toEqual(["fixture.announcements.slide"]);
     expect(updates).toHaveLength(1);
     await controller.stop();
+  });
+
+  describe("another module's pictures", () => {
+    type RendererInput = {
+      readonly generation: string;
+      readonly pictures: Readonly<Record<string, { readonly url: string }>>;
+    };
+
+    function poster(url?: string, revision = "sha-1") {
+      return { height: 630, key: "poster", revision, width: 1200, ...(url ? { url } : {}) };
+    }
+
+    function withPictures(id: string, pictures: readonly ReturnType<typeof poster>[]) {
+      return { ...contributionSelection(id), pictures };
+    }
+
+    /** A host whose one renderer remembers every input it was given, and a media cache that hands out
+     * a local address for what it holds, as a real one does. */
+    function setup() {
+      const inputs: RendererInput[] = [];
+      const stores: string[] = [];
+      const held = new Map<string, string>();
+      const waiting = new Map<string, Promise<void>>();
+      const host = createFakeHost({
+        contributions: [
+          {
+            capability: "signage.slide-renderer",
+            id: "fixture.announcements.slide",
+            version: "1.0.0",
+          },
+        ],
+        mount: (options) => {
+          inputs.push(options.input as RendererInput);
+          return {
+            contributionId: options.contributionId,
+            mounted: true,
+            unmount: () => Promise.resolve(),
+            update: (input) => {
+              inputs.push(input as RendererInput);
+              return Promise.resolve();
+            },
+            version: "1.0.0",
+          };
+        },
+        permissions: [],
+        routes: [],
+      });
+      const media: ReturnType<typeof createMemoryMediaCache> = {
+        count: () => Promise.resolve(held.size),
+        find: (key) => Promise.resolve(held.get(key)),
+        prune: (keep) => {
+          for (const key of [...held.keys()].filter((candidate) => !keep.includes(candidate))) {
+            held.delete(key);
+          }
+          return Promise.resolve();
+        },
+        release: () => undefined,
+        store: async (key, url) => {
+          stores.push(url);
+          await waiting.get(url);
+          if (url.includes("unreachable")) {
+            throw new Error("the bytes did not arrive");
+          }
+          held.set(key, `blob:${key}`);
+          return held.get(key);
+        },
+      };
+      return { held, host, inputs, media, stores, waiting };
+    }
+
+    const POSTER_KEY = "signage-media/fixture.announcements/poster/sha-1/picture";
+    const NEXT_POSTER_KEY = "signage-media/fixture.announcements/poster/sha-2/picture";
+
+    /** A controller whose wait for slow pictures ends when the test says so. */
+    function buildWaiting(options: {
+      readonly host: ReturnType<typeof createFakeHost>;
+      readonly media: ReturnType<typeof createMemoryMediaCache>;
+      readonly store?: ReturnType<typeof createMemoryStore>;
+    }) {
+      const waits = new Set<() => void>();
+      const controller = createDisplayController({
+        clearTimer: (handle) => waits.delete(handle as () => void),
+        context: options.host.context,
+        media: options.media,
+        root,
+        setTimer: (handler, delayMs) => {
+          if (delayMs === 3000) {
+            waits.add(handler);
+          }
+          return handler;
+        },
+        store: options.store ?? createMemoryStore(),
+        telemetry: false,
+      });
+      return {
+        controller,
+        /** Every slide and every prefetch that is waiting goes on without what has not arrived. */
+        async giveUp(): Promise<void> {
+          for (const handler of [...waits]) {
+            waits.delete(handler);
+            handler();
+          }
+          await settle();
+        },
+      };
+    }
+
+    /** Holds the download from `url` back until the returned function is called. */
+    function holdBack(waiting: Map<string, Promise<void>>, url: string): () => Promise<void> {
+      let arrive: () => void = () => undefined;
+      waiting.set(
+        url,
+        new Promise((resolve) => {
+          arrive = resolve;
+        }),
+      );
+      return async () => {
+        arrive();
+        await settle();
+      };
+    }
+
+    const TIMELINE = {
+      eligibleFromMs: null,
+      eligibleUntilMs: null,
+      id: "timeline-1",
+      revision: 1,
+      slots: [
+        {
+          eligibleFromMs: null,
+          eligibleUntilMs: null,
+          enabled: true,
+          estimatedDurationMs: 5000,
+          id: "slot-1",
+          position: 0,
+        },
+      ],
+    };
+
+    it("draws a slide from its own copy, fetched once whatever address comes next", async () => {
+      const { host, inputs, media, stores } = setup();
+      const controller = build({ host, media, telemetry: false });
+      await controller.start();
+
+      const first = withPictures("sel-1", [poster("https://cdn.invalid/poster?sig=a")]);
+      await controller.apply(state({ current: first }));
+      const again = withPictures("sel-1", [poster("https://cdn.invalid/poster?sig=b")]);
+      await controller.apply(state({ current: again }));
+      await settle();
+
+      expect(stores).toEqual(["https://cdn.invalid/poster?sig=a"]);
+      expect(inputs.at(-1)?.pictures).toEqual({
+        poster: { height: 630, url: `blob:${POSTER_KEY}`, width: 1200 },
+      });
+      // The same slide with a new address is no change to its renderer.
+      expect(new Set(inputs.map(({ generation }) => generation)).size).toBe(1);
+      await controller.stop();
+    });
+
+    it("fetches the pictures of what comes next, and lets go of ones no slide uses", async () => {
+      const { held, host, media } = setup();
+      const controller = build({ host, media, telemetry: false });
+      await controller.start();
+
+      const current = withPictures("sel-1", [poster("https://cdn.invalid/poster?sig=a")]);
+      const next = withPictures("sel-2", [poster("https://cdn.invalid/poster?sig=b", "sha-2")]);
+      await controller.apply(state({ current, selections: [next, current] }));
+      await settle();
+      expect([...held.keys()].sort()).toEqual([POSTER_KEY, NEXT_POSTER_KEY]);
+
+      await controller.apply(state({ current: next, selections: [next] }));
+      await settle();
+      expect([...held.keys()]).toEqual([NEXT_POSTER_KEY]);
+      await controller.stop();
+    });
+
+    it("shows the slide without a picture it cannot get, and adds it when it can", async () => {
+      const { host, inputs, media } = setup();
+      const controller = build({ host, media, telemetry: false });
+      await controller.start();
+
+      for (const url of [undefined, "https://cdn.invalid/unreachable", "https://cdn.invalid/ok"]) {
+        await controller.apply(state({ current: withPictures("sel-1", [poster(url)]) }));
+        await settle();
+      }
+
+      expect(controller.diagnostics().renderedSelectionId).toBe("sel-1");
+      expect(controller.diagnostics().unusableSelectionIds).toEqual([]);
+      expect(inputs.map(({ pictures }) => Object.keys(pictures))).toEqual([[], [], ["poster"]]);
+      expect(inputs[1]?.generation).toBe(inputs[0]?.generation);
+      expect(inputs[2]?.generation).not.toBe(inputs[0]?.generation);
+      await controller.stop();
+    });
+
+    it("does not hold a slide back for a picture that takes too long", async () => {
+      const { held, host, inputs, media, waiting } = setup();
+      const { controller, giveUp } = buildWaiting({ host, media });
+      await controller.start();
+      const arrive = holdBack(waiting, "https://cdn.invalid/slow");
+      const current = withPictures("sel-1", [
+        { ...poster("https://cdn.invalid/quick"), key: "logo" },
+        poster("https://cdn.invalid/slow"),
+      ]);
+
+      const applied = controller.apply(state({ current }));
+      await settle();
+      expect(inputs).toHaveLength(0);
+      await giveUp();
+      await applied;
+
+      // Shown with what had arrived. The slow one is kept when it comes, and the next state has it.
+      expect(inputs.map(({ pictures }) => Object.keys(pictures))).toEqual([["logo"]]);
+      await arrive();
+      expect(held.has(POSTER_KEY)).toBe(true);
+      await controller.apply(state({ current }));
+      expect(Object.keys(inputs.at(-1)?.pictures ?? {}).sort()).toEqual(["logo", "poster"]);
+      await controller.stop();
+    });
+
+    it("fetches a slow picture once, and never takes back the address it drew it from", async () => {
+      const realCreate = URL.createObjectURL;
+      const realRevoke = URL.revokeObjectURL;
+      const live = new Set<string>();
+      let made = 0;
+      URL.createObjectURL = () => {
+        made += 1;
+        live.add(`blob:display/${made}`);
+        return `blob:display/${made}`;
+      };
+      URL.revokeObjectURL = (url: string) => {
+        live.delete(url);
+      };
+      try {
+        const { host, inputs } = setup();
+        const answers: (() => void)[] = [];
+        const fetched: string[] = [];
+        // The real cache, as a display on a plain-http address has it.
+        const media = createBrowserMediaCache({
+          fetch: (url: string) => {
+            fetched.push(url);
+            return new Promise<Response>((resolve) => {
+              answers.push(() => resolve(new Response(new Uint8Array([1, 2, 3]))));
+            });
+          },
+        } as unknown as typeof globalThis);
+        const { controller, giveUp } = buildWaiting({ host, media });
+        await controller.start();
+        const signed = (signature: string) =>
+          state({
+            current: withPictures("sel-1", [poster(`https://cdn.invalid/slow?sig=${signature}`)]),
+          });
+
+        // Shown without the picture, which is still on its way when its own prefetch asks for it...
+        const first = controller.apply(signed("a"));
+        await settle();
+        await giveUp();
+        await first;
+        // ...and when the next state does, with an address of its own.
+        const second = controller.apply(signed("b"));
+        await settle();
+        for (const answer of answers) {
+          answer();
+          await settle();
+        }
+        await second;
+        const drawnFrom = inputs.at(-1)?.pictures.poster?.url;
+
+        expect(fetched).toEqual(["https://cdn.invalid/slow?sig=a"]);
+        expect(drawnFrom).toMatch(/^blob:/u);
+        expect([...live]).toEqual([drawnFrom]);
+        await controller.stop();
+      } finally {
+        URL.createObjectURL = realCreate;
+        URL.revokeObjectURL = realRevoke;
+      }
+    });
+
+    it("tries a picture again with the next address when its download failed", async () => {
+      const { held, host, media, stores } = setup();
+      const controller = build({ host, media, telemetry: false });
+      await controller.start();
+
+      await controller.apply(
+        state({ current: withPictures("sel-1", [poster("https://cdn.invalid/unreachable")]) }),
+      );
+      await settle();
+      expect(held.size).toBe(0);
+      await controller.apply(
+        state({ current: withPictures("sel-1", [poster("https://cdn.invalid/ok")]) }),
+      );
+      await settle();
+
+      expect(stores.at(-1)).toBe("https://cdn.invalid/ok");
+      expect(held.has(POSTER_KEY)).toBe(true);
+      await controller.stop();
+    });
+
+    it("lets an older state's slow prefetch take nothing from a newer one", async () => {
+      const { held, host, inputs, media, stores, waiting } = setup();
+      const store = createMemoryStore();
+      const { controller, giveUp } = buildWaiting({ host, media, store });
+      await controller.start();
+      const arrive = holdBack(waiting, "https://cdn.invalid/slow");
+      const shown = withPictures("sel-1", []);
+      const upNext = withPictures("sel-2", [poster("https://cdn.invalid/slow")]);
+      const later = withPictures("sel-0", [poster("https://cdn.invalid/later", "sha-3")]);
+      const newer = withPictures("sel-3", [poster("https://cdn.invalid/newer", "sha-2")]);
+
+      // The older state is up, and its prefetch is waiting for the picture of what comes next.
+      await controller.apply(state({ current: shown, selections: [upNext, shown, later] }));
+      await settle();
+      // A newer state with nothing in common comes up, and everything it needs is here.
+      await controller.apply(state({ current: newer, timeline: TIMELINE }));
+      await settle();
+      expect([...held.keys()]).toEqual([NEXT_POSTER_KEY]);
+
+      // The older prefetch stops waiting, and later its picture arrives after all.
+      await giveUp();
+      expect([...held.keys()]).toEqual([NEXT_POSTER_KEY]);
+      await arrive();
+      expect([...held.keys()]).toEqual([NEXT_POSTER_KEY]);
+      // What the older state had yet to ask for is not fetched for nothing.
+      expect(stores).toEqual(["https://cdn.invalid/slow", "https://cdn.invalid/newer"]);
+      await controller.stop();
+
+      // Restarted with no network, the newest slide still has its picture.
+      const after = build({ host, media, store });
+      await after.start();
+      await settle();
+      expect(after.diagnostics().renderedSelectionId).toBe("sel-3");
+      expect(inputs.at(-1)?.pictures.poster?.url).toBe(`blob:${NEXT_POSTER_KEY}`);
+      await after.stop();
+    });
+
+    it("keeps what a newer state is still fetching when the older one's removal runs", async () => {
+      const { held, host, media, waiting } = setup();
+      const { controller, giveUp } = buildWaiting({ host, media });
+      await controller.start();
+      const arriveOlder = holdBack(waiting, "https://cdn.invalid/slow");
+      const arriveNewer = holdBack(waiting, "https://cdn.invalid/newer-slow");
+      const older = withPictures("sel-1", []);
+      const olderNext = withPictures("sel-2", [poster("https://cdn.invalid/slow")]);
+      const newer = withPictures("sel-3", [
+        { ...poster("https://cdn.invalid/newer-quick"), key: "logo" },
+        poster("https://cdn.invalid/newer-slow", "sha-2"),
+      ]);
+
+      await controller.apply(state({ current: older, selections: [olderNext, older] }));
+      await settle();
+      // The newer state has one of its two pictures when the older prefetch comes to its end.
+      const applied = controller.apply(state({ current: newer }));
+      await settle();
+      await arriveOlder();
+      const logo = "signage-media/fixture.announcements/logo/sha-1/picture";
+      expect([...held.keys()].sort()).toEqual([logo, POSTER_KEY]);
+      await arriveNewer();
+      await applied;
+      await giveUp();
+
+      expect([...held.keys()].sort()).toEqual([logo, NEXT_POSTER_KEY]);
+      await controller.stop();
+    });
+
+    /** A media cache that decides what goes at once and takes a while to do it, as Cache Storage does. */
+    function slowToRemove(media: ReturnType<typeof createMemoryMediaCache>) {
+      let finish: () => void = () => undefined;
+      return {
+        async finishRemoval(): Promise<void> {
+          finish();
+          await settle();
+        },
+        media: {
+          ...media,
+          prune: async (keep: readonly string[]) => {
+            await new Promise<void>((resolve) => {
+              finish = resolve;
+            });
+            await media.prune(keep);
+          },
+        },
+      };
+    }
+
+    it("waits for a removal that is under way before it looks for a picture", async () => {
+      const { held, host, inputs, media } = setup();
+      const slow = slowToRemove(media);
+      const { controller } = buildWaiting({ host, media: slow.media });
+      await controller.start();
+      const withPoster = withPictures("sel-1", [poster("https://cdn.invalid/poster")]);
+
+      await controller.apply(state({ current: withPoster }));
+      await settle();
+      await slow.finishRemoval();
+      // The slide goes, and comes back while its picture is being removed.
+      await controller.apply(state({ current: withPictures("sel-2", []) }));
+      await settle();
+      const back = controller.apply(state({ current: withPoster }));
+      await settle();
+      await slow.finishRemoval();
+      await back;
+      await settle();
+
+      expect(inputs.at(-1)?.pictures.poster?.url).toBe(`blob:${POSTER_KEY}`);
+      expect(held.has(POSTER_KEY)).toBe(true);
+      await controller.stop();
+    });
+
+    it("does not remove a picture that arrives during a removal and is wanted again", async () => {
+      const { held, host, inputs, media, stores, waiting } = setup();
+      const slow = slowToRemove(media);
+      const { controller, giveUp } = buildWaiting({ host, media: slow.media });
+      await controller.start();
+      const arrive = holdBack(waiting, "https://cdn.invalid/slow");
+      const withPoster = withPictures("sel-1", [poster("https://cdn.invalid/slow")]);
+
+      const first = controller.apply(state({ current: withPoster }));
+      await settle();
+      await giveUp();
+      await first;
+      await giveUp();
+      await slow.finishRemoval();
+      // The slide goes, and the removal begins while its picture is still on its way.
+      await controller.apply(state({ current: withPictures("sel-2", []) }));
+      await settle();
+      const back = controller.apply(state({ current: withPoster }));
+      await settle();
+      await arrive();
+      await back;
+      await slow.finishRemoval();
+
+      expect(inputs.at(-1)?.pictures.poster?.url).toBe(`blob:${POSTER_KEY}`);
+      expect(held.has(POSTER_KEY)).toBe(true);
+      expect(stores).toHaveLength(1);
+      await controller.stop();
+    });
+
+    it("never puts a slide whose picture was slow over the one that came after it", async () => {
+      const { host, inputs, media, waiting } = setup();
+      const store = createMemoryStore();
+      const controller = build({ host, media, store, telemetry: false });
+      await controller.start();
+      let arrive: () => void = () => undefined;
+      waiting.set(
+        "https://cdn.invalid/slow",
+        new Promise((resolve) => {
+          arrive = resolve;
+        }),
+      );
+
+      const slow = withPictures("sel-1", [poster("https://cdn.invalid/slow")]);
+      const older = controller.apply(state({ current: slow }));
+      await settle();
+      await controller.apply(state({ current: withPictures("sel-2", []) }));
+      arrive();
+      await older;
+      await settle();
+
+      expect(controller.diagnostics().renderedSelectionId).toBe("sel-2");
+      expect(inputs).toHaveLength(1);
+      // Nor does the older state become what this screen would resume from.
+      expect(await store.read("last-known-good")).toMatchObject({
+        playback: { currentSelectionId: "sel-2" },
+      });
+      await controller.stop();
+    });
+
+    it("keeps drawing them after a restart with no network", async () => {
+      const { host, inputs, media, stores } = setup();
+      const store = createMemoryStore();
+      const before = build({ host, media, store, telemetry: false });
+      await before.start();
+      const current = withPictures("sel-1", [poster("https://cdn.invalid/poster?sig=a")]);
+      await before.apply(state({ current, timeline: TIMELINE }));
+      await settle();
+      await before.stop();
+
+      // The host answers nothing: no session, no state. All there is, is what this screen kept.
+      const after = build({ host, media, store });
+      await after.start();
+      await settle();
+
+      expect(after.diagnostics().renderedSelectionId).toBe("sel-1");
+      expect(inputs.at(-1)?.pictures.poster?.url).toBe(`blob:${POSTER_KEY}`);
+      expect(inputs).toHaveLength(2);
+      expect(stores).toHaveLength(1);
+      await after.stop();
+    });
   });
 
   it("keeps the last good frame and records a code when a renderer is not published", async () => {

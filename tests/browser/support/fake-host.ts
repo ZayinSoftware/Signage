@@ -285,7 +285,7 @@ export const FAKE_SETTINGS = Object.freeze({
     backgroundMode: "blurred",
     blurPixels: 20,
   },
-  rendererInputVersion: "1.0.0",
+  rendererInputVersion: "1.1.0",
   timezone: "America/Chicago",
   uploads: {
     batchMaxFiles: 20,

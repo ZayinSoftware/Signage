@@ -16,6 +16,7 @@ package and its install into Ekklesia are proven by the workflow's own gate: doc
 from __future__ import annotations
 
 import base64
+import dataclasses
 import gzip
 import hashlib
 import importlib.util
@@ -1746,6 +1747,7 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(checked.stdout, "")
 
     def test_only_an_administrator_verifies_the_rulesets_and_finalize_needs_them(self) -> None:
+        # GitHub writes the times for the administrator in their own time zone; the record holds UTC.
         record = json.loads(self.fixture.verified_rulesets)
         self.assertEqual(record, [{"id": 6, "updatedAt": "2026-01-01T00:00:00.000Z", "holds": ["creation"]},
                                   {"id": 7, "updatedAt": "2026-01-01T00:00:00.000Z", "holds": ["deletion", "update"]}])
@@ -1770,6 +1772,7 @@ class ReleaseTest(unittest.TestCase):
             "no record": "",
             "not a record": "verified",
             "a record of no rulesets": "[]",
+            "a record that names no moment": '[{"id":6,"updatedAt":"yesterday","holds":["creation"]}]',
             "a record of other kinds": '[{"id":6,"updatedAt":"2026-01-01T00:00:00.000Z","holds":["required_signatures"]}]',
         }
         for case, value in unverified.items():
@@ -2164,6 +2167,25 @@ class GitHubClientTest(unittest.TestCase):
         self.assertEqual(raised.exception.status, 403)
         self.assertIsNone(release_github.api(self.client.anonymous(), "GET", f"/attestations/sha256:{'0' * 64}",
                                              accept_404=True))
+
+    def test_a_draft_keeps_its_tag_only_while_every_edit_names_it(self) -> None:
+        draft = self.fake.add_release("v0.3.0")
+        state = {"tag": "v0.3.0"}
+        edit = lambda fields: release_github.api(self.client, "PATCH", f"/releases/{draft['id']}", fields)  # noqa: E731
+        self.assertEqual(edit(release_tool.draft_edit(state, {"target_commitish": "main"}))["tag_name"], "v0.3.0")
+        self.assertRegex(edit({"target_commitish": "main"})["tag_name"], "^untagged-")
+        with self.assertRaises(release_github.ServerError):
+            edit({"draft": False})
+        self.assertEqual(edit(release_tool.draft_edit(state, {"draft": False}))["tag_name"], "v0.3.0")
+
+    def test_a_rulesets_time_is_one_moment_whoever_reads_it(self) -> None:
+        administrator = dataclasses.replace(self.client, token=ADMIN_TOKEN)
+        times = [release_github.api(client, "GET", "/rulesets/6")["updated_at"] for client in (administrator, self.client)]
+        self.assertEqual(times, ["2025-12-31T18:00:00.000-06:00", "2026-01-01T00:00:00.000Z"])
+        self.assertEqual(*map(release_tool.moment_of, times))
+        self.assertNotEqual(*map(release_tool.moment_of, ("2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.001Z")))
+        for value in (None, 7, "", "yesterday", "2026-01-01T00:00:00.000"):  # the last names no time zone
+            self.assertIsNone(release_tool.moment_of(value))
 
     def test_the_credential_goes_only_to_the_api_and_upload_hosts(self) -> None:
         release = self.fake.add_release("v0.3.0")

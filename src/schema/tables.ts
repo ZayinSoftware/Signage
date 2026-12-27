@@ -416,11 +416,17 @@ export const selections = moduleTable(
     itemId: text("item_id").notNull(),
     /** Changes whenever the payload changes and the item stays the same thing. */
     itemRevision: text("item_revision").notNull(),
+    /** What its provider calls it, for the people who manage screens. Null when the provider gave no
+     * name (ADR 0018). */
+    itemLabel: text("item_label"),
     /** Which renderer draws this. Signage never imports it; the display asks the host to mount it. */
     rendererContributionId: text("renderer_contribution_id"),
     rendererContributionVersion: text("renderer_contribution_version"),
     /** Opaque presentation values the provider itself supplied to its own renderer. */
     presentation: jsonb("presentation"),
+    /** The pictures the provider's item is drawn with: names, revisions and sizes, never an address
+     * (ADR 0018). Null for an item without any. */
+    pictures: jsonb("pictures"),
     durationMs: integer("duration_ms").notNull(),
     resolvedAt: instant("resolved_at").notNull().defaultNow(),
     startedAt: instant("started_at"),

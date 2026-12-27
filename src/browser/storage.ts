@@ -75,11 +75,22 @@ export function createMemoryStore(): SignageLocalStore {
   };
 }
 
-export function createMemoryMediaCache(): SignageMediaCache {
-  const stored = new Map<string, string>();
+/** How long {@link createMemoryMediaCache} uses an address again: well inside the fifteen minutes the
+ * platform gives one by default. */
+export const SIGNAGE_ADDRESS_REUSE_MS = 5 * 60_000;
+
+/** Remembers each slide's address, never its bytes: for the Dashboard's preview, which is always online
+ * and wants no copy. An address stops working, so it is forgotten in good time and the next state's
+ * fresh one is used instead. */
+export function createMemoryMediaCache(now: () => number = Date.now): SignageMediaCache {
+  const stored = new Map<string, { readonly atMs: number; readonly url: string }>();
   return {
     count: () => Promise.resolve(stored.size),
-    find: (key: string) => Promise.resolve(stored.get(key)),
+    find(key: string): Promise<string | undefined> {
+      const entry = stored.get(key);
+      const usable = entry !== undefined && now() - entry.atMs < SIGNAGE_ADDRESS_REUSE_MS;
+      return Promise.resolve(usable ? entry.url : undefined);
+    },
     prune(keep: readonly string[]): Promise<void> {
       const retained = new Set(keep);
       for (const key of [...stored.keys()]) {
@@ -93,7 +104,7 @@ export function createMemoryMediaCache(): SignageMediaCache {
       // Holds plain URLs, nothing the browser has to be given back.
     },
     store(key: string, url: string): Promise<string | undefined> {
-      stored.set(key, url);
+      stored.set(key, { atMs: now(), url });
       return Promise.resolve(url);
     },
   };
@@ -159,6 +170,23 @@ export function createBrowserStore(scope: typeof globalThis = globalThis): Signa
   };
 }
 
+/** The longest one download may take. A connection that dies without saying so would otherwise keep it
+ * open, and everything that waits for the same bytes with it. Given up, it is tried again with the
+ * next state's fresh address. */
+export const SIGNAGE_DOWNLOAD_LIMIT_MS = 2 * 60_000;
+
+async function withinDownloadLimit<Result>(
+  download: (signal: AbortSignal) => Promise<Result>,
+): Promise<Result> {
+  const limit = new AbortController();
+  const timer = setTimeout(() => limit.abort(), SIGNAGE_DOWNLOAD_LIMIT_MS);
+  try {
+    return await download(limit.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Image bytes held in this page's memory, for a browser that offers no Cache Storage — a display
  * opened over plain `http://` on a LAN address is not a secure context, and gets none.
@@ -199,12 +227,14 @@ function createPageMediaCache(fetchFn: typeof fetch): SignageMediaCache {
     },
     async store(key: string, url: string): Promise<string | undefined> {
       try {
-        const response = await fetchFn(url);
-        // The same rule as Cache Storage: only a complete, successful response is kept.
-        if (!response.ok || response.status !== 200) {
+        const blob = await withinDownloadLimit(async (signal) => {
+          const response = await fetchFn(url, { signal });
+          // The same rule as Cache Storage: only a complete, successful response is kept.
+          return response.ok && response.status === 200 ? await response.blob() : undefined;
+        });
+        if (blob === undefined) {
           return undefined;
         }
-        const blob = await response.blob();
         forget(key);
         const local = URL.createObjectURL(blob);
         objectUrls.set(key, local);
@@ -337,15 +367,21 @@ export function createBrowserMediaCache(scope: typeof globalThis = globalThis): 
         return undefined;
       }
       try {
-        const response = await fetchFn(url);
-        // Only a complete, successful response is stored. A `404` or a redirect replayed later as a
-        // slide would be worse than having nothing cached.
-        if (!response.ok || response.status !== 200) {
+        const stored = await withinDownloadLimit(async (signal) => {
+          const response = await fetchFn(url, { signal });
+          // Only a complete, successful response is stored. A `404` or a redirect replayed later as a
+          // slide would be worse than having nothing cached.
+          if (!response.ok || response.status !== 200) {
+            return false;
+          }
+          // Stored under the *stable* key, so the next refresh's freshly signed URL finds these
+          // bytes instead of downloading them again.
+          await cache.put(cacheRequest(key), response.clone());
+          return true;
+        });
+        if (!stored) {
           return undefined;
         }
-        // Stored under the *stable* key, so the next refresh's freshly signed URL finds these
-        // bytes instead of downloading them again.
-        await cache.put(cacheRequest(key), response.clone());
         // New bytes under this key: the URL for the old ones is given back before one is made.
         forget(cacheRequest(key));
         return localUrl(cache, cacheRequest(key));

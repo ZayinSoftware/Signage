@@ -1277,6 +1277,13 @@ def ensure_ref(env: Environment, ref: str, commit: str, on_server: str | None) -
     return "created"
 
 
+def draft_edit(state: dict, fields: dict) -> dict:
+    """An edit of this release's draft. GitHub keeps a draft's tag only while every edit of it names the
+    tag: one without `tag_name`, whether of its notes, its target or its publication, may leave the draft
+    `untagged-<hash>`, which no lookup by tag finds. So every edit names the tag again."""
+    return {**fields, "tag_name": state["tag"]}
+
+
 def current_drafts(env: Environment, tag: str, settle: Settle) -> list[dict]:
     """The version's drafts as GitHub lists them now. GitHub's list can lag a write, so more than one
     is read again a few times before it is refused as drafts a person made."""
@@ -1300,7 +1307,7 @@ def ensure_draft(env: Environment, state: dict, settle: Settle) -> dict:
         # (its token is read-only), so this is where they are found. Typed inputs win over both.
         keep = state["notes"]["source"] != "inputs" and (draft.get("body") or "").strip() != ""
         updated = github.api(env.github, "PATCH", f"/releases/{draft['id']}",
-                             {"prerelease": state["prerelease"]} if keep else fields)
+                             draft_edit(state, {"prerelease": state["prerelease"]} if keep else fields))
         return updated if isinstance(updated, dict) else draft
     if len(existing) > 1:
         raise Refused([f"{len(existing)} draft releases name {state['tag']}. Delete all but one on GitHub, then run again."])
@@ -1420,7 +1427,7 @@ def record(env: Environment, out: Path, actors: Actors, app_id: int | None, sett
     draft = ensure_draft(env, state, settle)
     branch = ensure_ref(env, branch_ref, state["commit"], refs.get(branch_ref))
     tag = ensure_ref(env, tag_ref, state["commit"], refs.get(tag_ref))
-    github.api(env.github, "PATCH", f"/releases/{draft['id']}", {"target_commitish": state["commit"]})
+    github.api(env.github, "PATCH", f"/releases/{draft['id']}", draft_edit(state, {"target_commitish": state["commit"]}))
     ready = ensure_assets(env, draft["id"], state, out, renew_manifest=True,
                           tolerated=frozenset({AUTHORIZATION_BUNDLE}))
     read_back(env, ready, state, recorded)
@@ -1878,12 +1885,23 @@ def branch_rules(env: Environment, ref: str) -> list[dict]:
     return [rule for rule in rules if isinstance(rule, dict)] if isinstance(rules, list) else []
 
 
+def moment_of(value: object) -> datetime.datetime | None:
+    """The moment one of GitHub's times names, or None when it names none. GitHub writes a ruleset's times
+    in the reader's time zone: an administrator may read `10:59:23.088-06:00` where the release App reads
+    `16:59:23.088Z`, the same moment. So they are compared as moments, never as text."""
+    try:
+        moment = datetime.datetime.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        return None
+    return moment if moment is not None and moment.tzinfo is not None else None
+
+
 def verify_rulesets(env: Environment, app_id: int | None) -> tuple[list[dict], list[str]]:
     """`release.py rulesets`, run by a repository administrator, the only credential GitHub shows who may
     bypass a ruleset (the release App's sees only whether it may itself). Reads the rulesets that
     protect `release-authorization/v*` and returns the record `finalize` trusts: each ruleset whose
     creation rule only the release App bypasses, or whose update and deletion rules nobody bypasses, with
-    the time GitHub last changed it. Problems instead when they do not protect the kept copy as ADR 0016
+    the time GitHub last changed it, in UTC. Problems instead when they do not protect the kept copy as ADR 0016
     decision 5 needs."""
     if app_id is None:
         return [], ["RELEASE_APP_ID must be the release App's numeric ID."]
@@ -1912,14 +1930,17 @@ def verify_rulesets(env: Environment, app_id: int | None) -> tuple[list[dict], l
             problems.append(f"This credential is not shown who may bypass {named}: run this with a repository "
                             "administrator's.")
             continue
-        if not isinstance(ruleset.get("updated_at"), str) or not ruleset["updated_at"]:
+        changed_at = moment_of(ruleset.get("updated_at"))
+        if changed_at is None:
             problems.append(f"GitHub does not say when {named} was last changed.")
             continue
         only_app = len(bypass) == 1 and isinstance(bypass[0], dict) and bypass[0].get("actor_type") == "Integration" \
             and bypass[0].get("actor_id") == app_id
         holds = sorted(kind for kind in restricts if (only_app if kind == "creation" else not bypass))
         if holds:
-            record.append({"id": ruleset_id, "updatedAt": ruleset["updated_at"], "holds": holds})
+            # In UTC, so the record is the same whoever prints it, wherever they are.
+            in_utc = changed_at.astimezone(datetime.timezone.utc).isoformat(timespec="milliseconds")
+            record.append({"id": ruleset_id, "updatedAt": in_utc.replace("+00:00", "Z"), "holds": holds})
     held = {kind for entry in record for kind in entry["holds"]}
     if "creation" not in held:
         problems.append(f"No ruleset stops anyone but the release App creating {ref}: one restricting creation, "
@@ -1942,7 +1963,7 @@ def verified_rulesets() -> dict[int, dict] | None:
     kinds = {kind for kind, _ in KEPT_COPY_RULES}
     record: dict[int, dict] = {}
     for entry in listed:
-        if not isinstance(entry, dict) or type(entry.get("id")) is not int or not isinstance(entry.get("updatedAt"), str) \
+        if not isinstance(entry, dict) or type(entry.get("id")) is not int or moment_of(entry.get("updatedAt")) is None \
                 or not isinstance(entry.get("holds"), list) or not set(entry["holds"]) <= kinds:
             return None
         record[entry["id"]] = entry
@@ -1980,7 +2001,7 @@ def kept_copy_rule_problems(env: Environment, version: str) -> list[str]:
         ruleset = views[ruleset_id]
         if not isinstance(ruleset, dict):
             continue
-        if ruleset.get("updated_at") != entry["updatedAt"]:
+        if moment_of(ruleset.get("updated_at")) != moment_of(entry["updatedAt"]):
             named = f'Ruleset "{ruleset.get("name")}" changed after a repository administrator verified it.'
             if named not in changed:
                 changed.append(named)
@@ -2139,12 +2160,12 @@ def finalize(env: Environment, out: Path, actors: Actors, settle: Settle, sealed
     # Publish it, moving GitHub's latest release forward only.
     if ready.get("draft"):
         latest = github.api(env.github, "GET", "/releases/latest", accept_404=True)
-        github.api(env.github, "PATCH", f"/releases/{release['id']}", {
+        github.api(env.github, "PATCH", f"/releases/{release['id']}", draft_edit(state, {
             "draft": False,
             "make_latest": make_latest(state["version"], prerelease,
                                        latest.get("tag_name") if isinstance(latest, dict) else None),
             "prerelease": prerelease,
-        })
+        }))
 
     # Read it back as anyone would, until GitHub reports it published and immutable, then verify its
     # authorization over what anyone downloads, as an installer does.
