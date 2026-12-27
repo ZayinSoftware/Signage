@@ -8,7 +8,7 @@
 > unfinished versions ([One release at a time](#one-release-at-a-time)), and `abandon`, which deletes
 > the leftover draft of a version that record resolves. `abandon` refuses every run too. `prepare`,
 > `record`, `authorize`, `finalize` and `abandon` take Ekklesia's release authorization code from the released Core
-> `ci/platform.env` pins, `v0.2.12`.
+> `ci/platform.env` pins, `v0.2.13`.
 
 A Signage release is made by one manually started workflow, **Release Signage**
 (`.github/workflows/release.yml`), run by a listed maintainer. It sets the version, proves the result,
