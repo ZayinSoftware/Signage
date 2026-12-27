@@ -373,11 +373,13 @@ python3 ci/release.py rulesets
 It refuses, and prints no value, unless a ruleset restricts creating `release-authorization/v*` with the
 release App as its only bypass actor, and rulesets with no bypass at all restrict updating and deleting
 it. Otherwise it prints one line: each such ruleset, what it was checked for, and when GitHub last
-changed it. Set that line as the variable, for example with
+changed it, in UTC. Set that line as the variable, for example with
 `gh variable set SIGNAGE_RELEASE_AUTHORIZATION_RULESETS --env release --body '<the line>'`.
 
 `finalize` compares each ruleset's last change with the line. Any change to one of them, its bypass
 list included, makes `finalize` refuse until an administrator verifies them again and sets the new line.
+It compares the moment, not the text: GitHub writes a ruleset's times in the reader's time zone, so an
+administrator and the App read the same change differently.
 
 ## Testing the automation
 
