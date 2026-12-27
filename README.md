@@ -79,7 +79,7 @@ Ekklesia's module-development packages (`@ekklesia/module-sdk`, `@ekklesia/modul
 `@ekklesia/module-pack`, `@ekklesia/typescript-config`) come from Ekklesia's public package registry.
 The committed `.npmrc` points the `@ekklesia` scope at it, and reading it needs **no token** and no
 login (platform ADRs 0053 and 0054); never add a credential to that file. Everything else comes from
-the public npm registry. `package.json` takes the Ekklesia packages as `^0.2.12` ranges, except
+the public npm registry. `package.json` takes the Ekklesia packages as `^0.2.13` ranges, except
 `@ekklesia/module-pack`, which is pinned exactly; `pnpm-lock.yaml` pins every package's exact version
 and integrity, so always install with `--frozen-lockfile` unless you mean to change a dependency.
 
@@ -87,8 +87,9 @@ and integrity, so always install with `--frozen-lockfile` unless you mean to cha
 exempts exactly the Ekklesia package train in the lockfile from pnpm's minimum release age, and keeps
 one narrowly scoped advisory override. It does not make Signage part of any other workspace.
 
-Signage requires **Ekklesia 0.2.12 or newer, before 0.3.0** (`compatibility.platform` `>=0.2.12 <0.3.0`).
-0.2.12 is the first Ekklesia published from GitHub, so it is the oldest one CI can install Signage into.
+Signage requires **Ekklesia 0.2.13 or newer, before 0.3.0** (`compatibility.platform` `>=0.2.13 <0.3.0`).
+0.2.13 is the first Ekklesia whose installer can verify a release (platform #390), so it is the oldest one
+that can install a released Signage.
 It reads manifest version 10 and provides the Module Database ABI v1 (platform ADR 0050), which Signage
 uses. The range stops before 0.3.0 until Signage has been tested on that line (platform #153).
 `compatibility.moduleSdk` (`>=0.2.6 <0.3.0`) is the oldest Module SDK whose API Signage's code uses.

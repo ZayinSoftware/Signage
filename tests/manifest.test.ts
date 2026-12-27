@@ -77,8 +77,8 @@ describe("Signage module manifest", () => {
     const manifest = await readManifest();
 
     // Version 10 classifies every permission and bucket (platform ADR 0078). The platform range starts
-    // at 0.2.12, the first Ekklesia published from GitHub and the oldest one CI can install Signage
-    // into (ci/platform.env). It ends before 0.3.0, the next minor line, which Signage has not been
+    // at 0.2.13, the first Ekklesia whose installer can verify a release, so the oldest one that can
+    // install Signage's (platform #390, ci/platform.env). It ends before 0.3.0, the next minor line, which Signage has not been
     // tested on yet (Stage 2 plan decision D3; platform #153). The Module SDK range is the oldest SDK
     // whose API Signage's code uses (it built against 0.2.6); at runtime the SDK is the platform's own
     // version.
@@ -91,7 +91,7 @@ describe("Signage module manifest", () => {
     expect(SIGNAGE_VERSION).toBe(packageVersion);
     expect(manifest.compatibility).toEqual({
       moduleSdk: ">=0.2.6 <0.3.0",
-      platform: ">=0.2.12 <0.3.0",
+      platform: ">=0.2.13 <0.3.0",
     });
   });
 
