@@ -1,23 +1,17 @@
 # Releasing Signage
 
-> **Publishing is not enabled yet.** Release Signage's first step refuses every run, dry runs included,
-> until the maintainer enables publishing (Ekklesia ADR 0105 §3). [ADR 0016](architecture/decisions/0016-github-native-releases-with-a-signed-release-authorization.md)
-> decides how Signage releases on GitHub, and lands in slices. This page describes what is implemented:
-> the GitHub calls, Signage's own release App, the release manifest, `verify`, the signed release
-> authorization (`authorize`, and `finalize` keeping and verifying it), the maintainer's record of
-> unfinished versions ([One release at a time](#one-release-at-a-time)), and `abandon`, which deletes
-> the leftover draft of a version that record resolves. `abandon` refuses every run too. `prepare`,
-> `record`, `authorize`, `finalize` and `abandon` take Ekklesia's release authorization code from the released Core
-> `ci/platform.env` pins, `v0.2.12`.
-
 A Signage release is made by one manually started workflow, **Release Signage**
 (`.github/workflows/release.yml`), run by a listed maintainer. It sets the version, proves the result,
 packages it, and records and publishes the GitHub release with its six files. There is no version-bump pull
 request, nobody tags by hand, and nothing follows a release: `main` always states `0.0.0-development`,
 and a released version exists only in its release commit, on `release/v<version>`, under the tag, and in
 the published release. [ADR 0009](architecture/decisions/0009-one-workflow-releases.md) records the
-release process, Ekklesia's own (platform ADR 0070) applied to Signage; ADR 0016 how it releases on
-GitHub; [ADR 0010](architecture/decisions/0010-versions-come-from-releases-not-main.md) where versions come from.
+release process, Ekklesia's own (platform ADR 0070) applied to Signage;
+[ADR 0016](architecture/decisions/0016-github-native-releases-with-a-signed-release-authorization.md) how
+it releases on GitHub, with its own release App and a signed release authorization;
+[ADR 0010](architecture/decisions/0010-versions-come-from-releases-not-main.md) where versions come from.
+`prepare`, `record`, `authorize`, `finalize` and `abandon` take Ekklesia's release authorization code
+from the released Core `ci/platform.env` pins, `v0.2.12`.
 
 ## Make a release
 
@@ -335,8 +329,9 @@ If anyone may have installed from that tag, do not clear it: release the next ve
 
 ## Settings the release needs
 
-The maintainer makes these before the first release; nothing in the workflow configures them
-(ADR 0016, Consequences).
+The maintainer made these before publishing was enabled, and keeps them; nothing in the workflow
+configures them (ADR 0016, Consequences). A dry run needs only the first and the last; a release needs
+every one.
 
 | Where | What | Needs |
 | --- | --- | --- |

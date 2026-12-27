@@ -1,11 +1,5 @@
 name: Release Signage
 
-# PUBLISHING IS NOT ENABLED YET (Ekklesia ADR 0105 §3, Signage ADR 0016 decision 8). The first step of
-# `prepare`, and of `abandon`, stops every run, dry runs included, until the maintainer enables
-# publishing. The release landed in reviewed slices: the calls to GitHub and Signage's own release App,
-# the release manifest and `verify`, then the release authorization (`authorize`, and `finalize`
-# keeping and verifying it), then the maintainer's record of unfinished versions and `abandon`.
-
 # One manually started workflow makes a whole Signage release (docs/releasing.md, ADR 0009, ADR 0010,
 # ADR 0016), modelled on Ekklesia's "Release Ekklesia": it checks the version against the release tags
 # and the published releases, writes it into a release commit, proves the result, and records and
@@ -145,11 +139,6 @@ jobs:
       # Names this job's stacks, so its cleanup removes exactly these (the platform's ci-project.sh).
       EKKLESIA_CI_JOB_KEY: signage-release
     steps:
-      - name: Publishing is not enabled on GitHub yet
-        run: |
-          echo "::error::publishing is not enabled on GitHub yet (see the note at the top of release.yml)"
-          exit 1
-
       - name: Check out repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -667,11 +656,6 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Publishing is not enabled on GitHub yet
-        run: |
-          echo "::error::publishing is not enabled on GitHub yet (see the note at the top of release.yml)"
-          exit 1
-
       # Abandon deletes, and a dry run changes nothing: the two inputs are never combined. Refused
       # before anything else, so no credential exists (`release.py abandon` refuses it too).
       - name: Refuse a dry run

@@ -36,8 +36,8 @@ last_step="$(grep -n -- "      - name:" <<<"$job" | tail -1 | cut -d: -f1 || tru
 check '[[ -n "$job" ]]' "the workflow has an integration job"
 first_release_step="$(awk '/^  prepare:$/ { inside = 1 } inside && /^      - name:/ { print; exit }' "$release_workflow")"
 first_abandon_step="$(awk '/^  abandon:$/ { inside = 1 } inside && /^      - name:/ { print; exit }' "$release_workflow")"
-check 'grep -q "Publishing is not enabled on GitHub yet" <<<"$first_release_step" && grep -q "Publishing is not enabled on GitHub yet" <<<"$first_abandon_step"' \
-  "publishing stays disabled: the first step of the release, and of abandon, refuses every run"
+check '! grep -qi "publishing is not enabled" "$release_workflow" && grep -q "name: Check out repository$" <<<"$first_release_step" && grep -q "name: Refuse a dry run$" <<<"$first_abandon_step"' \
+  "publishing is enabled (ADR 0016 decision 8): a release starts with its checkout, and abandon by refusing a dry run"
 check '! grep -q "if: false" <<<"$job"' "the integration job is enabled"
 check 'grep -q "EKKLESIA_CI_JOB_KEY: signage-integration-\${{ matrix.platform }}" <<<"$job"' "each integration leg names its stacks with its own key"
 check 'grep -q "name: integration$" <<<"$aggregate" && grep -q "needs: integration-platforms" <<<"$aggregate" && grep -q "if: always()" <<<"$aggregate"' \
