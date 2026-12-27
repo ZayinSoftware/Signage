@@ -120,6 +120,23 @@ function state(overrides: Partial<DisplayChannelStateView> = {}): DisplayChannel
   };
 }
 
+const TIMELINE = {
+  eligibleFromMs: null,
+  eligibleUntilMs: null,
+  id: "timeline-1",
+  revision: 1,
+  slots: [
+    {
+      eligibleFromMs: null,
+      eligibleUntilMs: null,
+      enabled: true,
+      estimatedDurationMs: 5000,
+      id: "slot-1",
+      position: 0,
+    },
+  ],
+};
+
 /** Nothing is current, and why. */
 function empty(emptyBecause: DisplayPlayback["emptyBecause"]): DisplayChannelStateView {
   const base = state({ current: null, selections: [] });
@@ -447,23 +464,6 @@ describe("display controller", () => {
         await settle();
       };
     }
-
-    const TIMELINE = {
-      eligibleFromMs: null,
-      eligibleUntilMs: null,
-      id: "timeline-1",
-      revision: 1,
-      slots: [
-        {
-          eligibleFromMs: null,
-          eligibleUntilMs: null,
-          enabled: true,
-          estimatedDurationMs: 5000,
-          id: "slot-1",
-          position: 0,
-        },
-      ],
-    };
 
     it("draws a slide from its own copy, fetched once whatever address comes next", async () => {
       const { host, inputs, media, stores } = setup();
@@ -942,6 +942,217 @@ describe("display controller", () => {
     await settle();
     expect(root.dataset.slate).toBe("false");
     await controller.stop();
+  });
+
+  it("takes down a slide that is over, when the one that follows can't be drawn here", async () => {
+    const host = createFakeHost({ contributions: [], permissions: [], routes: [] });
+    const controller = build({ host, telemetry: false });
+    await controller.start();
+    await controller.apply(state());
+    await settle();
+
+    const current = contributionSelection("sel-2", 1);
+    const over = { ...nativeSelection("sel-1"), withdrawn: true };
+    await controller.apply(state({ current, selections: [current, over] }));
+    await settle();
+
+    expect(controller.diagnostics().renderedSelectionId).toBeUndefined();
+    expect(root.dataset.slate).toBe("true");
+    await controller.stop();
+  });
+
+  it("leaves a slide up until its end, when only its new words can't be drawn", async () => {
+    const renderer = {
+      capability: "signage.slide-renderer",
+      id: "fixture.announcements.slide",
+      version: "1.0.0",
+    };
+    const host = createFakeHost({
+      contributions: [renderer],
+      mount: (options) => ({
+        contributionId: options.contributionId,
+        mounted: true,
+        unmount: () => Promise.resolve(),
+        update: () => Promise.reject(new Error("renderer exploded")),
+        version: "1.0.0",
+      }),
+      permissions: [],
+      routes: [],
+    });
+    const controller = build({ host, telemetry: false });
+    await controller.start();
+    await controller.apply(state({ current: contributionSelection("sel-1", 1) }));
+
+    // Taken down in the middle of its slide.
+    const current = { ...contributionSelection("sel-1", 2), withdrawn: true };
+    await controller.apply(state({ current }));
+    await settle();
+
+    expect(controller.diagnostics().unusableSelectionIds).toEqual(["sel-1"]);
+    expect(controller.diagnostics().renderedSelectionId).toBe("sel-1");
+    expect(root.dataset.slate).toBe("false");
+    await controller.stop();
+  });
+
+  it("lets the newest state win while an older one is still taking a slide down", async () => {
+    const shown = contributionSelection("sel-1", 1);
+    const over = { ...shown, withdrawn: true };
+    const undrawable = {
+      ...contributionSelection("sel-2", 1),
+      renderer: { ...shown.renderer, contributionId: "not.published" },
+    };
+    const failed = { ...empty("content-failed"), selections: [over] };
+    const broken = state({ current: undrawable, selections: [undrawable, over] });
+    const black = empty("nothing-now");
+    const next = state({ current: nativeSelection("sel-3") });
+    for (const [older, newer] of [
+      [failed, black],
+      [failed, next],
+      [broken, black],
+      [broken, next],
+    ] as const) {
+      let unmounted: () => void = () => undefined;
+      const store = createMemoryStore();
+      const host = createFakeHost({
+        contributions: [
+          {
+            capability: "signage.slide-renderer",
+            id: "fixture.announcements.slide",
+            version: "1.0.0",
+          },
+        ],
+        mount: (options) => ({
+          contributionId: options.contributionId,
+          mounted: true,
+          unmount: () =>
+            new Promise((resolve) => {
+              unmounted = resolve;
+            }),
+          update: () => Promise.resolve(),
+          version: "1.0.0",
+        }),
+        permissions: [],
+        routes: [],
+      });
+      const controller = build({ host, store, telemetry: false });
+      await controller.start();
+      await controller.apply(state({ current: shown }));
+
+      const taking = controller.apply(older);
+      await settle();
+      const newest = controller.apply(newer);
+      await settle();
+      unmounted();
+      await Promise.all([taking, newest]);
+      await settle();
+
+      expect(root.dataset.slate).toBe("false");
+      expect(controller.diagnostics().renderedSelectionId).toBe(newer.current?.id);
+      const { currentSelectionId, emptyBecause } = newer.playback;
+      expect(await store.read("last-known-good")).toMatchObject({
+        playback: { currentSelectionId, emptyBecause },
+      });
+      await controller.stop();
+    }
+  });
+
+  describe("when it starts without a network and its slide can't be drawn", () => {
+    /** Shows this once with a network, and starts again without one. */
+    async function restart(shown: DisplayChannelStateView, host = noAnswers()) {
+      const store = createMemoryStore();
+      const before = build({ host, store, telemetry: false });
+      await before.start();
+      await before.apply(shown);
+      await settle();
+      expect(before.diagnostics().renderedSelectionId).toBe("sel-1");
+      await before.stop();
+      // The bytes of its picture are gone, too: this screen's storage was cleared.
+      root = document.createElement("div");
+      const after = build({ host, store, telemetry: false });
+      const started = after.start();
+      await settle();
+      return { after, started };
+    }
+
+    /** The server never answers. */
+    function noAnswers(
+      mount?: NonNullable<Parameters<typeof createFakeHost>[0]>["mount"],
+    ): ReturnType<typeof createFakeHost> {
+      const renderer = {
+        capability: "signage.slide-renderer",
+        id: "fixture.announcements.slide",
+        version: "1.0.0",
+      };
+      return createFakeHost({
+        contributions: [renderer],
+        permissions: [],
+        routes: [],
+        ...(mount === undefined ? {} : { mount }),
+      });
+    }
+
+    it.each([
+      "playing",
+      "paused",
+    ])("shows the slate while %s, and the slide once the server is back", async (transport) => {
+      const base = state({ timeline: TIMELINE });
+      const shown = { ...base, playback: { ...base.playback, transport } };
+      const { after, started } = await restart(shown);
+      await started;
+
+      expect(after.diagnostics().renderedSelectionId).toBeUndefined();
+      expect(root.dataset.slate).toBe("true");
+
+      // The same slide, and its picture can be fetched again.
+      await after.apply(shown);
+      await settle();
+      expect(after.diagnostics().renderedSelectionId).toBe("sel-1");
+      expect(root.dataset.slate).toBe("false");
+      await after.stop();
+    });
+
+    it("shows the slate when its module's renderer fails, unless the server spoke meanwhile", async () => {
+      const current = contributionSelection("sel-1", 1);
+      for (const serverSpeaks of [false, true]) {
+        let mounts = 0;
+        let fail: () => void = () => undefined;
+        const host = noAnswers((options) => {
+          mounts += 1;
+          return mounts > 1
+            ? new Promise((_resolve, reject) => {
+                fail = () => reject(new Error("renderer exploded"));
+              })
+            : {
+                contributionId: options.contributionId,
+                mounted: true,
+                unmount: () => Promise.resolve(),
+                update: () => Promise.resolve(),
+                version: "1.0.0",
+              };
+        });
+        const { after, started } = await restart(state({ current, timeline: TIMELINE }), host);
+        if (serverSpeaks) {
+          await after.apply(empty("nothing-now"));
+        }
+        fail();
+        await started;
+        await settle();
+
+        expect(root.dataset.slate).toBe(serverSpeaks ? "false" : "true");
+        if (!serverSpeaks) {
+          // With a network it gets one more try, and not one for every state.
+          for (let count = 0; count < 3; count += 1) {
+            const applied = after.apply(state({ current, timeline: TIMELINE }));
+            await settle();
+            fail();
+            await applied;
+          }
+          expect(mounts).toBe(3);
+          expect(root.dataset.slate).toBe("true");
+        }
+        await after.stop();
+      }
+    });
   });
 
   it("covers the output for a blackout while the frame underneath stays prepared", async () => {

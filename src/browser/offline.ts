@@ -427,8 +427,7 @@ export function snapshotFrom(input: {
 }
 
 /** The same snapshot with the server's latest answers in it, for a state that has nothing to show:
- * where the timeline was is still what a display continues from, but not with what was taken down.
- * While a new timeline is still being asked there is no reason yet, and the last one stands. */
+ * where the timeline was is still what a display continues from, but not with what was taken down. */
 export function withLatestAnswers(
   snapshot: OfflineSnapshot,
   latest: {
@@ -442,7 +441,7 @@ export function withLatestAnswers(
     playback: {
       ...snapshot.playback,
       blackout: latest.blackout,
-      emptyBecause: latest.emptyBecause ?? snapshot.playback.emptyBecause ?? null,
+      emptyBecause: latest.emptyBecause,
     },
     selections: latest.selections.map(withoutDeliveryUrls),
   };

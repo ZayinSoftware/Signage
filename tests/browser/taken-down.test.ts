@@ -610,19 +610,25 @@ describe("something that is taken down or changed", () => {
     let root: HTMLElement;
     let local: ReturnType<typeof createMemoryStore>;
     let reachable: boolean;
+    let drawable: boolean;
     let due: (() => void) | undefined;
     let waits: number[];
+    /** Every timer that is armed, by its handle, and when it goes off. */
+    let armed: Map<unknown, { readonly atMs: number; readonly handler: () => void }>;
 
     beforeEach(() => {
       waits = [];
+      armed = new Map();
       announcements.setItems([WELCOME]);
       root = document.createElement("div");
       local = createMemoryStore();
       reachable = true;
+      drawable = true;
       due = undefined;
     });
 
-    /** A real display, answered by the real server for as long as that is reachable. */
+    /** A real display, answered by the real server for as long as that is reachable. Its module's
+     * renderer works for as long as `drawable` says. */
     function display() {
       const host = createFakeHost({
         contributions: [
@@ -632,6 +638,16 @@ describe("something that is taken down or changed", () => {
             version: "1.0.0",
           },
         ],
+        mount: ({ contributionId }) =>
+          drawable
+            ? {
+                contributionId,
+                mounted: true,
+                unmount: () => Promise.resolve(),
+                update: () => Promise.resolve(),
+                version: "1.0.0",
+              }
+            : Promise.reject(new Error("renderer exploded")),
         permissions: ["signage.display.view"],
         routes: [],
       });
@@ -654,6 +670,7 @@ describe("something that is taken down or changed", () => {
         },
       });
       return createDisplayController({
+        clearTimer: (handle) => armed.delete(handle),
         context: host.context,
         media: createMemoryMediaCache(),
         newViewerKey: () => "viewer-fixed-key-0001",
@@ -662,6 +679,7 @@ describe("something that is taken down or changed", () => {
         // The last timer armed is the one that matters: the next fetch, or the next look offline.
         setTimer: (handler, delayMs) => {
           due = handler;
+          armed.set(handler, { atMs: clock + delayMs, handler });
           waits.push(delayMs);
           return handler;
         },
@@ -671,6 +689,18 @@ describe("something that is taken down or changed", () => {
 
     async function look(): Promise<void> {
       due?.();
+      await settle();
+    }
+
+    /** Time passes, and everything that was due by then happens. */
+    async function elapse(ms: number): Promise<void> {
+      clock += ms;
+      for (const [handle, { atMs, handler }] of [...armed]) {
+        if (atMs <= clock) {
+          armed.delete(handle);
+          handler();
+        }
+      }
       await settle();
     }
 
@@ -831,6 +861,92 @@ describe("something that is taken down or changed", () => {
       expect(root.dataset.slate).toBe("true");
 
       const after = await expectOffline(controller, { headline: false, slate: true });
+      await after.stop();
+    });
+
+    it("says that content failed once the slide it had kept is over, and brings nothing older back", async () => {
+      // "welcome" was up before "greeting", and nobody took it down.
+      const lastDay = clock + 2 * SLIDE_MS + 1000;
+      announcements.setItems([
+        WELCOME,
+        { ...GREETING, availableUntil: new Date(lastDay).toISOString() },
+      ]);
+      await play();
+      const { activeTimelineId } = await service.snapshot(groupId);
+      const timelineOver = clock + 20 * SLIDE_MS;
+      await store.updateTimeline(activeTimelineId ?? "", { eligibleUntil: new Date(timelineOver) });
+      const controller = display();
+      await controller.start();
+      await settle();
+      await nextSlide();
+      await look();
+      announcements.failNext(1000);
+      await nextSlide();
+      await look();
+      expect(controller.diagnostics().renderedSelectionId).toBeDefined();
+      expect(root.dataset.slate).toBe("false");
+
+      clock = lastDay;
+      await look();
+      expect(root.dataset.slate).toBe("true");
+      // Nor when the server restarts, and has yet to ask.
+      const between = await stateNow();
+      await controller.apply({
+        ...between,
+        playback: { ...between.playback, emptyBecause: null },
+      });
+
+      const after = await expectOffline(controller, { headline: false, slate: true });
+      await elapse(timelineOver - clock);
+      expect(after.diagnostics().renderedSelectionId).toBeUndefined();
+      expect(root.dataset.slate).toBe("false");
+      await after.stop();
+    });
+
+    it("leaves the wall without a network when it is over, though what follows can't be drawn", async () => {
+      const lastDay = new Date(clock + 2 * SLIDE_MS).toISOString();
+      announcements.setItems([WELCOME, { ...GREETING, availableUntil: lastDay }]);
+      await play();
+      const controller = display();
+      await controller.start();
+      await settle();
+      await nextSlide();
+      await look();
+      expect(controller.diagnostics().renderedSelectionId).toBeDefined();
+
+      reachable = false;
+      drawable = false;
+      await elapse(SLIDE_MS + 250);
+      expect(controller.diagnostics().offline).toBe(true);
+      expect(controller.diagnostics().renderedSelectionId).toBeUndefined();
+      expect(root.dataset.slate).toBe("true");
+      await controller.stop();
+    });
+
+    it("goes on with what it can draw, when it restarts without a network and can't draw its slide", async () => {
+      announcements.setItems([WELCOME, GREETING]);
+      await play();
+      const before = display();
+      await before.start();
+      await settle();
+      await nextSlide();
+      await look();
+      const shown = before.diagnostics().renderedSelectionId;
+      await before.stop();
+
+      reachable = false;
+      drawable = false;
+      const after = display();
+      await after.start();
+      await settle();
+      expect(root.dataset.slate).toBe("true");
+      drawable = true;
+
+      await elapse(SLIDE_MS);
+      const { renderedSelectionId } = after.diagnostics();
+      expect(renderedSelectionId).toBeDefined();
+      expect(renderedSelectionId).not.toBe(shown);
+      expect(root.dataset.slate).toBe("false");
       await after.stop();
     });
 

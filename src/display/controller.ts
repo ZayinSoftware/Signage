@@ -183,6 +183,9 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
   /** Selections this display has tried and failed to render. A broken item is skipped rather than
    * retried in a tight loop, which is what keeps one bad slide from becoming a flicker. */
   const unusable = new Set<string>();
+  /** The ones of these that failed without a network. With one they get another try: a picture that
+   * was not stored can be fetched again. */
+  const undrawnOffline = new Set<string>();
   /** Moves on with every state and every offline step. Fetching a slide's bytes takes time, and one
    * that was asked for earlier but arrives later must not go over the newer slide. */
   let renderTurn = 0;
@@ -450,18 +453,28 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
         await takeFrameDown();
       }
       await takeEndedFrameDown(state.selections, state.serverNowMs);
+      if (lastState !== state) {
+        return;
+      }
       if (state.playback.emptyBecause === "content-failed") {
         showSlateIfEmpty();
       }
       // What an outage or a restart resumes from must be this assignment too, never the old one, and
-      // must know what was taken down meanwhile, and that content failed.
-      if (snapshot !== undefined && assignmentOf(snapshot.channel) === assignment) {
-        const { blackout, emptyBecause } = state.playback;
+      // must know what was taken down meanwhile, and that content failed. While a new timeline is
+      // still being asked there is no reason yet, and the last one stands.
+      const resumed =
+        snapshot !== undefined && assignmentOf(snapshot.channel) === assignment
+          ? snapshot
+          : undefined;
+      const { blackout } = state.playback;
+      const emptyBecause = state.playback.emptyBecause ?? resumed?.playback.emptyBecause ?? null;
+      if (resumed && (emptyBecause !== "content-failed" || hasFrame())) {
         await keep(
-          withLatestAnswers(snapshot, { blackout, emptyBecause, selections: state.selections }),
+          withLatestAnswers(resumed, { blackout, emptyBecause, selections: state.selections }),
         );
-      } else if (snapshot !== undefined || state.playback.emptyBecause !== null) {
-        await persist(state);
+      } else if (snapshot !== undefined || emptyBecause !== null) {
+        // Content failed and no good frame outlived it, so there is none to go on from either.
+        await persist({ ...state, playback: { ...state.playback, emptyBecause } });
       }
       scheduleRefresh(state);
       report();
@@ -474,7 +487,10 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
       return;
     }
     if (unusable.has(target.id)) {
-      showSlateIfEmpty();
+      await goWithout(target, state.selections, state.serverNowMs);
+      if (lastState !== state) {
+        return;
+      }
     }
     // Everything else the server sent is staged for later: a reconnect should have nothing left to
     // download, and an outage should have something to continue from. The snapshot is written only
@@ -485,19 +501,46 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
     scheduleRefresh(state);
   }
 
+  function hasFrame(): boolean {
+    return stage?.currentKey() !== undefined;
+  }
+
   /** Something should be on the wall and can't be, and there is no good frame to keep (ADR 0019). */
   function showSlateIfEmpty(): void {
-    if (stage?.currentKey() === undefined) {
+    if (!hasFrame()) {
       stage?.setSlate(true);
+    }
+  }
+
+  /** This should be on the wall now and can't be drawn here. If only its newest words can't, it is
+   * up already, and stays until its end. */
+  async function goWithout(
+    selection: SceneSelection,
+    selections: readonly SceneSelection[],
+    atMs: number,
+  ): Promise<void> {
+    if (selection.id !== renderedSelectionId) {
+      await keepGoodFrameOrSlate(selections, atMs);
+    }
+  }
+
+  async function keepGoodFrameOrSlate(
+    selections: readonly SceneSelection[],
+    atMs: number,
+  ): Promise<void> {
+    const turn = renderTurn;
+    await takeEndedFrameDown(selections, atMs);
+    if (turn === renderTurn) {
+      showSlateIfEmpty();
     }
   }
 
   /** Leaves the wall black. */
   async function takeFrameDown(): Promise<void> {
-    stage?.setSlate(false);
-    await stage?.clear();
     renderedSelectionId = undefined;
     frameAssignment = undefined;
+    stage?.setSlate(false);
+    await stage?.clear();
   }
 
   /** The last good frame stays when nothing follows it, but one that was taken down, or whose time is
@@ -581,14 +624,15 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
       // black wall as with a network.
       await takeFrameDown();
     } else if (resolution.kind === "hold" && resolution.reason !== "slot-not-over") {
-      await takeEndedFrameDown(snapshot.selections, atMs);
-      if (
+      const isFault =
         snapshot.playback.emptyBecause === "content-failed" ||
         snapshot.selections.some(
           (selection) => unusable.has(selection.id) && !isOver(selection, atMs),
-        )
-      ) {
-        showSlateIfEmpty();
+        );
+      if (isFault) {
+        await keepGoodFrameOrSlate(snapshot.selections, atMs);
+      } else {
+        await takeEndedFrameDown(snapshot.selections, atMs);
       }
     } else if (resolution.kind !== "hold") {
       await renderOfflineSelection(resolution.selection, atMs);
@@ -628,14 +672,15 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
       return;
     }
 
-    if (!request) {
-      // Nothing local can draw this. The slot is skipped and the last good frame stays.
-      unusable.add(selection.id);
-      return;
-    }
-    const outcome = await stage.show(request);
-    if (outcome.kind === "failed") {
-      unusable.add(selection.id);
+    const outcome = request === undefined ? undefined : await stage.show(request);
+    if (outcome === undefined || outcome.kind === "failed") {
+      // Nothing local can draw this, so its slot is skipped. If the server has spoken meanwhile, what
+      // it said is what counts.
+      if (turn === renderTurn) {
+        unusable.add(selection.id);
+        undrawnOffline.add(selection.id);
+        await goWithout(selection, snapshot.selections, atMs);
+      }
       return;
     }
     if (outcome.kind !== "superseded") {
@@ -664,6 +709,10 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
 
   function exitOffline(): void {
     offlineActive = false;
+    for (const id of undrawnOffline) {
+      unusable.delete(id);
+    }
+    undrawnOffline.clear();
     if (offlineHandle !== undefined) {
       clearTimer(offlineHandle);
       offlineHandle = undefined;

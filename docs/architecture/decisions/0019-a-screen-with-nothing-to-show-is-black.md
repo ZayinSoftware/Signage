@@ -40,7 +40,7 @@ says so, that is nothing to show.
 The slate keeps its look and its words, and appears only when something should be up, can't be, and there
 is no good frame to keep: a slot's module failed or is gone and no other slot has anything, or this
 screen can't draw the only slide it was given. While a module fails, a good frame that is still valid
-stays, as ADR 0006 says.
+stays, as ADR 0006 says. The same holds without a network.
 
 ### The server says which it is
 
