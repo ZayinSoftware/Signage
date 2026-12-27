@@ -101,7 +101,11 @@ async function describe(
   };
 }
 
-export function registerImageRoutes(http: ModuleHttpRouteRegistrar): void {
+/** `onImageChanged` hears about an image that was edited or deleted, once that is stored. */
+export function registerImageRoutes(
+  http: ModuleHttpRouteRegistrar,
+  onImageChanged: (imageId: string) => void,
+): void {
   http.route({
     method: "GET",
     path: "/images",
@@ -196,6 +200,7 @@ export function registerImageRoutes(http: ModuleHttpRouteRegistrar): void {
           ...(body.folderId === undefined ? {} : { folderId: body.folderId as string | null }),
           store: createSignageStore(context.services.database),
         });
+        onImageChanged(imageId);
         return Response.json({ image: await describe(context, image) });
       });
     },
@@ -214,6 +219,7 @@ export function registerImageRoutes(http: ModuleHttpRouteRegistrar): void {
           storage: context.storage,
           store: createSignageStore(context.services.database),
         });
+        onImageChanged(imageId);
         return new Response(null, { status: 204 });
       });
     },

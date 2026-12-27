@@ -199,7 +199,7 @@ Signage asks "what is next in this scope?" and shows what you hand back.
 | Return | Meaning | What Signage does |
 | --- | --- | --- |
 | `null` | Nothing available for this source right now | **Skips the slot immediately.** No error, no slate, no gap. |
-| `{ withdrawn: true, … }` | This item is explicitly gone | Removes it at the next safe reconciliation boundary, never mid-slide. |
+| `{ withdrawn: true, … }` | This item is explicitly gone, from every source that had it | Removes it at the next safe reconciliation boundary, never mid-slide. |
 | throw / reject / exceed the deadline | A temporary failure | **Keeps the last known good selection and marks it stale.** The slot is not reset and playback does not stop. |
 
 Collapsing these is the single most damaging mistake a provider can make. An empty question pool that
@@ -283,9 +283,15 @@ this.handle.invalidate({ itemId: "advent-service" });
 ```
 
 Signage decides what to do: it re-resolves the affected selection through `refresh`, and if your
-`itemRevision` changed it stores the new payloads, bumps the selection's revision, and broadcasts.
-A mounted React renderer receives new input **in place**, with the slot's authoritative deadline
-unchanged.
+`itemRevision` or `availableUntil` changed it stores the new answer, bumps the selection's revision, and
+broadcasts. A mounted React renderer receives new input **in place**, with the slot's authoritative
+deadline unchanged.
+
+**Say so even when the item is not on screen.** A display keeps the last 24 slides of its channel group
+and goes on with them when it loses its network. Signage asks `refresh` about the item wherever it is
+among those, so what you took down or corrected does not come back. For an item that is not available
+now, `refresh` returns `null`, and a display without a network passes over it. Name the `itemId` if you
+can: without one, Signage asks once about every item of yours that it still holds, all at the same time.
 
 When a playing timeline has nothing at all to show, there is no selection to refresh. Signage then asks
 again by itself every few seconds, and at once when a provider in that timeline registers or calls
