@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { SIGNAGE_NATIVE_PROVIDER_ID, SIGNAGE_NATIVE_RENDERER } from "../../shared/native-images.js";
 import {
   advanceCursor,
@@ -668,33 +669,33 @@ export function createPlaybackService(
     );
   }
 
+  /** What was asked to get this answer. Two slots, or two rounds of one, can ask the same. */
+  function questionOf(selection: StoredSelection): string {
+    const { itemId, providerId, selectionScope, timelineId } = selection;
+    return JSON.stringify([providerId, itemId, timelineId, selectionScope]);
+  }
+
   /**
-   * The answers a screen may still show without asking again: what is current, and for each slot the
-   * newest answer for each item. That is what a display with no network plays on from
-   * (`src/browser/offline.ts`), so a change to one of these matters even while another slide is up.
+   * Of these answers, newest first, the ones that something may still be taken from: what is current,
+   * and for each slot the newest answer to each question. A display with no network plays on from them
+   * (`src/browser/offline.ts`), and `previous` takes the latest word on an item from them. So a change
+   * to one of these matters even while another slide is up, and one to an older answer does not.
    */
-  async function heldAnswers(detail: StoredChannelGroupDetail): Promise<StoredSelection[]> {
-    const { currentSelectionId } = detail.playback;
-    const recent = await options.store.listSelections(
-      detail.group.id,
-      SIGNAGE_DISPLAY_SELECTION_LIMIT,
-    );
+  function latestAnswers(
+    detail: StoredChannelGroupDetail,
+    history: readonly StoredSelection[],
+  ): StoredSelection[] {
     const seen = new Set<string>();
-    const held = recent.filter((selection) => {
-      const answer = JSON.stringify([selection.slotId, selection.providerId, selection.itemId]);
-      const newest = selection.slotId !== null && !seen.has(answer);
+    return history.filter((selection) => {
+      const answer = JSON.stringify([selection.slotId, questionOf(selection)]);
+      const newest = !seen.has(answer);
       seen.add(answer);
-      return newest || selection.id === currentSelectionId;
+      return newest || selection.id === detail.playback.currentSelectionId;
     });
-    if (
-      currentSelectionId !== null &&
-      !held.some((selection) => selection.id === currentSelectionId)
-    ) {
-      // `previous` can go further back than a display is sent.
-      const current = await options.store.findSelection(currentSelectionId);
-      return current ? [current, ...held] : held;
-    }
-    return held;
+  }
+
+  function historyOf(groupId: string): Promise<readonly StoredSelection[]> {
+    return options.store.listSelections(groupId, options.settings.playbackHistoryLimit);
   }
 
   /**
@@ -714,7 +715,7 @@ export function createPlaybackService(
     const asked = new Map<string, Promise<ProviderCallOutcome>>();
     const ask = (selection: StoredSelection, timelineId: string) => {
       const { itemId, providerId, selectionScope } = selection;
-      const question = JSON.stringify([providerId, itemId, timelineId, selectionScope]);
+      const question = questionOf(selection);
       const outcome =
         asked.get(question) ??
         options.registry.refresh(providerId, {
@@ -754,15 +755,31 @@ export function createPlaybackService(
     return { changed: changed.length > 0 };
   }
 
+  /** Asks again about the item of one selection. Every answer that counts gets the new word, and not
+   * only this one: the others are what screens hold. */
+  function refreshItem(
+    detail: StoredChannelGroupDetail,
+    history: readonly StoredSelection[],
+    selection: StoredSelection,
+    atMs: number,
+  ): Promise<{ readonly changed: boolean }> {
+    const question = questionOf(selection);
+    const answers = latestAnswers(detail, history).filter(
+      (candidate) => questionOf(candidate) === question,
+    );
+    return refreshAnswers(detail, answers, atMs);
+  }
+
   /**
    * The first of these that may still go on a wall, as it is now. What was taken down or has ended
    * since is passed over: nobody goes back for that.
    *
-   * Each item is asked about first, because its answer here can be older than any that a change was
-   * applied to. A provider that can't answer leaves the stored one standing.
+   * What counts is the latest word on its item, which is with the newest time it was up and not with
+   * this one. It is asked for again first, and a provider that can't answer leaves it standing.
    */
   async function firstStillShown(
     detail: StoredChannelGroupDetail,
+    history: readonly StoredSelection[],
     candidates: readonly StoredSelection[],
     atMs: number,
   ): Promise<StoredSelection | undefined> {
@@ -772,18 +789,42 @@ export function createPlaybackService(
       if (gone.has(item)) {
         continue;
       }
-      await refreshAnswers(detail, [candidate], atMs);
-      const answer = await options.store.findSelection(candidate.id);
+      await refreshItem(detail, history, candidate, atMs);
+      const question = questionOf(candidate);
+      const newest = history.find((selection) => questionOf(selection) === question) ?? candidate;
+      const latest = await options.store.findSelection(newest.id);
+      const stored = await options.store.findSelection(candidate.id);
       if (
-        answer &&
-        !answer.withdrawn &&
-        (answer.availableUntil === null || answer.availableUntil.getTime() > atMs)
+        latest &&
+        stored &&
+        !latest.withdrawn &&
+        (latest.availableUntil === null || latest.availableUntil.getTime() > atMs)
       ) {
-        return answer;
+        const answer = answerOf(latest);
+        if (!isDeepStrictEqual(answer, answerOf(stored))) {
+          await options.store.updateSelection(stored.id, { ...answer, bumpRevision: true });
+        }
+        return stored;
       }
       gone.add(item);
     }
     return undefined;
+  }
+
+  /** What a provider said about an item, apart from when and where it was shown. */
+  function answerOf(selection: StoredSelection): SelectionChanges {
+    const { availableUntil, itemLabel, itemRevision, pictures, presentation, stale } = selection;
+    const { variants, withdrawn } = selection;
+    return {
+      availableUntil,
+      itemLabel,
+      itemRevision,
+      pictures,
+      presentation,
+      stale,
+      variants,
+      withdrawn,
+    };
   }
 
   /** What a provider's new answer changes about one it gave before, or `undefined` for nothing: no
@@ -917,14 +958,18 @@ export function createPlaybackService(
         withGroupLock(groupId, async () => {
           const atMs = now();
           const detail = await requireGroup(groupId);
-          // A source-wide notification is about what comes next as much as what was given already,
-          // so every answer of the provider is asked about rather than assumed unaffected.
-          const affected = (await heldAnswers(detail)).filter(
-            (selection) =>
+          // A notice that names an item is about that item, however long ago it was up. One that
+          // names none is about what comes next as much as what was given already, so everything a
+          // screen holds is asked about rather than assumed unaffected.
+          const { currentSelectionId } = detail.playback;
+          const affected = (await historyOf(groupId)).filter(
+            (selection, index) =>
               selection.providerId === notice.providerId &&
-              (notice.itemId === undefined || selection.itemId === notice.itemId),
+              (notice.itemId === undefined
+                ? index < SIGNAGE_DISPLAY_SELECTION_LIMIT || selection.id === currentSelectionId
+                : selection.itemId === notice.itemId),
           );
-          const result = await refreshAnswers(detail, affected, atMs);
+          const result = await refreshAnswers(detail, latestAnswers(detail, affected), atMs);
           if (result.changed) {
             publish(await buildSnapshot(groupId, atMs), "invalidated");
           }
@@ -1009,19 +1054,20 @@ export function createPlaybackService(
       return withGroupLock(groupId, async () => {
         const atMs = now();
         const detail = await requireGroup(groupId);
-        const history = await options.store.listSelections(
-          groupId,
-          options.settings.playbackHistoryLimit,
-        );
+        const history = await historyOf(groupId);
         const currentIndex = history.findIndex(
           (selection) => selection.id === detail.playback.currentSelectionId,
         );
         // `previous` walks **actual resolved playback**, not the slot order: what was on screen
         // before is what an operator means, including a slot that was skipped for being empty.
-        const target = await firstStillShown(detail, history.slice(currentIndex + 1), atMs);
+        const earlier = history.slice(currentIndex + 1);
+        const target = await firstStillShown(detail, history, earlier, atMs);
         if (!target) {
           const snapshot = await buildSnapshot(groupId, atMs);
-          if (snapshot.revision !== detail.playback.revision) {
+          if (
+            snapshot.revision !== detail.playback.revision ||
+            snapshot.selectionRevision !== (history[currentIndex]?.revision ?? null)
+          ) {
             publish(snapshot, "previous");
           }
           return snapshot;
@@ -1060,12 +1106,13 @@ export function createPlaybackService(
         }
         // The current frame and its deadline are deliberately untouched: reload refreshes what is
         // showing and what comes next, and an operator pressing it must not see the wall blink.
-        const { currentSelectionId } = detail.playback;
-        const current =
-          currentSelectionId === null
-            ? undefined
-            : await options.store.findSelection(currentSelectionId);
-        await refreshAnswers(detail, current ? [current] : [], atMs);
+        const history = await historyOf(groupId);
+        const current = history.find(
+          (selection) => selection.id === detail.playback.currentSelectionId,
+        );
+        if (current) {
+          await refreshItem(detail, history, current, atMs);
+        }
         const snapshot = await buildSnapshot(groupId, atMs);
         publish(snapshot, "reload");
         return snapshot;

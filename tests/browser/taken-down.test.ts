@@ -323,6 +323,128 @@ describe("something that is taken down or changed", () => {
       expect(await headlinesOffline()).not.toContain(HEADLINES.welcome);
     });
 
+    it("is noticed by the slide that is up, when an operator can't go back to it", async () => {
+      announcements.setItems([WELCOME]);
+      await play();
+      await nextSlide();
+      announcements.withdraw("welcome");
+      published = [];
+
+      const before = await service.snapshot(groupId);
+      const after = await service.previous(groupId);
+
+      expect(after.currentSelectionId).toBe(before.currentSelectionId);
+      expect((await store.findSelection(after.currentSelectionId ?? ""))?.withdrawn).toBe(true);
+      expect(published).toEqual([after]);
+    });
+
+    it("is asked about by a notice for everything only where a screen can still show it", async () => {
+      announcements.setItems([WELCOME, GREETING]);
+      await play();
+      announcements.setItems([GREETING, GIVING]);
+      for (let slide = 0; slide < SIGNAGE_DISPLAY_SELECTION_LIMIT + 4; slide += 1) {
+        await nextSlide();
+      }
+      announcements.refreshRequests.length = 0;
+      await service.invalidate({ providerId: ANNOUNCEMENTS });
+      const asked = announcements.refreshRequests.map((request) => request.itemId);
+      expect(asked.sort()).toEqual(["giving", "greeting"]);
+
+      // An operator can go back further than that, and then a screen does show it.
+      for (let press = 0; press < SIGNAGE_DISPLAY_SELECTION_LIMIT + 2; press += 1) {
+        await service.previous(groupId);
+      }
+      const { currentSelectionId } = await service.snapshot(groupId);
+      const { itemId } = (await store.findSelection(currentSelectionId ?? "")) ?? {};
+      announcements.withdraw(itemId ?? "");
+      await service.invalidate({ providerId: ANNOUNCEMENTS });
+      expect((await store.findSelection(currentSelectionId ?? ""))?.withdrawn).toBe(true);
+    });
+
+    describe("when each has been up twice, and an operator goes back while its module can't answer", () => {
+      /** The headlines of so many presses. */
+      async function goBack(presses: number): Promise<unknown[]> {
+        const seen: unknown[] = [];
+        for (let press = 0; press < presses; press += 1) {
+          const { currentSelectionId } = await service.previous(groupId);
+          const selection = await store.findSelection(currentSelectionId ?? "");
+          const payload = selection?.variants[0]?.payload as { headline: string } | undefined;
+          seen.push(payload?.headline);
+        }
+        return seen;
+      }
+
+      beforeEach(async () => {
+        announcements.setItems([WELCOME, GREETING, GIVING]);
+        await playToTheThird();
+        await nextSlide();
+        await nextSlide();
+        await nextSlide();
+        expect(await currentItem()).toBe("giving");
+      });
+
+      const { giving, greeting, welcome } = HEADLINES;
+
+      it("stays down, though its first time up was never marked", async () => {
+        await takeDown("greeting");
+        announcements.failNext(1000);
+
+        // Past both times it was up, to the oldest slide there is, and no further.
+        expect(await goBack(4)).toEqual([welcome, giving, welcome, welcome]);
+      });
+
+      it("stays down when its module had said so only to an operator who went back", async () => {
+        expect(await goBack(3)).toEqual([greeting, welcome, giving]);
+        announcements.withdraw("greeting");
+
+        expect(await goBack(1)).toEqual([welcome]);
+
+        // A screen would go on from the newer one, which nobody had asked about.
+        expect(await headlinesOffline()).toEqual(new Set([welcome, giving]));
+        announcements.failNext(1000);
+        await nextSlide();
+        expect(await goBack(1)).not.toContain(greeting);
+      });
+
+      it("stays down when its module had said so only to a reload", async () => {
+        expect(await goBack(4)).toEqual([greeting, welcome, giving, greeting]);
+        announcements.withdraw("greeting");
+
+        await service.reload(groupId);
+
+        expect(await headlinesOffline()).toEqual(new Set([welcome, giving]));
+      });
+
+      it("has its corrected words", async () => {
+        announcements.reviseItem("greeting", { headline: "Good evening" });
+        await service.invalidate({ itemId: "greeting", providerId: ANNOUNCEMENTS });
+        announcements.failNext(1000);
+
+        expect(await goBack(4)).toEqual(["Good evening", welcome, giving, "Good evening"]);
+      });
+
+      it("has the words it was last shown with, though its module told nobody", async () => {
+        announcements.reviseItem("welcome", { headline: "Welcome back" });
+        await nextSlide();
+        announcements.failNext(1000);
+
+        expect(await goBack(3)).toEqual([giving, greeting, "Welcome back"]);
+      });
+
+      it("stays down when it was up longer ago than any screen remembers", async () => {
+        announcements.setItems([GREETING, GIVING]);
+        for (let slide = 0; slide < SIGNAGE_DISPLAY_SELECTION_LIMIT; slide += 1) {
+          await nextSlide();
+        }
+        announcements.setItems([WELCOME, GREETING, GIVING]);
+        await takeDown("welcome");
+        announcements.failNext(1000);
+
+        const seen = await goBack(SIGNAGE_DISPLAY_SELECTION_LIMIT + 6);
+        expect(new Set(seen)).toEqual(new Set([greeting, giving]));
+      });
+    });
+
     it("can be gone back to while its module can't answer, if nobody took it down", async () => {
       await playToTheThird();
       announcements.failNext(1);
