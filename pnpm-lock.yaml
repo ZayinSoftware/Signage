@@ -12,20 +12,20 @@ importers:
   .:
     dependencies:
       '@ekklesia/design-tokens':
-        specifier: ^0.2.10
-        version: 0.2.10
+        specifier: ^0.2.12
+        version: 0.2.12
       '@ekklesia/module-database':
-        specifier: ^0.2.10
-        version: 0.2.10(drizzle-orm@0.45.2)
+        specifier: ^0.2.12
+        version: 0.2.12(drizzle-orm@0.45.2)
       '@ekklesia/module-sdk':
-        specifier: ^0.2.10
-        version: 0.2.10
+        specifier: ^0.2.12
+        version: 0.2.12
       '@ekklesia/module-ui-sdk':
-        specifier: ^0.2.10
-        version: 0.2.10
+        specifier: ^0.2.12
+        version: 0.2.12
       '@ekklesia/ui':
-        specifier: ^0.2.10
-        version: 0.2.10(react@19.2.8)
+        specifier: ^0.2.12
+        version: 0.2.12(react@19.2.8)
       drizzle-orm:
         specifier: 0.45.2
         version: 0.45.2
@@ -43,14 +43,14 @@ importers:
         specifier: 2.5.3
         version: 2.5.3
       '@ekklesia/module-pack':
-        specifier: 0.2.10
-        version: 0.2.10
+        specifier: 0.2.12
+        version: 0.2.12
       '@ekklesia/module-ui-build':
-        specifier: ^0.2.10
-        version: 0.2.10
+        specifier: ^0.2.12
+        version: 0.2.12
       '@ekklesia/typescript-config':
-        specifier: ^0.2.10
-        version: 0.2.10
+        specifier: ^0.2.12
+        version: 0.2.12
       '@types/node':
         specifier: 24.13.3
         version: 24.13.3
@@ -135,39 +135,39 @@ packages:
   '@drizzle-team/brocli@0.10.2':
     resolution: {integrity: sha512-z33Il7l5dKjUgGULTqBsQBQwckHh5AbIuxhdsIxDDiZAzBOrZO6q9ogcWC65kU382AfynTfgNumVcNIjuIua6w==}
 
-  '@ekklesia/contracts@0.2.10':
-    resolution: {integrity: sha512-0JLVklZKd91LiBA4aWMvDevIifwo58FH3QWw9peRz1mFgtc65AUTAfm6Lq5UNAl4yYyoBfxYPSuXUP9Jt8oskA==}
+  '@ekklesia/contracts@0.2.12':
+    resolution: {integrity: sha512-eKo0AWbXqGtcqPL3E+WVLNoSUNFR/2pggi2OC4UfVBigMvDXPptsHWxujOJ+jpoK6t0AsbLDYMV0JbFr02wLDQ==}
 
-  '@ekklesia/design-tokens@0.2.10':
-    resolution: {integrity: sha512-6j4quhB225/hgSRrJM5PF5K6mmUeXmCbXYsO0Mxiiuz3QcphLaIkNI5n3rc4UJwaFDY7XKaKI3ZejLHkUu5iHQ==}
+  '@ekklesia/design-tokens@0.2.12':
+    resolution: {integrity: sha512-cpB0uLdvW0iDjh9wPbJDoWC9XSicUtmq0BV7fQv+3oT8q1Dct9JsqqtjPIF5g/7dMdWp/RiRmqqSNKbGjaYkNg==}
 
-  '@ekklesia/module-database@0.2.10':
-    resolution: {integrity: sha512-xpjWG9OqZMdWQbMaRV8YCIER/k0oSWqrlTsGKU8D2Zqr2niu07Y3LDNVObhHiGFIdBAHxyBqH0+hMjGW3ICJzw==}
+  '@ekklesia/module-database@0.2.12':
+    resolution: {integrity: sha512-YbKwiECfuz+bJXlRgUPlynTmZI+WZqfQmETLpVCky3DODDp9bmmjPRcroUmuoxFeHjJiGz/gHQPoa6q6NjPbRw==}
     peerDependencies:
       drizzle-orm: '>=0.45.2 <0.46.0'
     peerDependenciesMeta:
       drizzle-orm:
         optional: true
 
-  '@ekklesia/module-pack@0.2.10':
-    resolution: {integrity: sha512-xXaWaI38hJiRX2/gbDcFMVxuISPBCv4xUbO+KWKyjpWbnRk65OsX3qRcSGQbNXPqo0VFeprV5oLnxbKJRYC6ow==}
+  '@ekklesia/module-pack@0.2.12':
+    resolution: {integrity: sha512-lts4Dr3T8dlJLkrg3zx9qS13OG0gcE8GLB6c1h1Gm6w4nXsWj48/DrCWxpSAyWPbDQ6cNdJcy55jMgEQ7RELWA==}
     hasBin: true
 
-  '@ekklesia/module-sdk@0.2.10':
-    resolution: {integrity: sha512-15N6UNx7tsCg2TBgbfBynPF6384+WG95f330rBXYm6WZapK/oAPs5j+mhjDaceS/cyADmpO2yi8P9en43ws0Tg==}
+  '@ekklesia/module-sdk@0.2.12':
+    resolution: {integrity: sha512-P5HlE1liTUULbU+pjFXi7Itl9dLqYJ8Q6zNb3kcQr/FVxFN3b6Uq6xW9KD8aLo5z2QQzBfwBWtHlzbhibTPPVg==}
 
-  '@ekklesia/module-ui-build@0.2.10':
-    resolution: {integrity: sha512-/99OtW7CMl0oXzXwLwPYjmQVX7OS4tg2sIa3HO7edgEeu77g4huS3K06dstfosTZXHEbpIqb0s01G+/+nweVUw==}
+  '@ekklesia/module-ui-build@0.2.12':
+    resolution: {integrity: sha512-4fntgpMJOy6bsC+34/3MBrgfnXwdggORx3ee/yOyDDtRCndzEQ14rQrfjc7vdIHp0PVNSZb8gw0bkPHVS2T5pQ==}
     hasBin: true
 
-  '@ekklesia/module-ui-sdk@0.2.10':
-    resolution: {integrity: sha512-q3IV8eFoInp9O6k0Yityq7Kwh3i57NCZHEqS+FGUpI72XuA8cXT3w7cDRy6FwRbVZluGcF2/iz/z7su6jSvvhw==}
+  '@ekklesia/module-ui-sdk@0.2.12':
+    resolution: {integrity: sha512-ORjSn/UcrZf6PV10Grn6+NOKlmQlb2QLKqAfB1v8gsZiqrNP+KZBe/68KNMZnPzJf0VGLjUMgKTQweiy2K4lxw==}
 
-  '@ekklesia/typescript-config@0.2.10':
-    resolution: {integrity: sha512-zQ1hu6uHuVmxsVi/6a8gLLFfm9VgUaV/hfXI5FbuZyxDEQU/k6xuMPpsIL9myWohS6WtbiHIQVH29lQUjk+DVQ==}
+  '@ekklesia/typescript-config@0.2.12':
+    resolution: {integrity: sha512-axZuBFooKhWoC7cmt67kN60S9YB4i2jgBZVrJXPh+I/+X11k5uDHzkLJxezHlw712YUiMKStQUZDFsXguPpsZQ==}
 
-  '@ekklesia/ui@0.2.10':
-    resolution: {integrity: sha512-vEZGz8f7kGwfXq4IkbX5RgGKLFf1g5zOh1oRZ8Yv6oM9PfQWx/X5M40X0vXizNSwp6K2J1es83OVmnvo+ifHsA==}
+  '@ekklesia/ui@0.2.12':
+    resolution: {integrity: sha512-cAgkXznjBty6OjgvtVS2FHdo+sAYgRwJTDY684YxKUF+0Y3admsJhJ0xm0AkdJ0Zi0yKyeh6Xa/0EvYPd026XQ==}
     peerDependencies:
       react: ^19.2.0
 
@@ -1590,43 +1590,43 @@ snapshots:
 
   '@drizzle-team/brocli@0.10.2': {}
 
-  '@ekklesia/contracts@0.2.10':
+  '@ekklesia/contracts@0.2.12':
     dependencies:
       semver: 7.8.5
       spdx-expression-parse: 5.0.0
       zod: 4.4.3
 
-  '@ekklesia/design-tokens@0.2.10': {}
+  '@ekklesia/design-tokens@0.2.12': {}
 
-  '@ekklesia/module-database@0.2.10(drizzle-orm@0.45.2)':
+  '@ekklesia/module-database@0.2.12(drizzle-orm@0.45.2)':
     dependencies:
-      '@ekklesia/contracts': 0.2.10
+      '@ekklesia/contracts': 0.2.12
     optionalDependencies:
       drizzle-orm: 0.45.2
 
-  '@ekklesia/module-pack@0.2.10':
+  '@ekklesia/module-pack@0.2.12':
     dependencies:
-      '@ekklesia/contracts': 0.2.10
-      '@ekklesia/module-ui-build': 0.2.10
+      '@ekklesia/contracts': 0.2.12
+      '@ekklesia/module-ui-build': 0.2.12
       esbuild: 0.28.1
       semver: 7.8.5
 
-  '@ekklesia/module-sdk@0.2.10':
+  '@ekklesia/module-sdk@0.2.12':
     dependencies:
-      '@ekklesia/contracts': 0.2.10
+      '@ekklesia/contracts': 0.2.12
 
-  '@ekklesia/module-ui-build@0.2.10':
+  '@ekklesia/module-ui-build@0.2.12':
     dependencies:
-      '@ekklesia/contracts': 0.2.10
+      '@ekklesia/contracts': 0.2.12
       esbuild: 0.28.1
 
-  '@ekklesia/module-ui-sdk@0.2.10': {}
+  '@ekklesia/module-ui-sdk@0.2.12': {}
 
-  '@ekklesia/typescript-config@0.2.10': {}
+  '@ekklesia/typescript-config@0.2.12': {}
 
-  '@ekklesia/ui@0.2.10(react@19.2.8)':
+  '@ekklesia/ui@0.2.12(react@19.2.8)':
     dependencies:
-      '@ekklesia/design-tokens': 0.2.10
+      '@ekklesia/design-tokens': 0.2.12
       react: 19.2.8
 
   '@emnapi/runtime@1.11.3':
