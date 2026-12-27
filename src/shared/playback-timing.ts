@@ -168,8 +168,8 @@ function nextEligibleAfter(
  * The next instant a display or a channel group must look again.
  *
  * The current slot's deadline, or the next eligibility boundary when nothing is running. `null`
- * means there is nothing scheduled to change — an empty timeline with no future windows — and a
- * caller should wait to be told rather than poll.
+ * means there is nothing scheduled to change — an empty timeline with no future windows. Content can
+ * still turn up unscheduled, which the clock cannot know: server playback looks again for that itself.
  */
 export function nextTimingBoundary(
   timeline: TimingTimeline,
