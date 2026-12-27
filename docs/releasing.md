@@ -8,9 +8,7 @@
 > unfinished versions ([One release at a time](#one-release-at-a-time)), and `abandon`, which deletes
 > the leftover draft of a version that record resolves. `abandon` refuses every run too. `prepare`,
 > `record`, `authorize`, `finalize` and `abandon` take Ekklesia's release authorization code from the released Core
-> `ci/platform.env` pins, which is `v0.2.10` until Ekklesia's first release made on GitHub. That tag is
-> not on GitHub, so a run fails closed at its first fetch, and nothing is signed, until the pin names a
-> Core released on GitHub.
+> `ci/platform.env` pins, `v0.2.12`.
 
 A Signage release is made by one manually started workflow, **Release Signage**
 (`.github/workflows/release.yml`), run by a listed maintainer. It sets the version, proves the result,
@@ -294,7 +292,7 @@ reads what exists and finishes the release. The run's log says where it stopped.
 | **Record**, **Verify** or **Finalize**: "was not handed on" or "is not the one `prepare` sealed" | nothing new | Run the workflow again; do not re-run only the later job with an artifact from another run |
 | **Verify**: "as the draft served it has other bytes", "lists another digest", or "does not name" | a draft that differs from what was sealed | Look at the draft on GitHub: delete any file the release manifest does not name or that has other bytes, then run again |
 | **Verify**: "lists no digest" | a draft file GitHub records no digest for | Delete that file from the draft and run again: the new run uploads it, and GitHub records its digest |
-| **Authorize**: "fetch-platform: cannot fetch the pinned platform ref", or "Ekklesia's release authorization code ... is not here" | a draft, nothing signed | `ci/platform.env` does not yet name a Core released on GitHub. Nothing can be signed until it does; the draft waits |
+| **Authorize**: "fetch-platform: cannot fetch the pinned platform ref", or "Ekklesia's release authorization code ... is not here" | a draft, nothing signed | GitHub could not be reached: `prepare` and `record` fetched the same pin before this. Nothing is signed; the draft waits. Re-run the failed jobs |
 | **Authorize**: "This run is at ..., not v<version>'s base" | a draft, nothing signed | `main` moved on after the release was recorded. Re-run the failed jobs of the run that recorded it: it runs at the base |
 | **Record**: "holds the ekklesia-release-manifest.json that v<version>'s release authorization signed, and the files it signed are not kept" | a draft holding an earlier run's signed release manifest | The new run leaves the draft alone, so the signed manifest survives. Re-run the failed jobs of the run that signed it ([One authorization per version](#one-authorization-per-version)) |
 | **Authorize**: "already authorized ... for another release manifest", or "with other files" | an authorization signed by another run, not yet kept | Re-run the failed jobs of the run that signed it ([One authorization per version](#one-authorization-per-version)). Never sign again |
