@@ -16,6 +16,7 @@ import {
   createProviderRegistry,
   type SignageProviderRegistry,
 } from "../../src/server/providers/registry.js";
+import type { StoredImage } from "../../src/server/store/types.js";
 import { addProviderSource, addSlot, createTimeline } from "../../src/server/timelines/service.js";
 import type { ViewerSessionResponse } from "../../src/shared/display-protocol.js";
 import { SIGNAGE_DEFAULT_SETTINGS } from "../../src/shared/settings.js";
@@ -42,6 +43,30 @@ const HEADLINES = { giving: "Giving", greeting: "Good morning", welcome: "Welcom
 const WELCOME = { id: "welcome", label: "", payload: { headline: HEADLINES.welcome } };
 const GREETING = { id: "greeting", label: "", payload: { headline: HEADLINES.greeting } };
 const GIVING = { id: "giving", label: "", payload: { headline: HEADLINES.giving } };
+
+/** An image an operator can hold over everything. */
+function readyImage(id: string, createdAtMs: number): StoredImage {
+  return {
+    contentSha256: "a".repeat(64),
+    createdAt: new Date(createdAtMs),
+    displayName: "Hold",
+    encodedHeight: 1080,
+    encodedWidth: 1920,
+    expiresAt: null,
+    folderId: null,
+    hasAlpha: false,
+    height: 1080,
+    id,
+    orientation: null,
+    originalByteSize: 1,
+    originalContentType: "image/png",
+    originalFilename: "hold.png",
+    originalObjectKey: "assets/hold/original.png",
+    renditions: [],
+    status: "ready",
+    width: 1920,
+  };
+}
 
 describe("something that is taken down or changed", () => {
   let clock: number;
@@ -321,6 +346,39 @@ describe("something that is taken down or changed", () => {
       expect(await currentItem()).toBe("greeting");
       expect(published).toEqual([snapshot]);
       expect(await headlinesOffline()).not.toContain(HEADLINES.welcome);
+    });
+
+    it("does not come back from under a held image, or when playback goes on", async () => {
+      const hold = "00000000-0000-4000-8000-00000000ffff";
+      store.images.set(hold, readyImage(hold, clock));
+      const freezes = [
+        {
+          freeze: () => service.setStaticHold(groupId, hold),
+          goOn: () => service.setStaticHold(groupId, null),
+        },
+        { freeze: () => service.pause(groupId), goOn: () => service.resume(groupId) },
+      ];
+      announcements.setItems([WELCOME, GREETING, GIVING]);
+      await play();
+      for (const { freeze, goOn } of freezes) {
+        const itemId = (await currentItem()) ?? "";
+        const { currentSelectionId } = await service.snapshot(groupId);
+
+        // Still good, it goes on with what was left of it.
+        clock += 1000;
+        await freeze();
+        clock += 60_000;
+        const on = await goOn();
+        expect(on.currentSelectionId).toBe(currentSelectionId);
+        expect(on.deadlineAtMs).toBe(clock + SLIDE_MS - 1000);
+
+        await freeze();
+        await takeDown(itemId);
+        const after = await goOn();
+        expect(await currentItem()).not.toBe(itemId);
+        expect(after.deadlineAtMs).toBe(clock + SLIDE_MS);
+        announcements.restore(itemId);
+      }
     });
 
     it("is noticed by the slide that is up, when an operator can't go back to it", async () => {
