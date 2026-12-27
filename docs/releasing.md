@@ -11,7 +11,7 @@ release process, Ekklesia's own (platform ADR 0070) applied to Signage;
 it releases on GitHub, with its own release App and a signed release authorization;
 [ADR 0010](architecture/decisions/0010-versions-come-from-releases-not-main.md) where versions come from.
 `prepare`, `record`, `authorize`, `finalize` and `abandon` take Ekklesia's release authorization code
-from the released Core `ci/platform.env` pins, `v0.2.12`.
+from the released Core `ci/platform.env` pins, `v0.2.13`.
 
 ## Make a release
 
