@@ -833,12 +833,7 @@ export function createPlaybackService(
       const newest = history.find((selection) => questionOf(selection) === question) ?? candidate;
       const latest = await options.store.findSelection(newest.id);
       const stored = await options.store.findSelection(candidate.id);
-      if (
-        latest &&
-        stored &&
-        !latest.withdrawn &&
-        (latest.availableUntil === null || latest.availableUntil.getTime() > atMs)
-      ) {
+      if (latest && stored && mayBeShown(latest, atMs)) {
         const answer = answerOf(latest);
         if (!isDeepStrictEqual(answer, answerOf(stored))) {
           await options.store.updateSelection(stored.id, { ...answer, bumpRevision: true });
@@ -848,6 +843,35 @@ export function createPlaybackService(
       gone.add(item);
     }
     return undefined;
+  }
+
+  /** Nobody took it down, and its last day has not come. */
+  function mayBeShown(selection: StoredSelection, atMs: number): boolean {
+    const { availableUntil, withdrawn } = selection;
+    return !withdrawn && (availableUntil === null || availableUntil.getTime() > atMs);
+  }
+
+  /**
+   * The slot of a slide that was paused or lay under a held image goes on with what was left of it.
+   * One that was taken down or has ended meanwhile has nothing left, so what follows it comes next
+   * instead of the slide coming back.
+   */
+  async function unfrozen(playback: StoredPlaybackState, atMs: number) {
+    const selection =
+      playback.currentSelectionId === null
+        ? undefined
+        : await options.store.findSelection(playback.currentSelectionId);
+    if (!selection) {
+      return { pausedRemainingMs: null, slotDeadlineAt: null, slotStartedAt: null };
+    }
+    const { durationMs } = selection;
+    const remainder = mayBeShown(selection, atMs) ? (playback.pausedRemainingMs ?? durationMs) : 0;
+    const window = resumeWindow(atMs, remainder, durationMs);
+    return {
+      pausedRemainingMs: null,
+      slotDeadlineAt: new Date(window.deadlineAtMs),
+      slotStartedAt: new Date(window.startedAtMs),
+    };
   }
 
   /** What a provider said about an item, apart from when and where it was shown. */
@@ -1166,20 +1190,9 @@ export function createPlaybackService(
         if (!detail.playback.paused && detail.playback.staticAssetId === null) {
           return buildSnapshot(groupId, atMs);
         }
-        const selection =
-          detail.playback.currentSelectionId === null
-            ? undefined
-            : await options.store.findSelection(detail.playback.currentSelectionId);
-        const window = resumeWindow(
-          atMs,
-          detail.playback.pausedRemainingMs ?? selection?.durationMs ?? 0,
-          selection?.durationMs ?? 0,
-        );
         await options.store.updatePlayback(groupId, {
+          ...(await unfrozen(detail.playback, atMs)),
           paused: false,
-          pausedRemainingMs: null,
-          slotDeadlineAt: selection ? new Date(window.deadlineAtMs) : null,
-          slotStartedAt: selection ? new Date(window.startedAtMs) : null,
           staticAssetId: null,
         });
         return reconcileLocked(groupId, atMs, "resumed");
@@ -1210,19 +1223,8 @@ export function createPlaybackService(
           if (detail.playback.staticAssetId === null) {
             return buildSnapshot(groupId, atMs);
           }
-          const selection =
-            detail.playback.currentSelectionId === null
-              ? undefined
-              : await options.store.findSelection(detail.playback.currentSelectionId);
-          const window = resumeWindow(
-            atMs,
-            detail.playback.pausedRemainingMs ?? selection?.durationMs ?? 0,
-            selection?.durationMs ?? 0,
-          );
           await options.store.updatePlayback(groupId, {
-            pausedRemainingMs: null,
-            slotDeadlineAt: selection ? new Date(window.deadlineAtMs) : null,
-            slotStartedAt: selection ? new Date(window.startedAtMs) : null,
+            ...(await unfrozen(detail.playback, atMs)),
             staticAssetId: null,
           });
           return reconcileLocked(groupId, atMs, "static");
