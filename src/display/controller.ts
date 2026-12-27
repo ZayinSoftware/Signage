@@ -1,10 +1,12 @@
 import type { ModuleUiHostContext } from "@ekklesia/module-ui-sdk";
 import { displayRetryDelayMs } from "../browser/backoff.js";
 import {
+  isOver,
   type OfflineSnapshot,
   resolveOffline,
   serverNowFrom,
   snapshotFrom,
+  withLatestSelections,
 } from "../browser/offline.js";
 import { createSceneStage, type SceneStage } from "../browser/scene.js";
 import {
@@ -47,6 +49,8 @@ const SNAPSHOT_STORAGE = "last-known-good";
 /** A safety-net refetch. Realtime drives every transition, but a display that missed one message
  * must not sit on a stale frame until the next; and a delivery URL has a finite life. */
 const REFRESH_INTERVAL_MS = 4 * 60 * 1000;
+/** The longest wait before looking again. A browser fires a timer of more than about 24 days at once. */
+const MAX_TIMER_MS = 24 * 60 * 60 * 1000;
 
 /** The channel state a display renders, exactly as the server sends it (`src/shared`). */
 export type DisplayChannelStateView = DisplayChannelState;
@@ -428,19 +432,21 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
     if (target === null) {
       const assignment = assignmentOf(state.channel);
       // Nothing renderable from the server. A good frame of *this* assignment stays through the gap;
-      // a frame from an assignment this display no longer has is stale content, and comes down.
+      // a frame from an assignment this display no longer has is stale content, and comes down. So
+      // does one that was taken down or has ended.
       if (frameAssignment !== undefined && frameAssignment !== assignment) {
-        stage.setSlate(true);
-        await stage.clear();
-        renderedSelectionId = undefined;
-        frameAssignment = undefined;
+        await takeFrameDown();
       }
+      await takeEndedFrameDown(state.selections, state.serverNowMs);
       if (stage.currentKey() === undefined) {
         stage.setSlate(true);
       }
-      // What an outage or a restart resumes from must be this assignment too, never the old one.
-      if (snapshot !== undefined && assignmentOf(snapshot.channel) !== assignment) {
-        await persist(state);
+      // What an outage or a restart resumes from must be this assignment too, never the old one, and
+      // must know what was taken down meanwhile.
+      if (snapshot !== undefined) {
+        await (assignmentOf(snapshot.channel) === assignment
+          ? keep(withLatestSelections(snapshot, state.selections))
+          : persist(state));
       }
       report();
       return;
@@ -460,6 +466,25 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
     scheduleRefresh(state);
   }
 
+  async function takeFrameDown(): Promise<void> {
+    stage?.setSlate(true);
+    await stage?.clear();
+    renderedSelectionId = undefined;
+    frameAssignment = undefined;
+  }
+
+  /** The last good frame stays when nothing follows it, but one that was taken down, or whose time is
+   * over, is not a good frame. Asked only once its slot has ended: nothing goes mid-slide. */
+  async function takeEndedFrameDown(
+    selections: readonly SceneSelection[],
+    atMs: number,
+  ): Promise<void> {
+    const shown = selections.find((selection) => selection.id === renderedSelectionId);
+    if (shown !== undefined && isOver(shown, atMs)) {
+      await takeFrameDown();
+    }
+  }
+
   /**
    * Persists the last known good state.
    *
@@ -467,8 +492,8 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
    * showed. Delivery URLs are stripped on the way in: one is a bearer capability with an expiry in
    * it, and the bytes live in the media cache under a stable key instead.
    */
-  async function persist(state: DisplayChannelStateView): Promise<void> {
-    snapshot = snapshotFrom({
+  function persist(state: DisplayChannelStateView): Promise<void> {
+    const latest = snapshotFrom({
       channel: state.channel,
       crossfadeMs: state.crossfadeMs,
       localNowMs: now(),
@@ -488,8 +513,13 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
       staticHold: state.staticHold,
       timeline: state.timeline,
     });
+    return keep(latest);
+  }
+
+  async function keep(latest: OfflineSnapshot): Promise<void> {
+    snapshot = latest;
     try {
-      await store.write(SNAPSHOT_STORAGE, snapshot);
+      await store.write(SNAPSHOT_STORAGE, latest);
     } catch {
       // Persistence is best effort and never blocks rendering. A display that cannot write still
       // works — online.
@@ -518,6 +548,12 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
     const evaluation = resolveOffline({ atMs, snapshot, unusableSelectionIds: unusable });
     const resolution = evaluation.resolution;
 
+    if (
+      resolution.kind === "empty" ||
+      (resolution.kind === "hold" && resolution.reason !== "slot-not-over")
+    ) {
+      await takeEndedFrameDown(snapshot.selections, atMs);
+    }
     if (resolution.kind === "empty") {
       // The cached timeline genuinely has nothing eligible. Black is correct, and only when nothing
       // good is already up.
@@ -593,7 +629,7 @@ export function createDisplayController(options: DisplayControllerOptions): Disp
         offlineHandle = undefined;
         void runOffline();
       },
-      Math.max(250, boundaryMs - atMs),
+      Math.min(MAX_TIMER_MS, Math.max(250, boundaryMs - atMs)),
     );
   }
 

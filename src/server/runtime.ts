@@ -4,6 +4,7 @@ import {
   type ModuleRuntimeDefinition,
 } from "@ekklesia/module-sdk";
 import type { DisplayRealtimePayload } from "../shared/display-protocol.js";
+import { SIGNAGE_NATIVE_PROVIDER_ID } from "../shared/native-images.js";
 import { SIGNAGE_SLIDE_RENDERER_INPUT_VERSION } from "../shared/renderer-input.js";
 import { SIGNAGE_VERSION } from "../shared/version.js";
 import {
@@ -212,7 +213,12 @@ export function createSignageModuleRuntime(
         },
       });
 
-      registerImageRoutes(http);
+      registerImageRoutes(http, (itemId) => {
+        // Signage's own images are a provider's items like any other, and say so when they change.
+        void playback
+          ?.invalidate({ itemId, providerId: SIGNAGE_NATIVE_PROVIDER_ID })
+          .catch(() => undefined);
+      });
       registerFolderRoutes(http);
       registerProviderRoutes(http, requireRegistry);
       registerTimelineRoutes(http);

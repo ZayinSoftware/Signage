@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ingestNativeImage } from "../src/server/images/service.js";
+import { SIGNAGE_NATIVE_LIBRARY_SOURCE } from "../src/server/providers/native-provider.js";
 import {
   createSignageModuleRuntime,
   SIGNAGE_DISPLAY_CHANNEL,
@@ -7,7 +9,10 @@ import {
   type SignageModuleRuntime,
 } from "../src/server/runtime.js";
 import { addProviderSource, addSlot, createTimeline } from "../src/server/timelines/service.js";
+import { SIGNAGE_NATIVE_PROVIDER_ID } from "../src/shared/native-images.js";
+import { createFakeStorage, type FakeStorage } from "./support/fake-storage.js";
 import { announcementsFixture } from "./support/fixture-provider.js";
+import { makeImage } from "./support/images.js";
 import { createMemorySignageStore, type MemorySignageStore } from "./support/memory-store.js";
 import {
   type CapturedRegistration,
@@ -26,8 +31,10 @@ describe("the running module", () => {
   let runtime: SignageModuleRuntime;
   let routes: CapturedRegistration["routes"];
   let published: { channel: string; payload: unknown }[];
+  let storage: FakeStorage;
 
   beforeEach(async () => {
+    storage = createFakeStorage();
     store = createMemorySignageStore();
     stores.current = store;
     published = [];
@@ -73,7 +80,7 @@ describe("the running module", () => {
         ? {}
         : { body: JSON.stringify(body), headers: { "content-type": "application/json" } }),
     });
-    return (await route.handler(request, fakeHandlerContext({ params }))) as Response;
+    return (await route.handler(request, fakeHandlerContext({ params, storage }))) as Response;
   }
 
   it("plays another module's content as soon as that module registers", async () => {
@@ -103,6 +110,65 @@ describe("the running module", () => {
 
     await vi.waitFor(async () => {
       expect((await store.findChannelGroup(groupId))?.playback.currentSelectionId).not.toBeNull();
+    });
+  });
+
+  it("tells playback when one of Signage's own images is deleted or gets a last day", async () => {
+    const [main] = await store.listChannelGroups();
+    const groupId = main?.group.id ?? "";
+    const ids: string[] = [];
+    // Different bytes, or content addressing would make them one image.
+    for (const height of [900, 1000, 1080]) {
+      const bytes = await makeImage({ format: "png", height, width: 1920 });
+      const name = `${height}.png`;
+      const { image } = await ingestNativeImage({
+        bytes,
+        displayName: name,
+        expiresAt: null,
+        filename: name,
+        storage,
+        store,
+      });
+      ids.push(image.id);
+    }
+    const { timeline } = await createTimeline({ name: "Lobby", newId: randomUUID, store });
+    const timelineId = timeline.id;
+    const { sources } = await addProviderSource({
+      label: "All Signage images",
+      newId: randomUUID,
+      providerId: SIGNAGE_NATIVE_PROVIDER_ID,
+      sourceId: SIGNAGE_NATIVE_LIBRARY_SOURCE,
+      store,
+      timelineId,
+    });
+    const sourceId = sources[0]?.id ?? "";
+    await addSlot({ newId: randomUUID, source: { sourceId }, store, timelineId });
+    await call("POST", "/playback/:groupId/activate", { timelineId }, { groupId });
+    await call("POST", "/playback/:groupId/next", undefined, { groupId });
+    await call("POST", "/playback/:groupId/next", undefined, { groupId });
+    const played = await store.listSelections(groupId, 10);
+    expect(played.map((selection) => selection.itemId).sort()).toEqual([...ids].sort());
+    // Neither of these is on screen any more.
+    const [, second, first] = played;
+
+    const expiresAt = "2099-12-24T00:00:00.000Z";
+    const changed = await call(
+      "PATCH",
+      "/images/:imageId",
+      { expiresAt },
+      { imageId: second?.itemId },
+    );
+    const deleted = await call("DELETE", "/images/:imageId", undefined, {
+      imageId: first?.itemId,
+    });
+    expect([changed.status, deleted.status]).toEqual([200, 204]);
+
+    await vi.waitFor(async () => {
+      expect(await store.listSelections(groupId, 10)).toMatchObject([
+        { availableUntil: null, withdrawn: false },
+        { availableUntil: new Date(expiresAt), withdrawn: false },
+        { withdrawn: true },
+      ]);
     });
   });
 

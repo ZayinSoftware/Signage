@@ -169,6 +169,7 @@ const NATIVE_PROVIDER = {
   consecutiveFailures: 0,
   contractVersion: "1.0.0",
   defaultDurationMs: 7000,
+  displayName: null,
   lastFailureAt: null,
   lastFailureCode: null,
   lastSuccessAt: null,
@@ -178,12 +179,21 @@ const NATIVE_PROVIDER = {
   renderer: { contributionId: "signage.native-image", contributionVersion: "1.0.0" },
 };
 
+const ANNOUNCEMENTS_PROVIDER = {
+  ...NATIVE_PROVIDER,
+  defaultDurationMs: 12_000,
+  displayName: "Announcements" as string | null,
+  providerId: "announcements",
+  renderer: { contributionId: "announcements.slide", contributionVersion: "1.0.0" },
+};
+
 /** A small stateful backend for one timeline, so what the editor sends is what a later read returns. */
 function backend(
   options: {
     images?: readonly ReturnType<typeof image>[];
     slots?: unknown[];
     folders?: { id: string; imageCount: number; name: string }[];
+    providers?: readonly (typeof ANNOUNCEMENTS_PROVIDER)[];
   } = {},
 ) {
   const images = options.images ?? [
@@ -210,7 +220,21 @@ function backend(
     {
       method: "GET",
       path: "providers",
-      respond: () => jsonResponse({ providers: [NATIVE_PROVIDER] }),
+      respond: () => jsonResponse({ providers: [NATIVE_PROVIDER, ...(options.providers ?? [])] }),
+    },
+    {
+      method: "GET",
+      path: "providers/announcements/sources",
+      respond: () =>
+        jsonResponse({
+          sources: [
+            {
+              description: "Everything published now, in order",
+              id: "active",
+              label: "Current announcements",
+            },
+          ],
+        }),
     },
     { method: "GET", path: "images", respond: () => jsonResponse({ images }) },
     {
@@ -604,6 +628,96 @@ describe("Adding a rotation", () => {
     );
     // None of the machinery's vocabulary is on the page.
     expect(container.textContent).not.toMatch(/provider|source|content key/iu);
+  });
+});
+
+describe("Slides from another module", () => {
+  const itemSlot = { ...slot("slot-2", 1, "a-1"), providerId: "announcements" };
+
+  /** Opens the editor on a library rotation, one from Announcements, and one Announcements item. */
+  async function openMixed(
+    options: {
+      readonly permissions?: readonly string[];
+      readonly providers?: readonly (typeof ANNOUNCEMENTS_PROVIDER)[];
+    } = {},
+  ): Promise<readonly Element[]> {
+    const server = backend({
+      providers: options.providers ?? [ANNOUNCEMENTS_PROVIDER],
+      slots: [
+        { ...slot("slot-0", 0, ""), ...rotationOf("library") },
+        { ...slot("slot-1", 1, ""), ...rotationOf("announcements") },
+        itemSlot,
+      ],
+    });
+    server.sources.push(
+      { id: "library", label: "All Signage images", providerId: NATIVE, sourceId: "all" },
+      {
+        id: "announcements",
+        label: "Current announcements",
+        providerId: "announcements",
+        sourceId: "active",
+      },
+    );
+    const host = createFakeHost({
+      navigation: createFakeNavigation({ initialPath: "timelines" }),
+      permissions: [...(options.permissions ?? WRITE)],
+      routes: server.routes,
+    });
+    await mount(host);
+    await click(labelled("Edit Sunday") ?? labelled("View Sunday"));
+    return [...container.querySelectorAll(".signage-slot")];
+  }
+
+  function rotationOf(sourceId: string) {
+    return { itemId: null, kind: "provider-source" as const, providerId: null, sourceId };
+  }
+
+  it("say which module they are from, and never that they are pictures from the library", async () => {
+    const [library, rotation, item] = await openMixed();
+
+    expect(library?.textContent).toContain("A different picture from the library each turn");
+    expect(rotation?.textContent).toContain("From Announcements");
+    expect(rotation?.textContent).not.toMatch(/picture|library/iu);
+    expect(item?.textContent).toContain("From Announcements");
+    expect(item?.textContent).not.toContain("Fixed picture");
+  });
+
+  it("show the length their own module gives them, which is what plays", async () => {
+    const hints = (await openMixed()).map(
+      (row) => (row.querySelector(".signage-slot__length-input") as HTMLInputElement).placeholder,
+    );
+
+    expect(hints).toEqual(["7", "12", "12"]);
+  });
+
+  it("show that length to someone who can only look, too", async () => {
+    const rows = await openMixed({ permissions: ["signage.view"] });
+
+    expect(rows[0]?.textContent).toContain("Shown for 7s (the default)");
+    expect(rows[1]?.textContent).toContain("Shown for 12s (the default)");
+  });
+
+  it("fall back to the module's id and the image length when it is not running, as playback does", async () => {
+    const [, rotation] = await openMixed({ providers: [] });
+
+    expect(rotation?.textContent).toContain("From announcements");
+    expect(
+      rotation?.querySelector(".signage-slot__length-input")?.getAttribute("placeholder"),
+    ).toBe("7");
+  });
+
+  it("are offered by name when there is a choice of rotations, with what each one shows", async () => {
+    await openMixed();
+    expect(container.textContent).toContain("from your library or another module");
+
+    await click(container.querySelector("[data-testid='signage-add-rotation']"));
+
+    const offers = [...document.querySelectorAll(".signage-picker__item")].map(
+      (offer) => offer.textContent,
+    );
+    expect(offers).toHaveLength(2);
+    expect(offers[1]).toContain("Current announcements · Announcements");
+    expect(offers[1]).toContain("Everything published now, in order");
   });
 });
 
