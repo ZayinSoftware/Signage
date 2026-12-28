@@ -1,0 +1,190 @@
+{
+  "assets": [
+    {
+      "name": "signage-0.4.0-linux-x64-glibc.tar.gz",
+      "sha256": "16d5e5e637feb5398eed4ccdbb90ddaf5c5d33489df50808b6a96ae9fde9cbf8",
+      "size": 9287559
+    },
+    {
+      "name": "signage-0.4.0-linux-x64-glibc.tar.gz.sha256",
+      "sha256": "ac071caeb4e975f11298bec3d5d6e60ec6e8b601a9edcda7f6598f68a4cce8ab",
+      "size": 103
+    },
+    {
+      "name": "signage-0.4.0-linux-x64-glibc-corresponding-source.tar.gz",
+      "sha256": "8314721c69b2c5dbe3ca9ec079d12ed4bef7f57c35db697e3d2f8c5236a1180c",
+      "size": 207241934
+    },
+    {
+      "name": "signage-0.4.0-linux-x64-glibc-corresponding-source.tar.gz.sha256",
+      "sha256": "661c4c17579078e17d5f19c5b160a023caefed4293f68a823d9b8430b8ad8e24",
+      "size": 124
+    },
+    {
+      "name": "signage-0.4.0-linux-x64-glibc.redistribution.json",
+      "sha256": "895967f788e0406017a5d4f077ec47cfe1944796496d40d507df965b1bc1815a",
+      "size": 1861
+    },
+    {
+      "name": "signage-0.4.0-linux-x64-glibc.source-notice.txt",
+      "sha256": "2b9a6a68685e71ab1394a0d3e168533c77f8fcd11796d19b67be96b45f62f7d9",
+      "size": 627
+    }
+  ],
+  "base": "ac583560f2d7f119ee03b32a5173da6f1baf4539",
+  "branch": "release/v0.4.0",
+  "commit": "d240843cb13bdc5fdcfda26f38d957cc707d28a0",
+  "main": {
+    "ci": {
+      "checkedCommit": "ac583560f2d7f119ee03b32a5173da6f1baf4539",
+      "checks": [
+        {
+          "checkRunId": 161786653660,
+          "conclusion": "success",
+          "event": "push",
+          "headSha": "ac583560f2d7f119ee03b32a5173da6f1baf4539",
+          "name": "build",
+          "workflowRunId": 52312589360
+        },
+        {
+          "checkRunId": 161793260006,
+          "conclusion": "success",
+          "event": "push",
+          "headSha": "ac583560f2d7f119ee03b32a5173da6f1baf4539",
+          "name": "integration",
+          "workflowRunId": 52312589360
+        },
+        {
+          "checkRunId": 161786653720,
+          "conclusion": "success",
+          "event": "push",
+          "headSha": "ac583560f2d7f119ee03b32a5173da6f1baf4539",
+          "name": "lint",
+          "workflowRunId": 52312589360
+        },
+        {
+          "checkRunId": 161786653699,
+          "conclusion": "success",
+          "event": "push",
+          "headSha": "ac583560f2d7f119ee03b32a5173da6f1baf4539",
+          "name": "package",
+          "workflowRunId": 52312589360
+        },
+        {
+          "checkRunId": 161786653851,
+          "conclusion": "success",
+          "event": "push",
+          "headSha": "ac583560f2d7f119ee03b32a5173da6f1baf4539",
+          "name": "test",
+          "workflowRunId": 52312589360
+        },
+        {
+          "checkRunId": 161786653225,
+          "conclusion": "success",
+          "event": "push",
+          "headSha": "ac583560f2d7f119ee03b32a5173da6f1baf4539",
+          "name": "typecheck",
+          "workflowRunId": 52312589360
+        }
+      ],
+      "commit": "ac583560f2d7f119ee03b32a5173da6f1baf4539",
+      "kind": "push"
+    },
+    "rules": [
+      {
+        "ruleset_id": 28837299,
+        "ruleset_source": "ZayinSoftware/Signage",
+        "ruleset_source_type": "Repository",
+        "type": "deletion"
+      },
+      {
+        "ruleset_id": 28837299,
+        "ruleset_source": "ZayinSoftware/Signage",
+        "ruleset_source_type": "Repository",
+        "type": "non_fast_forward"
+      },
+      {
+        "parameters": {
+          "allowed_merge_methods": [
+            "merge",
+            "squash",
+            "rebase"
+          ],
+          "dismiss_stale_reviews_on_push": true,
+          "dismissal_restriction": {
+            "allowed_actors": [],
+            "enabled": false
+          },
+          "require_code_owner_review": true,
+          "require_extra_approval_for_unattributed_changes": true,
+          "require_last_push_approval": true,
+          "required_approving_review_count": 1,
+          "required_review_thread_resolution": false,
+          "required_reviewers": []
+        },
+        "ruleset_id": 28837299,
+        "ruleset_source": "ZayinSoftware/Signage",
+        "ruleset_source_type": "Repository",
+        "type": "pull_request"
+      },
+      {
+        "parameters": {
+          "do_not_enforce_on_create": false,
+          "required_status_checks": [
+            {
+              "context": "lint",
+              "integration_id": 15368
+            },
+            {
+              "context": "typecheck",
+              "integration_id": 15368
+            },
+            {
+              "context": "test",
+              "integration_id": 15368
+            },
+            {
+              "context": "build",
+              "integration_id": 15368
+            },
+            {
+              "context": "package",
+              "integration_id": 15368
+            },
+            {
+              "context": "integration",
+              "integration_id": 15368
+            }
+          ],
+          "strict_required_status_checks_policy": false
+        },
+        "ruleset_id": 28837299,
+        "ruleset_source": "ZayinSoftware/Signage",
+        "ruleset_source_type": "Repository",
+        "type": "required_status_checks"
+      },
+      {
+        "parameters": {
+          "check_response_timeout_minutes": 90,
+          "grouping_strategy": "ALLGREEN",
+          "max_entries_to_build": 2,
+          "max_entries_to_merge": 1,
+          "merge_method": "MERGE",
+          "min_entries_to_merge": 1,
+          "min_entries_to_merge_wait_minutes": 5
+        },
+        "ruleset_id": 28837299,
+        "ruleset_source": "ZayinSoftware/Signage",
+        "ruleset_source_type": "Repository",
+        "type": "merge_queue"
+      }
+    ]
+  },
+  "packages": [],
+  "prerelease": true,
+  "releaseManifest": 1,
+  "repository": "ZayinSoftware/Signage",
+  "tag": "v0.4.0",
+  "version": "0.4.0",
+  "workflowRun": "52324019447"
+}
