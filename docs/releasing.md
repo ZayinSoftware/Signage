@@ -1,23 +1,17 @@
 # Releasing Signage
 
-> **Publishing is not enabled yet.** Release Signage's first step refuses every run, dry runs included,
-> until the maintainer enables publishing (Ekklesia ADR 0105 §3). [ADR 0016](architecture/decisions/0016-github-native-releases-with-a-signed-release-authorization.md)
-> decides how Signage releases on GitHub, and lands in slices. This page describes what is implemented:
-> the GitHub calls, Signage's own release App, the release manifest, `verify`, the signed release
-> authorization (`authorize`, and `finalize` keeping and verifying it), the maintainer's record of
-> unfinished versions ([One release at a time](#one-release-at-a-time)), and `abandon`, which deletes
-> the leftover draft of a version that record resolves. `abandon` refuses every run too. `prepare`,
-> `record`, `authorize`, `finalize` and `abandon` take Ekklesia's release authorization code from the released Core
-> `ci/platform.env` pins, `v0.2.13`.
-
 A Signage release is made by one manually started workflow, **Release Signage**
 (`.github/workflows/release.yml`), run by a listed maintainer. It sets the version, proves the result,
 packages it, and records and publishes the GitHub release with its six files. There is no version-bump pull
 request, nobody tags by hand, and nothing follows a release: `main` always states `0.0.0-development`,
 and a released version exists only in its release commit, on `release/v<version>`, under the tag, and in
 the published release. [ADR 0009](architecture/decisions/0009-one-workflow-releases.md) records the
-release process, Ekklesia's own (platform ADR 0070) applied to Signage; ADR 0016 how it releases on
-GitHub; [ADR 0010](architecture/decisions/0010-versions-come-from-releases-not-main.md) where versions come from.
+release process, Ekklesia's own (platform ADR 0070) applied to Signage;
+[ADR 0016](architecture/decisions/0016-github-native-releases-with-a-signed-release-authorization.md) how
+it releases on GitHub, with its own release App and a signed release authorization;
+[ADR 0010](architecture/decisions/0010-versions-come-from-releases-not-main.md) where versions come from.
+`prepare`, `record`, `authorize`, `finalize` and `abandon` take Ekklesia's release authorization code
+from the released Core `ci/platform.env` pins, `v0.2.13`.
 
 ## Make a release
 
@@ -68,7 +62,7 @@ prepare (read-only token)                                          release envir
 | gate | `pnpm install --frozen-lockfile`, `pnpm lint`, `typecheck`, `test`, `ci/check-cleanup.sh`, and the release tests, on the release commit |
 | package | `ci/package.sh`, once, with the release commit as the package's source revision; `pnpm validate`; `ci/release-assets.py verify-package` |
 | Ekklesia | The exact package installed into the lowest Ekklesia its range admits (`ci/platform.env`) and driven in real browsers (`ci/integration.sh`) |
-| source | `ekklesia-corresponding-source acquire`, `build`, `verify` |
+| source | `ci/moved-sources.sh`, then `ekklesia-corresponding-source acquire`, `build`, `verify`. The script fetches a recorded source file whose address now serves another one, from the commit it was made from; its recorded SHA-256 still decides. It goes when `@ekklesia/module-pack` gets that file by itself ([Ekklesia #408](https://github.com/ZayinSoftware/Ekklesia/issues/408)) |
 | **seal** | The six files (`ci/release-assets.py verify`), the package naming this version and the release commit, and the manifest inside the package byte-for-byte the release commit's. Writes the [release manifest](#the-release-manifest) and `release-state.json`, and reports the release manifest's SHA-256 as the job's output |
 | **record** (job) | Checks who started this attempt and that the release manifest it received is the one `prepare` sealed (by SHA-256), then, with the release App's token: re-verifies the commit against `main` (which must not have moved since `prepare`, unless the version was already recorded), checks [one release at a time](#one-release-at-a-time) again against `main` as it is now, with the drafts its token sees, refuses if a ruleset would stop the App, prepares a **draft** release, pushes `release/v<version>` and tag `v<version>` at the release commit, and uploads every missing file and the release manifest, reading each back. Hands the bytes it read back to `verify`. Nothing is published |
 | **verify** (job) | Read-only: the job's own `contents: read` token, no environment and no App token ([ADR 0017](architecture/decisions/0017-verify-reads-the-draft-through-records-read-back.md)). A read-only token cannot see a draft, so it checks the draft's files as `record` read them back: exactly the files the sealed release manifest names, each once, byte for byte, with the digest GitHub lists. Then it checks again what it can prove for itself: the tag and `release/v<version>` are the release commit, which is the manifest's base with only the version edit; the read-back package names the version and that commit and carries its manifest; and Ekklesia's redistribution gate (`ekklesia-corresponding-source verify`), with the tools the tag locks, passes the read-back package, corresponding source and metadata |
@@ -335,8 +329,9 @@ If anyone may have installed from that tag, do not clear it: release the next ve
 
 ## Settings the release needs
 
-The maintainer makes these before the first release; nothing in the workflow configures them
-(ADR 0016, Consequences).
+The maintainer made these before publishing was enabled, and keeps them; nothing in the workflow
+configures them (ADR 0016, Consequences). A dry run needs only the first and the last; a release needs
+every one.
 
 | Where | What | Needs |
 | --- | --- | --- |

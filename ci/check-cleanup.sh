@@ -36,8 +36,8 @@ last_step="$(grep -n -- "      - name:" <<<"$job" | tail -1 | cut -d: -f1 || tru
 check '[[ -n "$job" ]]' "the workflow has an integration job"
 first_release_step="$(awk '/^  prepare:$/ { inside = 1 } inside && /^      - name:/ { print; exit }' "$release_workflow")"
 first_abandon_step="$(awk '/^  abandon:$/ { inside = 1 } inside && /^      - name:/ { print; exit }' "$release_workflow")"
-check 'grep -q "Publishing is not enabled on GitHub yet" <<<"$first_release_step" && grep -q "Publishing is not enabled on GitHub yet" <<<"$first_abandon_step"' \
-  "publishing stays disabled: the first step of the release, and of abandon, refuses every run"
+check '! grep -qi "publishing is not enabled" "$release_workflow" && grep -q "name: Check out repository$" <<<"$first_release_step" && grep -q "name: Refuse a dry run$" <<<"$first_abandon_step"' \
+  "publishing is enabled (ADR 0016 decision 8): a release starts with its checkout, and abandon by refusing a dry run"
 check '! grep -q "if: false" <<<"$job"' "the integration job is enabled"
 check 'grep -q "EKKLESIA_CI_JOB_KEY: signage-integration-\${{ matrix.platform }}" <<<"$job"' "each integration leg names its stacks with its own key"
 check 'grep -q "name: integration$" <<<"$aggregate" && grep -q "needs: integration-platforms" <<<"$aggregate" && grep -q "if: always()" <<<"$aggregate"' \
@@ -121,6 +121,10 @@ check '[[ "$(grep -c "bash ci/package.sh" "$release_workflow")" -eq 1 ]] && grep
   "the release builds its Module Package exactly once, from the release commit"
 check 'grep -q "release-assets.py verify-package" <<<"$prepare_job" && grep -q "ekklesia-corresponding-source verify" <<<"$prepare_job" && grep -q "ci/integration.sh.*build/release-assets" <<<"$prepare_job"' \
   "the package is verified, installed into Ekklesia, and given verified corresponding source"
+moved_sources="$(step_line "$prepare_job" "bash ci/moved-sources.sh")"
+source_acquire="$(step_line "$prepare_job" "ekklesia-corresponding-source acquire")"
+check '[[ -n "$moved_sources" && -n "$source_acquire" ]] && ((moved_sources < source_acquire && source_acquire < source_build))' \
+  "a recorded source file whose address moved is in the cache before the sources are acquired"
 check 'grep -q "name: release-prepared" <<<"$prepare_job" && grep -q "name: release-prepared" <<<"$record_job" && grep -q "name: release-prepared" <<<"$authorize_job" && grep -q "name: release-prepared" <<<"$finalize_job" && grep -q "needs: prepare$" <<<"$record_job" && grep -q "needs: \[prepare, record\]" <<<"$verify_job" && grep -q "needs: \[prepare, record, verify\]" <<<"$authorize_job" && grep -q "needs: \[prepare, record, verify, authorize\]" <<<"$finalize_job"' \
   "record, authorize and finalize receive only what prepare proved; authorize signs only after verify, and finalize publishes only after authorize"
 check 'grep -qF "if: needs.prepare.outputs.mode == '"'"'release'"'"' && github.ref == '"'"'refs/heads/main'"'"'" <<<"$record_job"' \
