@@ -255,6 +255,8 @@ jobs:
           RELEASE_COMMIT: ${{ steps.commit.outputs.commit }}
         run: |
           package="$(find build/release-assets -maxdepth 1 -type f -name 'signage-*-linux-x64-glibc.tar.gz')"
+          # A recorded file whose address now serves another one, from where it still is (Ekklesia #408).
+          bash ci/moved-sources.sh "$RUNNER_TEMP/signage-corresponding-sources"
           pnpm exec ekklesia-corresponding-source acquire \
             --package "$package" --cache "$RUNNER_TEMP/signage-corresponding-sources"
           pnpm exec ekklesia-corresponding-source build \

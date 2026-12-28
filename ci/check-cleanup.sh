@@ -121,6 +121,10 @@ check '[[ "$(grep -c "bash ci/package.sh" "$release_workflow")" -eq 1 ]] && grep
   "the release builds its Module Package exactly once, from the release commit"
 check 'grep -q "release-assets.py verify-package" <<<"$prepare_job" && grep -q "ekklesia-corresponding-source verify" <<<"$prepare_job" && grep -q "ci/integration.sh.*build/release-assets" <<<"$prepare_job"' \
   "the package is verified, installed into Ekklesia, and given verified corresponding source"
+moved_sources="$(step_line "$prepare_job" "bash ci/moved-sources.sh")"
+source_acquire="$(step_line "$prepare_job" "ekklesia-corresponding-source acquire")"
+check '[[ -n "$moved_sources" && -n "$source_acquire" ]] && ((moved_sources < source_acquire && source_acquire < source_build))' \
+  "a recorded source file whose address moved is in the cache before the sources are acquired"
 check 'grep -q "name: release-prepared" <<<"$prepare_job" && grep -q "name: release-prepared" <<<"$record_job" && grep -q "name: release-prepared" <<<"$authorize_job" && grep -q "name: release-prepared" <<<"$finalize_job" && grep -q "needs: prepare$" <<<"$record_job" && grep -q "needs: \[prepare, record\]" <<<"$verify_job" && grep -q "needs: \[prepare, record, verify\]" <<<"$authorize_job" && grep -q "needs: \[prepare, record, verify, authorize\]" <<<"$finalize_job"' \
   "record, authorize and finalize receive only what prepare proved; authorize signs only after verify, and finalize publishes only after authorize"
 check 'grep -qF "if: needs.prepare.outputs.mode == '"'"'release'"'"' && github.ref == '"'"'refs/heads/main'"'"'" <<<"$record_job"' \

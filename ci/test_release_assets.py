@@ -8,6 +8,8 @@ import importlib.util
 import io
 import json
 import os
+import shutil
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -81,6 +83,51 @@ class ReleaseAssetsTest(unittest.TestCase):
             paths[1].write_text(f"{'0' * 64}  {paths[0].name}\n", encoding="utf-8")
             with self.assertRaisesRegex(release_assets.Refused, "does not match"):
                 release_assets.expected_paths(directory, f"v{VERSION}", REVISION)
+
+
+ACQUIRE_WITHOUT_A_NETWORK = """
+import { acquireCorrespondingSources } from "@ekklesia/module-pack";
+const [recipesDirectory, cacheDirectory, name, version] = process.argv.slice(1);
+const fetch = async (origin) => { throw new Error(`asked for ${origin}`); };
+console.log(JSON.stringify(
+  await acquireCorrespondingSources({ cacheDirectory, fetch, recipes: [{ name, version }], recipesDirectory }),
+));
+"""
+
+
+class MovedSourcesTest(unittest.TestCase):
+    """ci/moved-sources.sh against the recipe a release uses: module-pack takes the file from the cache."""
+
+    PACKAGE = "@img/sharp-libvips-linux-x64"
+    VERSION = "1.3.4"
+
+    def acquire(self, recipes: Path, cache: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["node", "--input-type=module", "-e", ACQUIRE_WITHOUT_A_NETWORK,
+             str(recipes), str(cache), self.PACKAGE, self.VERSION],
+            cwd=HERE.parent, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+        )
+
+    def test_libimagequant_is_the_recorded_file_though_its_tag_moved(self) -> None:
+        recorded = HERE.parent / "node_modules/@ekklesia/module-pack/corresponding-sources"
+        with tempfile.TemporaryDirectory() as temporary:
+            recipes, cache = Path(temporary) / "recipes", Path(temporary) / "cache"
+            directory = recipes / self.PACKAGE / self.VERSION
+            shutil.copytree(recorded / self.PACKAGE / self.VERSION, directory)
+            recipe = json.loads((directory / "recipe.json").read_text(encoding="utf-8"))
+            recipe["components"] = [one for one in recipe["components"] if one["name"] == "libimagequant"]
+            self.assertEqual(len(recipe["components"]), 1)
+            (directory / "recipe.json").write_text(json.dumps(recipe), encoding="utf-8")
+
+            without = self.acquire(recipes, cache)
+            self.assertNotEqual(without.returncode, 0)
+            self.assertIn("CORRESPONDING_SOURCE_ACQUISITION_FAILED", without.stderr)
+
+            subprocess.run(["bash", str(HERE / "moved-sources.sh"), str(cache)], check=True,
+                           stdin=subprocess.DEVNULL, capture_output=True)
+            acquired = self.acquire(recipes, cache)
+            self.assertEqual(acquired.returncode, 0, acquired.stderr)
+            self.assertEqual(json.loads(acquired.stdout), {"bytes": 45792, "fetched": 0, "files": 1})
 
 
 if __name__ == "__main__":
