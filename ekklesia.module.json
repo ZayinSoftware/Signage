@@ -3,7 +3,7 @@
   "id": "signage",
   "name": "Signage",
   "description": "Slides and schedules for your church's screens.",
-  "version": "0.0.0-development",
+  "version": "0.4.0",
   "compatibility": {
     "platform": ">=0.2.13 <0.3.0",
     "moduleSdk": ">=0.2.6 <0.3.0"

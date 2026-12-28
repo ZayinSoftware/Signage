@@ -8,4 +8,4 @@
  * `package.json`, and in `ekklesia.module.json`, in the release commit only, which it tags. Never edit it
  * by hand.
  */
-export const SIGNAGE_VERSION = "0.0.0-development";
+export const SIGNAGE_VERSION = "0.4.0";
