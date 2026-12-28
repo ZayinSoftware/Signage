@@ -34,10 +34,11 @@ running it again with the same version.
             `authorize`: verifies the authorization over every release file with Ekklesia's pinned
             verifier, as an installer does, before it is handed on.
   finalize  The release App's token. Verifies the branch, the tag and the draft again, keeps the
-            authorization and every file it covers on `release-authorization/v<version>`, publishes the
-            release with its bundle as the release manifest classifies it, reads it back anonymously
-            until GitHub reports it published and immutable with every file's exact bytes, and verifies
-            its authorization over what anyone downloads.
+            authorization and the release manifest it signed, which names every other file by SHA-256,
+            on `release-authorization/v<version>` (ADR 0020), publishes the release with its bundle as
+            the release manifest classifies it, reads it back anonymously until GitHub reports it
+            published and immutable with every file's exact bytes, and verifies its authorization over
+            what anyone downloads.
   abandon   The release App's token, and nothing else runs. Once main's `.github/unfinished-releases.txt`
             records the version and every line of that record holds, deletes the version's draft
             releases. Its tag and release branch stay, so the version stays spent (ADR 0016 decision 7).
@@ -116,6 +117,19 @@ VERIFY_CHECKS = ("release-commit", "module-package", "integration", "correspondi
 # is a refusal, never a listing silently cut short.
 STORE_PAGE = 100
 ONE_AUTHORIZATION = 'See docs/releasing.md, "One authorization per version".'
+# What the version's copy beyond Write's reach holds: the authorization, and the release manifest it
+# signed, which names every other file by SHA-256 and size. Never those files: GitHub refuses a push
+# with a file over 100 MiB, and the corresponding source is larger (ADR 0020).
+KEPT_FILES = frozenset({AUTHORIZATION_BUNDLE, RELEASE_MANIFEST})
+# What GitHub takes: a file in a push of at most 100 MiB, and a release file under 2 GiB. `seal` checks
+# both, so a file too large stops a dry run, never a release that is already signed (ADR 0020).
+PUSH_FILE_LIMIT = 100 * 1024 * 1024
+RELEASE_FILE_LIMIT = 2 * 1024 * 1024 * 1024
+# Why GitHub refused a push, by the code it gives. Only this tool's own words are repeated.
+PUSH_REFUSALS = {
+    "GH001": "a file in it is larger than GitHub takes in a push (GH001)",
+    "GH013": "a ruleset refused it (GH013)",
+}
 # The maintainer's record of versions resolved without being finished, and where main keeps an
 # `unavailable` version's authorization and the release manifest it signed (ADR 0016 decision 7).
 UNFINISHED_RELEASES_FILE = ".github/unfinished-releases.txt"
@@ -1002,6 +1016,20 @@ def packaged_manifest(archive: Path) -> dict:
         return json.loads(extracted.read())
 
 
+def file_size_problems(sizes: dict[str, int]) -> list[str]:
+    """Every file the release carries is one GitHub takes, on the release and, for one that is kept, in
+    a push: found out before anything is made."""
+    problems = []
+    for name, size in sorted(sizes.items()):
+        if size >= RELEASE_FILE_LIMIT:
+            problems.append(f"{name} is {size:,} bytes. GitHub takes a release file only under {RELEASE_FILE_LIMIT:,} bytes, "
+                            "so it could not be published.")
+        elif name in KEPT_FILES and size > PUSH_FILE_LIMIT:
+            problems.append(f"{name} is {size:,} bytes. GitHub takes a file in a push only up to {PUSH_FILE_LIMIT:,} bytes, "
+                            "so `finalize` could not keep it.")
+    return problems
+
+
 def seal(env: Environment, planned: dict, committed: dict, assets: Path, out: Path) -> dict:
     """The bundle the gate built from the release commit: exactly the six release files (verified by
     `release-assets.py`), the package naming this version and this commit, and the manifest inside it
@@ -1009,12 +1037,14 @@ def seal(env: Environment, planned: dict, committed: dict, assets: Path, out: Pa
     tag, commit = planned["tag"], committed["commit"]
     if planned.get("ciRecord") is None and not planned["dryRun"]:
         raise Refused(["The plan holds no CI evidence for the base commit, so no release manifest is made."])
+    problems = file_size_problems({path.name: path.stat().st_size for path in assets.iterdir() if path.is_file()})
+    if problems:
+        raise Refused(problems)
     try:
         files = release_assets.expected_paths(assets, tag, commit)
     except release_assets.Refused as error:
         raise Refused([str(error)]) from None
     package = files[0]
-    problems = []
     try:
         inside = packaged_manifest(package)
         if inside != json.loads(git_show(env, commit, versions.MODULE_MANIFEST)):
@@ -1031,6 +1061,9 @@ def seal(env: Environment, planned: dict, committed: dict, assets: Path, out: Pa
             shutil.copy2(path, target / path.name)
         recorded.append({"name": path.name, "sha256": sha256_file(path), "size": path.stat().st_size})
     manifest = (json.dumps(release_manifest(env, planned, committed, recorded), indent=2, sort_keys=True) + "\n").encode()
+    problems = file_size_problems({RELEASE_MANIFEST: len(manifest)})
+    if problems:
+        raise Refused(problems)
     (target / RELEASE_MANIFEST).write_bytes(manifest)
     state = {
         "stateFormat": STATE_FORMAT,
@@ -1408,11 +1441,11 @@ def record(env: Environment, out: Path, actors: Actors, app_id: int | None, sett
         replaced = earlier_manifest(env, drafts[0], state, (out / ASSETS_DIRECTORY / RELEASE_MANIFEST).read_bytes())
         # An earlier run's manifest that an authorization signed, while nothing is kept, may be the
         # only copy of what was authorized: it is never replaced (ADR 0016 decision 5). Any attestation
-        # of its digest counts as one; a kept copy holds the files a new run publishes instead.
+        # of its digest counts as one; a kept copy holds the manifest a new run publishes instead.
         if replaced is not None and read_kept_copy(env, state["version"]) is None \
                 and store_listing(env, asset_sha256(env, replaced), anonymous=True):
             raise Refused([f"The draft release of {state['tag']} holds the {RELEASE_MANIFEST} that {state['tag']}'s release "
-                           "authorization signed, and the files it signed are not kept, so a new run cannot finish "
+                           "authorization signed, and that authorization is not kept yet, so a new run cannot finish "
                            f"{state['tag']}: re-run the failed jobs of the run that authorized it. {ONE_AUTHORIZATION}"])
 
     # A ruleset that would stop the App is found before anything is written.
@@ -1749,12 +1782,12 @@ def reused_authorization(state: dict, files: dict[str, bytes], earlier: list[Ear
 
 
 def kept_files(ekklesia: Ekklesia, files: dict[str, bytes], bundle: bytes) -> dict[str, bytes]:
-    return {ekklesia.bundle_name: bundle, **files}
+    return {name: data for name, data in {**files, ekklesia.bundle_name: bundle}.items() if name in KEPT_FILES}
 
 
 def kept_copy_problems(ekklesia: Ekklesia, version: str, kept: tuple[str, dict[str, bytes]], files: dict[str, bytes],
                        bundle: bytes) -> list[str]:
-    """The kept copy holds exactly these files and this bundle, byte for byte."""
+    """The kept copy holds exactly this bundle and this release's manifest, byte for byte."""
     wanted = kept_files(ekklesia, files, bundle)
     held = kept[1]
     same = held.keys() == wanted.keys() and all(sha256_bytes(held[name]) == sha256_bytes(data) for name, data in wanted.items())
@@ -1764,13 +1797,14 @@ def kept_copy_problems(ekklesia: Ekklesia, version: str, kept: tuple[str, dict[s
 
 def this_runs_release(ekklesia: Ekklesia, state: dict, out: Path,
                       kept: tuple[str, dict[str, bytes]] | None) -> dict[str, bytes]:
-    """The files this run's release carries (ADR 0016 decision 5). Once a version's authorization is
-    kept, they are the kept copy's, whichever run finishes the version: a later run's own release
-    manifest names its own run, so it is never published. The kept copy is taken only when it
-    describes exactly this run's release: a release manifest of the same release (everything but the
-    run and what it found about main) and the same six files, byte for byte as this run sealed them.
-    Anything else is refused. With nothing kept, or a kept copy of this run's own release manifest,
-    they are this run's own, which the kept copy must then hold."""
+    """The files this run's release carries (ADR 0016 decision 5, as ADR 0020 amends it). Once a
+    version's authorization is kept, its release manifest is the kept one, whichever run finishes the
+    version: a later run's own names its own run, so it is never published. The kept copy is taken only
+    when it describes exactly this run's release: a release manifest that says the same of everything
+    but the run and what it found about main, so it names the six files this run sealed, each by the
+    SHA-256 and size it has here. Those files are always this run's own. Anything else is refused. With
+    nothing kept, or a kept copy of this run's own release manifest, every file is this run's own, and
+    the kept copy must then hold that manifest."""
     own = held_files(state, out)
     held = kept[1] if kept is not None else None
     if held is None or sha256_bytes(held.get(RELEASE_MANIFEST, b"")) == state["releaseManifest"]["sha256"]:
@@ -1786,12 +1820,9 @@ def this_runs_release(ekklesia: Ekklesia, state: dict, out: Path,
     theirs = parse_manifest(held[RELEASE_MANIFEST])
     if theirs is None or describes(theirs) != describes(sealed_manifest(out)):
         raise refused(f"keeps another release of {state['tag']} (its version, commits, classification or files differ)")
-    if set(held) != {ekklesia.bundle_name, *own}:
-        raise refused("holds other files than this release carries")
-    for asset in state["assets"]:
-        if sha256_bytes(held[asset["name"]]) != asset["sha256"]:
-            raise refused(f"keeps another {asset['name']} than the one this run sealed")
-    return {name: held[name] for name in own}
+    if held.keys() != KEPT_FILES:
+        raise refused(f"holds other files than the authorization and {RELEASE_MANIFEST}")
+    return {**own, RELEASE_MANIFEST: held[RELEASE_MANIFEST]}
 
 
 def find_authorization(env: Environment, out: Path, sealed: str, *, bundle: Path, predicate: Path, subjects: Path,
@@ -2018,12 +2049,19 @@ def kept_copy_rule_problems(env: Environment, version: str) -> list[str]:
     return [*problems, VERIFY_RULESETS] if problems else []
 
 
+def push_refusal(answer: str) -> str:
+    """Why a push failed, to follow what could not be done: by the code GitHub gave, or that it gave none
+    this tool knows."""
+    return next((f": GitHub refused the push, because {why}" for code, why in PUSH_REFUSALS.items() if code in answer),
+                " (the push failed, and GitHub gave no reason this tool knows)")
+
+
 def keep_authorization(env: Environment, ekklesia: Ekklesia, state: dict, files: dict[str, bytes], bundle: bytes) -> str:
-    """`finalize`, before anything is published: the bundle and every file it covers, in one parentless
-    commit on `release-authorization/v<version>`, which only the release App creates and nobody updates
-    or deletes. Its protection is checked first, whether the copy is kept now or was kept before, so
-    nothing is published from a copy that is no longer protected. A copy already kept must hold exactly
-    these files; it is never changed."""
+    """`finalize`, before anything is published: the bundle and the release manifest it signed, in one
+    parentless commit on `release-authorization/v<version>` (ADR 0020), which only the release App
+    creates and nobody updates or deletes. Its protection is checked first, whether the copy is kept
+    now or was kept before, so nothing is published from a copy that is no longer protected. A copy
+    already kept must hold exactly these two files; it is never changed."""
     version = state["version"]
     ref = authorization_ref(version)
     problems = kept_copy_rule_problems(env, version)
@@ -2044,13 +2082,15 @@ def keep_authorization(env: Environment, ekklesia: Ekklesia, state: dict, files:
     tree = git(env, "mktree", stdin="\n".join(entries) + "\n")
     commit = git(env, "commit-tree", tree, "-m", f"Release authorization of {state['tag']}\n\n"
                  f"{RELEASE_MANIFEST} sha256:{state['releaseManifest']['sha256']}", extra=RELEASE_AUTHOR)
+    why = ""
     try:
         git(env, "push", "--quiet", env.remote, f"{commit}:{ref}", authenticated=True)
-    except RuntimeError:
-        pass  # kept already by an attempt GitHub had not finished answering, or refused: read what is there
+    except RuntimeError as error:
+        # Kept already by an attempt GitHub had not finished answering, or refused: read what is there.
+        why = push_refusal(str(error))
     kept = read_kept_copy(env, version)
     if kept is None:
-        raise Refused([f"{ref} could not be created, so the authorization is not kept and nothing is published."])
+        raise Refused([f"{ref} could not be created{why}, so the authorization is not kept and nothing is published."])
     problems = kept_copy_problems(ekklesia, version, kept, files, bundle)
     if problems:
         raise Refused(problems)
@@ -2138,10 +2178,10 @@ def finalize(env: Environment, out: Path, actors: Actors, settle: Settle, sealed
         raise Refused([f"There is no release prepared for {state['tag']}: run the release again, so `record` prepares it."])
 
     # Before anything is published: the bundle `authorize` verified covers exactly this release, and it
-    # and every file it covers are kept where Write cannot reach them (ADR 0016 decision 5).
+    # and the release manifest it signed are kept where Write cannot reach them (ADR 0020).
     ekklesia = Ekklesia.load(env)
     bundle = handed_on_bundle(authorized, ekklesia)
-    # This run's own files, or, once the version is kept, the kept copy's of exactly this release.
+    # This run's own files, with, once the version is kept, the kept release manifest of exactly this release.
     files = this_runs_release(ekklesia, state, out, read_kept_copy(env, state["version"]))
     carried = files[RELEASE_MANIFEST]
     if os.environ.get("AUTHORIZED_MANIFEST_SHA256", "").strip() != sha256_bytes(carried):

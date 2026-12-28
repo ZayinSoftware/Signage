@@ -14,7 +14,8 @@ administrator. Drafts are listed only to a credential that can write. The reposi
 enforced on every push by a `pre-receive` hook, with the release App as their only bypass actor where a
 ruleset names it, and are read back through the API as the release's pre-flight reads them; as on
 GitHub, only an administrator is shown who may bypass a ruleset, and every change to a ruleset moves
-the time GitHub says it was last updated, which it writes in the reader's time zone. An edit of a draft
+the time GitHub says it was last updated, which it writes in the reader's time zone. A push with a file
+over 100 MiB is refused. An edit of a draft
 that does not name its tag unbinds the tag. Publishing makes a release immutable when the repository
 has immutable releases.
 """
@@ -49,9 +50,12 @@ WRITERS = frozenset({"app", "writer"})
 # an app, so the administrator who verifies a ruleset and the release App read one moment differently.
 ADMIN_ZONE = datetime.timezone(datetime.timedelta(hours=-6))
 ZERO = "0" * 40
+# GitHub refuses a push that brings a file larger than this.
+PUSH_FILE_LIMIT = 100 * 1024 * 1024
 
 HOOK = '''#!{python}
-"""Enforces the fake GitHub's rulesets on a push, as GitHub does: a refused update refuses the push."""
+"""Enforces the fake GitHub's file size limit and rulesets on a push, as GitHub does: a refused update
+refuses the push."""
 import json, os, subprocess, sys
 sys.path.insert(0, {ci!r})
 from release_github import ref_pattern_matches
@@ -63,8 +67,23 @@ with open(os.environ["FAKE_GITHUB_RULES"], encoding="utf-8") as handle:
     rules = json.load(handle)
 identity = os.environ.get("REMOTE_USER", "")
 refused = []
-for line in sys.stdin.read().splitlines():
-    old, new, ref = line.split()
+updates = [line.split() for line in sys.stdin.read().splitlines()]
+brought = [new for _, new, _ in updates if new != ZERO]
+if brought:
+    listed = subprocess.run(["git", "rev-list", "--objects", *brought, "--not", "--all"], capture_output=True, text=True, check=True).stdout
+    sizes = subprocess.run(["git", "cat-file", "--batch-check=%(objecttype) %(objectsize) %(rest)"], input=listed,
+                           capture_output=True, text=True, check=True).stdout
+    for entry in sizes.splitlines():
+        kind, size, name = entry.split(" ", 2)
+        if kind == "blob" and int(size) > rules["pushFileLimit"]:
+            refused.append(f"File {{name}} is {{int(size) / 2**20:.2f}} MB; this exceeds GitHub's file size limit of "
+                           f"{{rules['pushFileLimit'] / 2**20:.2f}} MB")
+if refused:
+    for reason in refused:
+        print(f"error: {{reason}}", file=sys.stderr)
+    print("error: GH001: Large files detected. You may want to try Git Large File Storage - https://git-lfs.github.com.", file=sys.stderr)
+    sys.exit(1)
+for old, new, ref in updates:
     action = "creation" if old == ZERO else "deletion" if new == ZERO else "update"
     for ruleset in rules["rulesets"]:
         if ruleset.get("enforcement") != "active":
@@ -157,6 +176,7 @@ class FakeGitHub:
         self.workflow_runs: dict[int, dict] = {}
         self.pulls: dict[str, list[dict]] = {}
         self.rulesets = default_rulesets()
+        self.push_file_limit = PUSH_FILE_LIMIT
         # GitHub's attestation store: every bundle stored, by the SHA-256 of each of its subjects.
         self.attestations: dict[str, list[dict]] = {}
         self.immutable_releases = True
@@ -460,7 +480,8 @@ class FakeGitHub:
             return 403 if identity else 401, {"WWW-Authenticate": 'Basic realm="GitHub"'} if not identity else {}, b""
         if pushing and path.endswith("/git-receive-pack"):
             self.writes.append((identity or "", "PUSH", path))
-        self.rules_file.write_text(json.dumps({"rulesets": self.rulesets, "appId": APP_ID}), encoding="utf-8")
+        self.rules_file.write_text(json.dumps({"rulesets": self.rulesets, "appId": APP_ID,
+                                                 "pushFileLimit": self.push_file_limit}), encoding="utf-8")
         environment = {
             "PATH": os.environ.get("PATH", ""), "GIT_PROJECT_ROOT": str(self.root), "GIT_HTTP_EXPORT_ALL": "1",
             "PATH_INFO": path, "QUERY_STRING": query, "REQUEST_METHOD": handler.command,

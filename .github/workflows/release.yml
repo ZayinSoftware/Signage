@@ -46,9 +46,9 @@ name: Release Signage
 #     Core ci/platform.env pins, and verifies it as every installer does. It holds no App token. A
 #     version has one authorization: an earlier run's is reused, never signed again (ADR 0016
 #     decisions 4 and 5).
-#   * `finalize` checks everything again, keeps the authorization and every file it signed on
+#   * `finalize` checks everything again, keeps the authorization and the release manifest it signed on
 #     release-authorization/v<version>, a commit only the App can create and nobody can move or
-#     delete, and publishes the release with it as its release manifest classifies it, which GitHub
+#     delete (ADR 0020), and publishes the release with it as its release manifest classifies it, which GitHub
 #     makes immutable, then reads it back without a credential and verifies the authorization over
 #     what anyone downloads. A failed run is finished by running it again with the same version, or,
 #     once `authorize` has signed, by re-running that run's failed jobs.
@@ -269,7 +269,8 @@ jobs:
 
       # The six files, the package naming this version and commit, and its manifest exactly the
       # release commit's (so its Ekklesia range is what was reviewed), and the release manifest that
-      # describes them, handed on to `record` and `finalize`.
+      # describes them, handed on to `record` and `finalize`. A file larger than GitHub takes stops the
+      # run here, a dry run too.
       - name: Seal what was proven
         id: seal
         env:
@@ -614,9 +615,9 @@ jobs:
           private-key: ${{ secrets.SIGNAGE_RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
 
-      # Verifies the branch, the tag and the draft again, keeps the authorization on
-      # release-authorization/v<version> beyond Write's reach, publishes the release with it as its
-      # release manifest classifies it, and reports success only when anyone can read it published and
+      # Verifies the branch, the tag and the draft again, keeps the authorization and the release
+      # manifest it signed on release-authorization/v<version> beyond Write's reach, publishes the
+      # release with it as its release manifest classifies it, and reports success only when anyone can read it published and
       # immutable, with every file's exact bytes, and the authorization verifies over what anyone
       # downloads.
       - name: Publish the release and verify it

@@ -1,7 +1,8 @@
 # 0016: Releases on GitHub, with Signage's own release App and a signed release authorization
 
 - Status: Accepted (2026-12-08); decision 3's `verify` row amended by
-  [0017](0017-verify-reads-the-draft-through-records-read-back.md)
+  [0017](0017-verify-reads-the-draft-through-records-read-back.md); decision 5's kept files amended by
+  [0020](0020-the-kept-copy-is-the-authorization-and-the-manifest-it-signed.md)
 - Date: 2026-12-07
 - Supersedes in part: [0009](0009-one-workflow-releases.md) (its Gitea calls, the shared release token,
   and decision 6's two jobs)

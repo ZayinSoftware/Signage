@@ -26,7 +26,8 @@ artifacts, contributions, and request bodies — and are never restated here.
 - [0013: Displays are organised around playback groups, and Providers leaves the sidebar](0013-displays-are-groups-and-providers-leave-the-sidebar.md) — Accepted
 - [0014: Image folders are metadata: a name, a membership, and nothing in storage](0014-image-folders.md) — Accepted
 - [0015: No pop-up notices, a number box for a slide's length, a card that does not move, and a folder bar](0015-no-pop-up-notices-a-number-box-for-slide-length-and-a-folder-bar.md) — Accepted
-- [0016: Releases on GitHub, with Signage's own release App and a signed release authorization](0016-github-native-releases-with-a-signed-release-authorization.md) — Accepted (supersedes 0009 in part; amended by 0017)
+- [0016: Releases on GitHub, with Signage's own release App and a signed release authorization](0016-github-native-releases-with-a-signed-release-authorization.md) — Accepted (supersedes 0009 in part; amended by 0017 and 0020)
 - [0017: `verify` checks the draft through what `record` read back](0017-verify-reads-the-draft-through-records-read-back.md) — Accepted (amends 0016)
 - [0018: Another module's pictures are named by it, and fetched and kept by Signage](0018-another-modules-pictures-are-named-by-it-and-fetched-by-signage.md) — Accepted (extends 0002)
 - [0019: A screen with nothing to show is black; the slate is for content that failed](0019-a-screen-with-nothing-to-show-is-black.md) — Accepted (supersedes 0003 and 0006 in part)
+- [0020: The kept copy is the authorization and the release manifest it signed](0020-the-kept-copy-is-the-authorization-and-the-manifest-it-signed.md) — Accepted (amends 0016)

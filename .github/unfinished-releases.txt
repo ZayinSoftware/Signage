@@ -11,3 +11,4 @@
 # Release Signage checks every line on every run. Changed only in a reviewed pull request, as
 # docs/releasing.md ("One release at a time") describes. Never a finished release. A reason cannot
 # contain "#".
+0.4.0 unavailable 2026-12-28 sha256:139ff0ddb5b49007793ded6eabe025b897fd08ce75463a85afa1c8f6afc11b21 signed, but its finalize could not keep a release file over 100 MiB (ADR 0020), and nothing was published
