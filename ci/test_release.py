@@ -2416,10 +2416,29 @@ class UnfinishedReleasesTest(unittest.TestCase):
         self.assertEqual([entry.date for entry in records], ["2026-12-09"])
         self.assertEqual(problems, [f"{UNFINISHED} lists 0.3.0 twice."])
 
-    def test_main_states_no_unfinished_version(self) -> None:
-        # Main's record starts empty: no version is resolved without being finished.
+    def test_main_s_own_record_holds_together(self) -> None:
+        # Every line is one the release reads, and an `unavailable` one comes with the release manifest it
+        # names and an authorization of exactly that manifest and its files. The release verifies the
+        # signature as well, with Ekklesia's pinned verifier, on every run.
         records, problems = release_tool.unfinished_releases((ROOT / UNFINISHED).read_text(encoding="utf-8"))
-        self.assertEqual((records, problems), ([], []))
+        self.assertEqual(problems, [])
+        expected = set()
+        for entry in records:
+            if entry.resolution != "unavailable":
+                continue
+            with self.subTest(version=entry.version):
+                paths = release_tool.recorded_manifest_path(entry.version), release_tool.recorded_bundle_path(entry.version)
+                expected.update(paths)
+                manifest, bundle = ((ROOT / path).read_bytes() for path in paths)
+                self.assertEqual(sha256(manifest), entry.manifest_sha256)
+                described = release_tool.parse_manifest(manifest)
+                self.assertEqual(described["version"], entry.version)
+                claim = release_tool.claim_of(Ekklesia, bundle, entry.version, "main")
+                self.assertIsNotNone(claim)
+                self.assertEqual(claim.manifest_sha256, entry.manifest_sha256)
+                self.assertEqual(claim.assets, {asset["name"]: asset["sha256"] for asset in described["assets"]})
+        kept = ROOT / release_tool.RECORDED_AUTHORIZATIONS
+        self.assertEqual({str(path.relative_to(ROOT)) for path in kept.iterdir()} if kept.is_dir() else set(), expected)
 
 
 class VersionTest(unittest.TestCase):
