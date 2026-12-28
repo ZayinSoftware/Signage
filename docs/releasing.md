@@ -63,11 +63,11 @@ prepare (read-only token)                                          release envir
 | package | `ci/package.sh`, once, with the release commit as the package's source revision; `pnpm validate`; `ci/release-assets.py verify-package` |
 | Ekklesia | The exact package installed into the lowest Ekklesia its range admits (`ci/platform.env`) and driven in real browsers (`ci/integration.sh`) |
 | source | `ci/moved-sources.sh`, then `ekklesia-corresponding-source acquire`, `build`, `verify`. The script fetches a recorded source file whose address now serves another one, from the commit it was made from; its recorded SHA-256 still decides. It goes when `@ekklesia/module-pack` gets that file by itself ([Ekklesia #408](https://github.com/ZayinSoftware/Ekklesia/issues/408)) |
-| **seal** | The six files (`ci/release-assets.py verify`), the package naming this version and the release commit, and the manifest inside the package byte-for-byte the release commit's. Writes the [release manifest](#the-release-manifest) and `release-state.json`, and reports the release manifest's SHA-256 as the job's output |
+| **seal** | The six files (`ci/release-assets.py verify`), the package naming this version and the release commit, and the manifest inside the package byte-for-byte the release commit's. Refuses a file larger than GitHub takes (a release file of 2 GiB, or a release manifest over 100 MiB), in a dry run too. Writes the [release manifest](#the-release-manifest) and `release-state.json`, and reports the release manifest's SHA-256 as the job's output |
 | **record** (job) | Checks who started this attempt and that the release manifest it received is the one `prepare` sealed (by SHA-256), then, with the release App's token: re-verifies the commit against `main` (which must not have moved since `prepare`, unless the version was already recorded), checks [one release at a time](#one-release-at-a-time) again against `main` as it is now, with the drafts its token sees, refuses if a ruleset would stop the App, prepares a **draft** release, pushes `release/v<version>` and tag `v<version>` at the release commit, and uploads every missing file and the release manifest, reading each back. Hands the bytes it read back to `verify`. Nothing is published |
 | **verify** (job) | Read-only: the job's own `contents: read` token, no environment and no App token ([ADR 0017](architecture/decisions/0017-verify-reads-the-draft-through-records-read-back.md)). A read-only token cannot see a draft, so it checks the draft's files as `record` read them back: exactly the files the sealed release manifest names, each once, byte for byte, with the digest GitHub lists. Then it checks again what it can prove for itself: the tag and `release/v<version>` are the release commit, which is the manifest's base with only the version edit; the read-back package names the version and that commit and carries its manifest; and Ekklesia's redistribution gate (`ekklesia-corresponding-source verify`), with the tools the tag locks, passes the read-back package, corresponding source and metadata |
 | **authorize** (job) | Signs the [release authorization](#the-release-authorization), with the job's own ID token and no App token or secret. Checks who started this attempt and the release manifest's SHA-256, and that `main`'s record does not list the version, fetches Ekklesia's release authorization code from the released Core `ci/platform.env` pins, and looks for an earlier authorization of the version, in its kept copy and then in GitHub's attestation store, with its read-only token. With none, it signs from a run at the release manifest's base, through `actions/attest`; with one of exactly this release, it signs nothing and hands that one on. Either way it verifies the authorization with Ekklesia's pinned verifier over every file, as an installer does, and hands it on with its SHA-256 |
-| **finalize** (job) | Checks who started this attempt and the release manifest's SHA-256, and that `main`'s record does not list the version, fetches Ekklesia's code and verifier before it holds a credential, then, with the release App's token: verifies everything again, takes the authorization only at the SHA-256 `authorize` reported, keeps it with every file it signed on `release-authorization/v<version>`, publishes the release with it as the release manifest classifies it (GitHub's latest release only moves forward, never to a pre-release), and reads it back **without** a credential until GitHub reports it published and immutable, with every file's exact bytes and the authorization verifying over what anyone downloads |
+| **finalize** (job) | Checks who started this attempt and the release manifest's SHA-256, and that `main`'s record does not list the version, fetches Ekklesia's code and verifier before it holds a credential, then, with the release App's token: verifies everything again, takes the authorization only at the SHA-256 `authorize` reported, keeps it with the release manifest it signed on `release-authorization/v<version>`, publishes the release with it as the release manifest classifies it (GitHub's latest release only moves forward, never to a pre-release), and reads it back **without** a credential until GitHub reports it published and immutable, with every file's exact bytes and the authorization verifying over what anyone downloads |
 | **abandon** (job, instead of a release) | Only with **Abandon** ticked, on `main`, and nothing else runs. Checks who started this attempt, fetches Ekklesia's code and verifier before it holds a credential, then, with the release App's token: refuses unless `main`'s record lists the version and every line of it holds, then deletes the version's drafts. The tag and the release branch stay ([Abandon a version](#abandon-a-version)) |
 
 The release files are, for version `X.Y.Z`:
@@ -123,11 +123,15 @@ kept copy first, then in GitHub's attestation store by the SHA-256 of every file
 release (the same release manifest and files) is handed on and nothing new is signed; one of another
 release manifest or other files stops the run, and nothing is signed.
 
-`finalize` keeps the authorization and every file it signed, before it publishes anything, as a commit
-of its own with no parent on `release-authorization/v<version>`. Rulesets let only the release App create
-it, and nobody, the App included, move or delete it, so it is beyond the reach of anyone with Write. A
+`finalize` keeps the authorization and the release manifest it signed, before it publishes anything, as
+a commit of its own with no parent on `release-authorization/v<version>`. Rulesets let only the release
+App create it, and nobody, the App included, move or delete it, so it is beyond the reach of anyone with
+Write. The manifest names each of the six files by SHA-256 and size, so the two say exactly what was
+signed. The six files are not in it: GitHub refuses a push with a file over 100 MiB, and Signage's
+corresponding source is larger ([ADR
+0020](architecture/decisions/0020-the-kept-copy-is-the-authorization-and-the-manifest-it-signed.md)). A
 kept copy is never changed: `finalize` compares an existing one with what it publishes, and refuses one
-that is not a single parentless commit of exactly these files.
+that is not a single parentless commit of exactly these two files.
 
 Before it keeps or publishes anything, whether the copy is new or was kept by an earlier attempt,
 `finalize` checks those rulesets. Only a repository administrator is shown who may bypass a ruleset, so
@@ -142,12 +146,17 @@ authorized version is refused until `finalize` has kept the authorization.
 Until then, a new run's `record` never replaces the signed release manifest on the draft, which may be
 the only copy of what was signed outside the signing run's artifact. Once it is kept, a new run of the
 same version may also finish it. The new run seals its own release
-manifest, which names its own run, but it publishes the kept files instead: the kept release manifest,
-the six files, and the authorization, and it signs nothing. It takes them only when the kept copy is
-exactly this release: a release manifest that differs from its own only in the run and what that run
-found about `main`, and the same six files, byte for byte as this run built them. `finalize` replaces
-this run's own release manifest on the draft with the kept one before it publishes. A kept copy of
-anything else stops the run, and nothing is published for that version.
+manifest, which names its own run, but it publishes the kept manifest and authorization instead, with
+the six files it built, and it signs nothing. It does so only when the kept copy is exactly this
+release: a release manifest that differs from its own only in the run and what that run found about
+`main`, so it names the same six files, each by the SHA-256 this run built. `finalize` replaces this
+run's own release manifest on the draft with the kept one before it publishes. A kept copy of anything
+else stops the run, and nothing is published for that version.
+
+So a new run must build the same bytes again. When it cannot, re-running the signing run's failed jobs
+still can finish the version, because they use the files that run built. GitHub allows that for 30 days
+after the run started. After that the version is recorded `unavailable` ([One release at a
+time](#one-release-at-a-time)), with the two files the kept copy holds.
 
 ### Which versions are allowed
 
@@ -288,11 +297,14 @@ reads what exists and finishes the release. The run's log says where it stopped.
 | **Verify**: "lists no digest" | a draft file GitHub records no digest for | Delete that file from the draft and run again: the new run uploads it, and GitHub records its digest |
 | **Authorize**: "fetch-platform: cannot fetch the pinned platform ref", or "Ekklesia's release authorization code ... is not here" | a draft, nothing signed | GitHub could not be reached: `prepare` and `record` fetched the same pin before this. Nothing is signed; the draft waits. Re-run the failed jobs |
 | **Authorize**: "This run is at ..., not v<version>'s base" | a draft, nothing signed | `main` moved on after the release was recorded. Re-run the failed jobs of the run that recorded it: it runs at the base |
-| **Record**: "holds the ekklesia-release-manifest.json that v<version>'s release authorization signed, and the files it signed are not kept" | a draft holding an earlier run's signed release manifest | The new run leaves the draft alone, so the signed manifest survives. Re-run the failed jobs of the run that signed it ([One authorization per version](#one-authorization-per-version)) |
+| **Record**: "holds the ekklesia-release-manifest.json that v<version>'s release authorization signed, and that authorization is not kept yet" | a draft holding an earlier run's signed release manifest | The new run leaves the draft alone, so the signed manifest survives. Re-run the failed jobs of the run that signed it ([One authorization per version](#one-authorization-per-version)) |
 | **Authorize**: "already authorized ... for another release manifest", or "with other files" | an authorization signed by another run, not yet kept | Re-run the failed jobs of the run that signed it ([One authorization per version](#one-authorization-per-version)). Never sign again |
-| **Authorize** or **Finalize**: "release-authorization/v<version> keeps another release", "holds other files than this release carries", "keeps another ... than the one this run sealed", or "holds no ekklesia-release-manifest.json" | a kept authorization of a release other than this run's | Nothing more is published for that version. Run the release again exactly as the kept release manifest describes it, or tell the maintainer ([One authorization per version](#one-authorization-per-version)) |
+| **Authorize** or **Finalize**: "release-authorization/v<version> keeps another release", "holds other files than the authorization and ekklesia-release-manifest.json", or "holds no ekklesia-release-manifest.json" | a kept authorization of a release other than this run's | Nothing more is published for that version. Run the release again exactly as the kept release manifest describes it, or tell the maintainer ([One authorization per version](#one-authorization-per-version)) |
 | **Authorize**: signing or verifying (network, Sigstore) | a draft; perhaps an authorization in GitHub's store | Re-run this run's failed jobs: it hands on what this run signed |
 | **Finalize**: "No repository administrator has verified the rulesets", "changed after a repository administrator verified it", "No verified ruleset stops anyone but the release App creating", or "No verified ruleset that nobody may bypass stops anyone" | an authorized draft; perhaps its kept copy; nothing published | Add or correct the `release-authorization/v*` rulesets ([Settings the release needs](#settings-the-release-needs)), [verify them](#verifying-the-rulesets), then re-run this run's failed jobs |
+| **Finalize**: "could not be created: GitHub refused the push" | an authorized draft; nothing kept or published | The message names GitHub's reason. A ruleset (GH013): correct it ([Settings the release needs](#settings-the-release-needs)), [verify the rulesets](#verifying-the-rulesets), then re-run this run's failed jobs. A file too large (GH001): the release code at that commit cannot keep the authorization, and a re-run runs the same code. Record the version `unavailable` ([One release at a time](#one-release-at-a-time)), and release the next one with that corrected |
+| **Finalize**: "could not be created (the push failed" | an authorized draft; nothing kept or published | GitHub could not be reached, or gave no reason this tool knows. Re-run this run's failed jobs |
+| **Prepare**, at the seal: "GitHub takes a release file only under", or "GitHub takes a file in a push only up to" | nothing | The file it names is too large to release. Make it smaller in a pull request, then run again |
 | **Authorize** or **Finalize**: "is not one parentless commit", or "holds something other than plain files" | a `release-authorization/v<version>` this tool did not keep | Nothing is signed or published from it, and it is never changed. Tell the maintainer: someone who may bypass the rulesets made it |
 | **Finalize**: "is not the release authorization `authorize` verified and handed on" | an authorized draft | Re-run this run's failed jobs, `authorize` included |
 | **Finalize**: "is not immutable" | a published release | Turn on immutable releases ([Settings the release needs](#settings-the-release-needs)). The published release cannot be made immutable afterwards: tell the maintainer, who decides whether to release the next version |
@@ -394,7 +406,9 @@ Ekklesia's own code, taken from the Core commit `ci/platform-main.env` pins (rel
 `gh` verifier given only that instance's root, as Ekklesia's own tests do: a version is signed once,
 reused by a rerun, kept on a parentless `release-authorization/v<version>` commit only while the
 rulesets an administrator verified protect it, and published, a new run of a kept version publishing
-the kept files, and every refusal on the way. One release at a time is tested the same way: the
+the kept release manifest, and every refusal on the way. The fake GitHub refuses a push with a file over
+100 MiB, as GitHub does, and a release whose corresponding source is larger than that is published. One
+release at a time is tested the same way: the
 earlier releases are finished only while their authorizations verify and their tags and release
 branches name the commit they authorize, an unfinished version stops the next one until main's record
 resolves it, a record `main` breaks after `record` stops `authorize` and `finalize`, an authorized version is never accepted as abandoned, `abandon`
