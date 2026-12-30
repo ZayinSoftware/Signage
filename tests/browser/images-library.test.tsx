@@ -59,6 +59,7 @@ function picture(
 ): ImageRecord {
   return {
     byteSize: 1000,
+    contentSha256: "0".repeat(64),
     contentType: "image/png",
     createdAt,
     displayName,

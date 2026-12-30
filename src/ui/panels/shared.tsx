@@ -11,7 +11,7 @@ import {
   SkeletonGroup,
 } from "@ekklesia/ui";
 import { type ReactElement, type ReactNode, useEffect, useRef, useState } from "react";
-import type { SignageApiFailure } from "../api.js";
+import { mayHaveBeenDone, type SignageApiFailure } from "../api.js";
 import type { Loadable } from "../hooks.js";
 import type { ProviderHealth } from "../types.js";
 
@@ -50,7 +50,17 @@ export function renderLoadable<Value>(
       />
     );
   }
-  return render(state.value);
+  return (
+    <>
+      {render(state.value)}
+      {/* Below, so that no button moves away under someone's finger. */}
+      {state.outdated === true ? (
+        <InlineNotice className="signage-outdated" tone="warning">
+          Signage couldn’t read this again, so it may be out of date.
+        </InlineNotice>
+      ) : undefined}
+    </>
+  );
 }
 
 /** Skeleton rows for a list that is still loading: the same height and rhythm as the rows that
@@ -116,6 +126,17 @@ export function describeFailure(failure: SignageApiFailure): string {
   return failure.message;
 }
 
+/** What an operator is told when something they did failed. Unless it was refused, it may have been
+ * done. */
+export function describeUnsaved(failure: SignageApiFailure): string {
+  if (!mayHaveBeenDone(failure)) {
+    return describeFailure(failure);
+  }
+  const reason =
+    failure.code === "SIGNAGE_STORAGE_UNAVAILABLE" ? "Storage is not available right now. " : "";
+  return `${reason}This may already be saved. Check before you try again.`;
+}
+
 /**
  * A labelled choice from a short list: the shared, themed, keyboard-operable select menu, never the
  * browser's own dropdown (whose square corners, system font and popup ignore the design system).
@@ -165,15 +186,18 @@ export function providerLabel(providerId: string, providers: readonly ProviderHe
 
 export const NATIVE_PROVIDER_ID = "signage.native-images";
 
-/** A refused save, shown where the operator was working. The server's own sanitized message and
- * nothing else: no status line, no URL, no request detail. */
+/** A save that was refused or got no answer, shown where the operator was working. The server's own
+ * sanitized message and nothing else: no status line, no URL, no request detail. */
 export function FailureNote({ failure }: { readonly failure: SignageApiFailure | undefined }) {
   if (!failure) {
     return undefined;
   }
   return (
-    <InlineNotice className="signage-failure" tone="danger">
-      {describeFailure(failure)}
+    <InlineNotice
+      className="signage-failure"
+      tone={mayHaveBeenDone(failure) ? "warning" : "danger"}
+    >
+      {describeUnsaved(failure)}
     </InlineNotice>
   );
 }

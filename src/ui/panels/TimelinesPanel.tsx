@@ -11,9 +11,9 @@ import {
   TextInput,
 } from "@ekklesia/ui";
 import { type ReactElement, useEffect, useId, useRef, useState } from "react";
-import type { SignageApi } from "../api.js";
-import { useAnnounce } from "../status.js";
+import { mayHaveBeenDone, type SignageApi } from "../api.js";
 import { useAction, useResource } from "../hooks.js";
+import { useAnnounce } from "../status.js";
 import type {
   FolderRecord,
   ImageRecord,
@@ -28,6 +28,7 @@ import {
   ConfirmButton,
   describeEligibility,
   describeFailure,
+  describeUnsaved,
   FailureNote,
   formatDuration,
   NATIVE_PROVIDER_ID,
@@ -246,6 +247,7 @@ export function TimelinesPanel({
           setSelectedId(timelineId);
           announce(`Timeline "${name}" created`);
         }}
+        onUnanswered={timelines.reload}
         open={creating}
       />
     </div>
@@ -258,16 +260,18 @@ function NewTimelineDialog({
   api,
   onClose,
   onCreated,
+  onUnanswered,
   open,
 }: {
   readonly api: SignageApi;
   readonly onClose: () => void;
   readonly onCreated: (timelineId: string, name: string) => void;
+  readonly onUnanswered: () => void;
   readonly open: boolean;
 }): ReactElement | null {
   const [name, setName] = useState("");
   const input = useRef<HTMLInputElement | null>(null);
-  const create = useAction();
+  const create = useAction(undefined, onUnanswered);
   const { clearFailure } = create;
   useEffect(() => {
     if (open) {
@@ -1238,10 +1242,12 @@ function AddImagesDialog({
             </InlineNotice>
           )}
           {run.failure === undefined ? undefined : (
-            <InlineNotice tone="danger">
-              {addedSoFar > 0
-                ? `Added ${addedSoFar} of ${chosen.length} before this stopped. The rest were not added. ${describeFailure(run.failure)}`
-                : describeFailure(run.failure)}
+            <InlineNotice tone={mayHaveBeenDone(run.failure) ? "warning" : "danger"}>
+              {addedSoFar === 0
+                ? describeUnsaved(run.failure)
+                : mayHaveBeenDone(run.failure)
+                  ? `Added at least ${addedSoFar} of ${chosen.length}. Check the timeline before you try again.`
+                  : `Added ${addedSoFar} of ${chosen.length} before this stopped. The rest were not added. ${describeFailure(run.failure)}`}
             </InlineNotice>
           )}
         </div>
