@@ -439,7 +439,7 @@ describe("Signage's pages while the server is away", () => {
       return signage;
     };
 
-    it("whose answer was lost is found in the library, and filed where it was added", async () => {
+    it("whose answer was lost is found in the library, which says where it is", async () => {
       const { filed, images, posts, state } = await library();
       state.answers = "keeps-it-and-goes";
       await add("new");
@@ -451,9 +451,9 @@ describe("Signage's pages while the server is away", () => {
 
       state.answers = "here";
       await pass(5_000);
-      await until("Added");
+      await until("In your libraryNot in a folder");
       expect(uploads()).not.toContain("May be added");
-      expect(filed).toEqual(["img-3 in easter"]);
+      expect(filed).toEqual([]);
       expect(images).toHaveLength(3);
       expect(posts).toEqual(["images"]);
     });
@@ -462,8 +462,8 @@ describe("Signage's pages while the server is away", () => {
       const { filed, posts, state } = await library();
       state.answers = "keeps-it-and-fails";
       await add("new");
-      await until("Added");
-      expect(filed).toEqual(["img-3 in easter"]);
+      await until("In your libraryNot in a folder");
+      expect(filed).toEqual([]);
       expect(posts).toEqual(["images"]);
     });
 
@@ -474,9 +474,45 @@ describe("Signage's pages while the server is away", () => {
       await until("May be added");
       state.answers = "here";
       await pass(5_000);
-      await until("Added");
+      await until("In your libraryNot in a folder");
       expect(filed).toEqual([]);
       expect(images).toHaveLength(2);
+    });
+
+    // The page's own list is older than that: it can't tell whose picture it is, so it moves nothing.
+    it("of a picture that someone else added meanwhile leaves theirs where it is", async () => {
+      const { filed, images, posts, state } = await library();
+      state.answers = "gone";
+      await add("same");
+      await until("May be added");
+      images.push(image("img-3", "Theirs", "same"));
+      state.answers = "here";
+      await pass(5_000);
+      await until("In your libraryNot in a folder");
+      expect(filed).toEqual([]);
+      expect(images[2]).toMatchObject({ displayName: "Theirs", folderId: null });
+      expect(posts).toEqual([]);
+    });
+
+    it("that someone moved before it was found says where it is now, and stays there", async () => {
+      const { filed, images, state } = await library();
+      const move = (folderId: string | null) => {
+        images[2] = { ...(images[2] as (typeof images)[number]), folderId };
+      };
+      state.answers = "keeps-it-and-goes";
+      await add("new");
+      await until("May be added");
+      move("easter");
+      state.answers = "here";
+      await pass(5_000);
+      await until("In your libraryIn “Easter”");
+      expect(filed).toEqual([]);
+
+      // Moved again: what the list says follows what the page reads next.
+      move(null);
+      await add("img-1");
+      await until("In your libraryNot in a folder");
+      expect(filed).toEqual([]);
     });
 
     it("that isn't there can be added again, and is never sent again by itself", async () => {
@@ -486,11 +522,11 @@ describe("Signage's pages while the server is away", () => {
       await until("May be added");
       state.answers = "here";
       await pass(5_000);
-      await until("Not in your library yet. You can add it again.");
+      await until("Not in your library yet. It may still arrive. Adding it again is safe.");
       expect(posts).toEqual([]);
       await add("new");
-      // The list is read again then, and both turn out to be the same picture.
-      await until("slide.png✓Addedslide.png✓Added");
+      // The list is read again then, and both turn out to be the same picture, filed by the second.
+      await until("slide.png✓In your libraryIn “Easter”slide.png✓Added");
       expect(posts).toEqual(["images"]);
       expect(filed).toEqual(["img-3 in easter"]);
     });

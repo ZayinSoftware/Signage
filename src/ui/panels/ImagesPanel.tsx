@@ -19,6 +19,7 @@ import {
 } from "react";
 import {
   createUploadQueue,
+  UPLOAD_NOT_THERE_YET,
   type UploadFile,
   type UploadItem,
   type UploadQueue,
@@ -144,12 +145,7 @@ export function ImagesPanel({
   }, readAgain);
 
   /** What was sent, for what of it gets no answer. */
-  const sentRef = useRef(new Map<string, SentImage>());
-  const knownRef = useRef<ReadonlySet<string> | undefined>(undefined);
-  knownRef.current =
-    images.state.status === "ready"
-      ? new Set(images.state.value.images.map((image) => image.id))
-      : undefined;
+  const sentRef = useRef(new Map<string, UploadFile>());
 
   const queue = useMemo(() => {
     const created = createUploadQueue({
@@ -168,7 +164,7 @@ export function ImagesPanel({
       },
       upload: async (file, id) => {
         const target = folderRef.current;
-        sentRef.current.set(id, { file, folder: target, known: knownRef.current });
+        sentRef.current.set(id, file);
         // One image per request, with the label in the query string so the body is exactly the
         // bytes. The server streams and counts them; nothing here buffers a second copy.
         const query = new URLSearchParams({ displayName: file.name, filename: file.name });
@@ -227,43 +223,52 @@ export function ImagesPanel({
     [announce, folders, images, queue],
   );
 
-  // An upload whose answer was lost may be stored: the library says so, by the picture's own bytes.
-  // It is then finished as it would have been, in the folder it was added to. It is never sent again.
+  // An upload whose answer was lost may be stored: the library says so, by the picture's own bytes. That
+  // shows that the picture is there, never who added it: someone else may have, a moment before. So it is
+  // left where it is, and the list says where that is. The upload is never sent again.
   const library = images.state;
-  const { reload: readImages } = images;
-  const { reload: readFolders } = folders;
   useEffect(() => {
     if (library.status !== "ready" || library.outdated === true) {
       return;
     }
     for (const item of queue.items()) {
-      const sent = sentRef.current.get(item.id);
-      if (item.status !== "unknown" || sent === undefined) {
+      const file = sentRef.current.get(item.id);
+      if (item.status !== "unknown" || file === undefined) {
         continue;
       }
-      void fingerprint(sent.file).then(async (sha256) => {
+      void fingerprint(file).then((sha256) => {
         // Without it, or once it is settled or cleared, there is nothing to say.
         if (sha256 === undefined || !sentRef.current.has(item.id)) {
           return;
         }
         const stored = library.value.images.find((image) => image.contentSha256 === sha256);
         if (stored === undefined) {
-          queue.settle(item.id, {
-            message: "Not in your library yet. You can add it again.",
-            status: "unknown",
-          });
+          queue.settle(item.id, { message: UPLOAD_NOT_THERE_YET, status: "unknown" });
           return;
         }
-        queue.settle(item.id, { status: "done" });
-        announce("1 image added");
-        if (stored.folderId === null && sent.known?.has(stored.id) === false) {
-          await fileImage(api, stored.id, sent.folder);
-          readImages();
-          readFolders();
-        }
+        queue.settle(item.id, { imageId: stored.id, status: "found" });
+        announce("1 image is in your library");
       });
     }
-  }, [announce, api, library, queue, readFolders, readImages]);
+  }, [announce, library, queue]);
+
+  /** Where a picture that was found is now, by what the page last read. */
+  const whereItIs = (imageId: string | undefined): string | undefined => {
+    const image =
+      library.status === "ready"
+        ? library.value.images.find((candidate) => candidate.id === imageId)
+        : undefined;
+    const all = folders.state.status === "ready" ? folders.state.value.folders : [];
+    if (image === undefined || all.length === 0) {
+      return undefined;
+    }
+    const name = all.find((candidate) => candidate.id === image.folderId)?.name;
+    return name !== undefined
+      ? `In “${name}”`
+      : image.folderId === null
+        ? "Not in a folder"
+        : undefined;
+  };
 
   const finished = uploads.filter(
     (item) => item.status !== "queued" && item.status !== "uploading",
@@ -301,27 +306,30 @@ export function ImagesPanel({
       {uploads.length === 0 ? undefined : (
         <div className="signage-uploads" data-testid="signage-uploads">
           <ul aria-label="Uploads" className="ek-list">
-            {uploads.map((item) => (
-              <li className="ek-list__item signage-row" key={item.id}>
-                <span className="signage-row__name">{item.name}</span>
-                <Badge
-                  tone={
-                    item.status === "done"
-                      ? "success"
-                      : item.status === "failed" || item.status === "rejected"
-                        ? "danger"
-                        : item.status === "unknown"
-                          ? "warning"
-                          : "info"
-                  }
-                >
-                  {UPLOAD_STATUS_LABELS[item.status]}
-                </Badge>
-                {item.message === undefined ? undefined : (
-                  <span className="signage-uploads__message">{item.message}</span>
-                )}
-              </li>
-            ))}
+            {uploads.map((item) => {
+              const message = item.status === "found" ? whereItIs(item.imageId) : item.message;
+              return (
+                <li className="ek-list__item signage-row" key={item.id}>
+                  <span className="signage-row__name">{item.name}</span>
+                  <Badge
+                    tone={
+                      item.status === "done" || item.status === "found"
+                        ? "success"
+                        : item.status === "failed" || item.status === "rejected"
+                          ? "danger"
+                          : item.status === "unknown"
+                            ? "warning"
+                            : "info"
+                    }
+                  >
+                    {UPLOAD_STATUS_LABELS[item.status]}
+                  </Badge>
+                  {message === undefined ? undefined : (
+                    <span className="signage-uploads__message">{message}</span>
+                  )}
+                </li>
+              );
+            })}
           </ul>
           {finished.length === 0 ? undefined : (
             <Button onClick={() => queue.clearFinished()} variant="quiet">
@@ -823,14 +831,6 @@ function FolderDialogs({
   );
 }
 
-interface SentImage {
-  readonly file: UploadFile;
-  /** Where the operator was looking when it was sent. */
-  readonly folder: FolderChoice;
-  /** What was in the library then, when that was known: a picture that was there stays where it is. */
-  readonly known: ReadonlySet<string> | undefined;
-}
-
 /** Puts a new picture into the folder it was added to. */
 async function fileImage(api: SignageApi, imageId: string, folder: FolderChoice): Promise<void> {
   if (folder === "all" || folder === "none") {
@@ -859,6 +859,7 @@ async function fingerprint(file: UploadFile): Promise<string | undefined> {
 const UPLOAD_STATUS_LABELS: Readonly<Record<UploadItem["status"], string>> = Object.freeze({
   done: "Added",
   failed: "Failed",
+  found: "In your library",
   queued: "Waiting",
   rejected: "Not added",
   unknown: "May be added",

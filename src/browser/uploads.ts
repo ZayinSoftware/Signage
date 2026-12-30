@@ -18,7 +18,9 @@ export type UploadStatus =
   | "failed"
   | "rejected"
   /** Sent, and not refused, but nothing says that it was stored: `settle` ends it. */
-  | "unknown";
+  | "unknown"
+  /** It had no answer, and the library has that picture, whoever added it. */
+  | "found";
 
 export interface UploadItem {
   readonly id: string;
@@ -28,6 +30,8 @@ export interface UploadItem {
   /** A sanitized code from the server, or one the queue itself decided before sending. */
   readonly code?: string;
   readonly message?: string;
+  /** The picture of the library with the same bytes, of one that was `found`. */
+  readonly imageId?: string;
 }
 
 export interface UploadFile {
@@ -59,12 +63,19 @@ export interface UploadQueue {
   /** Says what became of an upload whose outcome wasn't known. Any other is left as it is. */
   settle(
     id: string,
-    outcome: { readonly status: "done" | "unknown"; readonly message?: string },
+    outcome:
+      | { readonly status: "found"; readonly imageId: string }
+      | { readonly status: "unknown"; readonly message: string },
   ): void;
 }
 
 /** What an upload with an unknown outcome says until the library was read again. */
 export const UPLOAD_UNKNOWN = "It may be in your library. Look before you add it again.";
+
+/** What it says while the library doesn't have it. The server may still be storing it, and it keeps a
+ * picture once, however often it is added. */
+export const UPLOAD_NOT_THERE_YET =
+  "Not in your library yet. It may still arrive. Adding it again is safe.";
 
 /** Formats the two rejections the queue itself makes, so an operator is told before a byte is sent
  * rather than after the server refuses. */
@@ -214,7 +225,7 @@ export function createUploadQueue(options: UploadQueueOptions): UploadQueue {
       const item = items.find((candidate) => candidate.id === id);
       if (
         item?.status === "unknown" &&
-        (item.status !== outcome.status || item.message !== outcome.message)
+        (outcome.status !== "unknown" || item.message !== outcome.message)
       ) {
         items = items.map((candidate) =>
           candidate.id === id ? { id, name: item.name, size: item.size, ...outcome } : candidate,
