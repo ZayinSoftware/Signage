@@ -417,14 +417,15 @@ describe("Signage's pages while the server is away", () => {
         value: [new File([bytes], "slide.png", { type: "image/png" })],
       });
       await act(async () => input.dispatchEvent(new Event("change", { bubbles: true })));
-      await settled();
     };
-    /** Reading a file and its fingerprint take real moments. */
-    const settled = async () => {
-      for (let turn = 0; turn < 10; turn += 1) {
+    /** Reading a file and its fingerprint take real moments, longer ones on a busy machine. */
+    const until = async (text: string) => {
+      const giveUp = performance.now() + 20_000;
+      while (uploads()?.includes(text) !== true && performance.now() < giveUp) {
         await act(() => new Promise((resolve) => setImmediate(resolve)));
         await pass(0);
       }
+      expect(uploads()).toContain(text);
     };
     const library = async () => {
       const signage = await open("images");
@@ -442,7 +443,7 @@ describe("Signage's pages while the server is away", () => {
       const { filed, images, posts, state } = await library();
       state.answers = "keeps-it-and-goes";
       await add("new");
-      expect(uploads()).toContain("May be added");
+      await until("May be added");
       expect(uploads()).toContain("Look before you add it again.");
       expect(uploads()).not.toContain("Failed");
       await pass(30_000);
@@ -450,8 +451,7 @@ describe("Signage's pages while the server is away", () => {
 
       state.answers = "here";
       await pass(5_000);
-      await settled();
-      expect(uploads()).toContain("Added");
+      await until("Added");
       expect(uploads()).not.toContain("May be added");
       expect(filed).toEqual(["img-3 in easter"]);
       expect(images).toHaveLength(3);
@@ -462,7 +462,7 @@ describe("Signage's pages while the server is away", () => {
       const { filed, posts, state } = await library();
       state.answers = "keeps-it-and-fails";
       await add("new");
-      expect(uploads()).toContain("Added");
+      await until("Added");
       expect(filed).toEqual(["img-3 in easter"]);
       expect(posts).toEqual(["images"]);
     });
@@ -471,10 +471,10 @@ describe("Signage's pages while the server is away", () => {
       const { filed, images, state } = await library();
       state.answers = "keeps-it-and-goes";
       await add("img-1");
+      await until("May be added");
       state.answers = "here";
       await pass(5_000);
-      await settled();
-      expect(uploads()).toContain("Added");
+      await until("Added");
       expect(filed).toEqual([]);
       expect(images).toHaveLength(2);
     });
@@ -483,14 +483,14 @@ describe("Signage's pages while the server is away", () => {
       const { filed, posts, state } = await library();
       state.answers = "gone";
       await add("new");
+      await until("May be added");
       state.answers = "here";
       await pass(5_000);
-      await settled();
-      expect(uploads()).toContain("Not in your library yet. You can add it again.");
+      await until("Not in your library yet. You can add it again.");
       expect(posts).toEqual([]);
       await add("new");
-      // Both are the same picture.
-      expect(uploads()).not.toContain("May be added");
+      // The list is read again then, and both turn out to be the same picture.
+      await until("slide.png✓Addedslide.png✓Added");
       expect(posts).toEqual(["images"]);
       expect(filed).toEqual(["img-3 in easter"]);
     });
