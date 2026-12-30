@@ -410,6 +410,7 @@ export function DisplaysPanel({
           onGroupsChanged?.();
           announce(`Group "${name}" created`);
         }}
+        onUnanswered={groups.reload}
         open={creating}
       />
     </div>
@@ -594,16 +595,18 @@ function NewGroupDialog({
   api,
   onClose,
   onCreated,
+  onUnanswered,
   open,
 }: {
   readonly api: SignageApi;
   readonly onClose: () => void;
   readonly onCreated: (name: string) => void;
+  readonly onUnanswered: () => void;
   readonly open: boolean;
 }): ReactElement {
   const [name, setName] = useState("");
   const input = useRef<HTMLInputElement | null>(null);
-  const create = useAction();
+  const create = useAction(undefined, onUnanswered);
   const { clearFailure } = create;
   useEffect(() => {
     if (open) {

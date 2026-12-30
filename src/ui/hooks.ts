@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
-import { type SignageApiFailure, SignageRequestError } from "./api.js";
+import { type SignageApiFailure, SignageRequestError, wasUnanswered } from "./api.js";
 
 /**
  * One loading state, used everywhere, so every panel in the dashboard fails the same way.
@@ -11,8 +11,22 @@ import { type SignageApiFailure, SignageRequestError } from "./api.js";
  */
 export type Loadable<Value> =
   | { readonly status: "loading" }
-  | { readonly status: "ready"; readonly value: Value }
+  | {
+      readonly status: "ready";
+      readonly value: Value;
+      /** The last re-read got no answer, so this is what was known before. */
+      readonly outdated?: true;
+    }
   | { readonly status: "failed"; readonly failure: SignageApiFailure };
+
+/** How long after a reading that got no answer it is tried again. */
+const READ_AGAIN_MS = 5_000;
+
+function failureOf(error: unknown): SignageApiFailure {
+  return error instanceof SignageRequestError
+    ? error.failure
+    : { code: "SIGNAGE_REQUEST_FAILED", message: "Signage could not be reached.", status: 0 };
+}
 
 export interface Resource<Value> {
   readonly state: Loadable<Value>;
@@ -63,6 +77,13 @@ export function createResourceCache(): ResourceCache {
 
 export const ResourceCacheContext = createContext<ResourceCache | undefined>(undefined);
 
+/**
+ * One thing read from Signage's server.
+ *
+ * While the server is away, for an update of the platform or a change of its modules, what is on the
+ * page stays, with everything someone is typing on it, and the reading is tried again until it is
+ * answered. A refusal is an answer: it replaces what was there.
+ */
 export function useResource<Value>(
   load: () => Promise<Value>,
   dependencies: readonly unknown[],
@@ -79,6 +100,10 @@ export function useResource<Value>(
   const generation = useRef(0);
   const loadRef = useRef(load);
   loadRef.current = load;
+  /** What is on the page is what is asked for now, not what was asked for before it. */
+  const belongs = useRef(cached !== undefined);
+  const again = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const mounted = useRef(false);
 
   useEffect(() => {
     if (key === undefined || !cache) {
@@ -88,10 +113,14 @@ export function useResource<Value>(
     if (current !== undefined) {
       setState({ status: "ready", value: current.value as Value });
     }
-    return cache.subscribe(key, (value) => setState({ status: "ready", value: value as Value }));
+    return cache.subscribe(key, (value) => {
+      belongs.current = true;
+      setState({ status: "ready", value: value as Value });
+    });
   }, [cache, key]);
 
   const run = useCallback(() => {
+    clearTimeout(again.current);
     generation.current += 1;
     const token = generation.current;
     void loadRef
@@ -106,6 +135,7 @@ export function useResource<Value>(
           // Every panel subscribed to this key, including this one, is updated by the write.
           cache.write(key, value);
         } else {
+          belongs.current = true;
           setState({ status: "ready", value });
         }
       })
@@ -113,23 +143,30 @@ export function useResource<Value>(
         if (token !== generation.current) {
           return;
         }
-        setState({
-          failure:
-            error instanceof SignageRequestError
-              ? error.failure
-              : {
-                  code: "SIGNAGE_REQUEST_FAILED",
-                  message: "Signage could not be reached.",
-                  status: 0,
-                },
-          status: "failed",
-        });
+        const failure = failureOf(error);
+        const unanswered = wasUnanswered(failure);
+        setState((shown) =>
+          unanswered && belongs.current && shown.status === "ready"
+            ? { ...shown, outdated: true }
+            : { failure, status: "failed" },
+        );
+        if (unanswered && mounted.current) {
+          again.current = setTimeout(run, READ_AGAIN_MS);
+        }
       });
   }, [cache, key]);
 
   // The caller's dependency list is spread deliberately: a resource reloads when *its* inputs
   // change, which is the whole reason this takes one.
-  useEffect(run, [run, ...dependencies]);
+  useEffect(() => {
+    mounted.current = true;
+    belongs.current = key !== undefined && cache?.read(key) !== undefined;
+    run();
+    return () => {
+      mounted.current = false;
+      clearTimeout(again.current);
+    };
+  }, [run, cache, key, ...dependencies]);
 
   return { reload: run, state };
 }
@@ -143,11 +180,17 @@ export interface Action {
   clearFailure(): void;
 }
 
-export function useAction(onSettled?: () => void): Action {
+/**
+ * `onSettled` follows a mutation that was done. One that got no answer may have been done too: then
+ * `readAgain` reads what is there, so the page shows it. It is never sent again by itself.
+ */
+export function useAction(onSettled?: () => void, readAgain = onSettled): Action {
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState<SignageApiFailure | undefined>(undefined);
   const settled = useRef(onSettled);
   settled.current = onSettled;
+  const unanswered = useRef(readAgain);
+  unanswered.current = readAgain;
 
   const run = useCallback((work: () => Promise<unknown>) => {
     setPending(true);
@@ -159,15 +202,11 @@ export function useAction(onSettled?: () => void): Action {
       })
       .catch((error: unknown) => {
         setPending(false);
-        setFailure(
-          error instanceof SignageRequestError
-            ? error.failure
-            : {
-                code: "SIGNAGE_REQUEST_FAILED",
-                message: "Signage could not be reached.",
-                status: 0,
-              },
-        );
+        const reason = failureOf(error);
+        setFailure(reason);
+        if (wasUnanswered(reason)) {
+          unanswered.current?.();
+        }
       });
   }, []);
 

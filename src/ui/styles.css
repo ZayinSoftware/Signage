@@ -136,7 +136,8 @@
   min-width: 0;
 }
 
-.signage-failure {
+.signage-failure,
+.signage-outdated {
   margin-block-start: var(--signage-gap-tight);
 }
 

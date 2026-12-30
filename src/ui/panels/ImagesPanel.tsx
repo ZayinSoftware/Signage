@@ -29,7 +29,7 @@ import { useAction, useResource } from "../hooks.js";
 import type { FolderRecord, ImageRecord, SettingsResponse } from "../types.js";
 import {
   ConfirmButton,
-  describeFailure,
+  describeUnsaved,
   FailureNote,
   formatDate,
   RowsPlaceholder,
@@ -123,10 +123,11 @@ export function ImagesPanel({
   // The upload queue is built once, so what it files new pictures under is read through a ref.
   const folderRef = useRef<FolderChoice>("all");
   folderRef.current = folder;
-  const move = useAction(() => {
+  const readAgain = (): void => {
     images.reload();
     folders.reload();
-  });
+  };
+  const move = useAction(readAgain);
   const queueRef = useRef<UploadQueue | undefined>(undefined);
   const [renaming, setRenaming] = useState<{ id: string; value: string } | undefined>(undefined);
   const [filter, setFilter] = useState("");
@@ -135,12 +136,12 @@ export function ImagesPanel({
     setRenaming(undefined);
     images.reload();
     announce("Image renamed");
-  });
+  }, images.reload);
   const remove = useAction(() => {
     images.reload();
     folders.reload();
     announce("Image deleted");
-  });
+  }, readAgain);
 
   const queue = useMemo(() => {
     const created = createUploadQueue({
@@ -441,7 +442,7 @@ export function ImagesPanel({
                       pending={rename.pending}
                       problem={
                         renaming?.id === image.id && rename.failure !== undefined
-                          ? describeFailure(rename.failure)
+                          ? describeUnsaved(rename.failure)
                           : undefined
                       }
                       removing={remove.pending}
@@ -472,6 +473,7 @@ export function ImagesPanel({
                     setFolder(created);
                   }
                 }}
+                onUnanswered={readAgain}
               />
             </>
           );
@@ -655,6 +657,7 @@ function FolderDialogs({
   onClose,
   onDeleted,
   onNamed,
+  onUnanswered,
 }: {
   readonly api: SignageApi;
   readonly current: FolderRecord | undefined;
@@ -662,11 +665,12 @@ function FolderDialogs({
   readonly onClose: () => void;
   readonly onDeleted: () => void;
   readonly onNamed: (createdId: string | undefined) => void;
+  readonly onUnanswered: () => void;
 }): ReactElement {
   const announce = useAnnounce();
   const [name, setName] = useState("");
   const input = useRef<HTMLInputElement | null>(null);
-  const save = useAction();
+  const save = useAction(undefined, onUnanswered);
   const { clearFailure } = save;
   useEffect(() => {
     if (dialog === "new" || dialog === "rename") {

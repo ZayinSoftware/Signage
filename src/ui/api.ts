@@ -36,6 +36,11 @@ const GENERIC: SignageApiFailure = {
   status: 0,
 };
 
+/** Signage gave no answer: the server is away, or its answer was lost on the way back. */
+export function wasUnanswered(failure: SignageApiFailure): boolean {
+  return failure.code === GENERIC.code && !(failure.status >= 400 && failure.status < 500);
+}
+
 async function readFailure(response: Response): Promise<SignageApiFailure> {
   try {
     const body = (await response.json()) as {

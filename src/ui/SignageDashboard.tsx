@@ -133,10 +133,16 @@ function SignageWorkspace({ context }: { readonly context: ModuleUiHostContext }
             onActivate={
               mayControl && selectedGroupId !== undefined
                 ? async (timelineId) => {
-                    await api.send("POST", `playback/${selectedGroupId}/activate`, {
-                      timelineId,
-                      when: "now",
-                    });
+                    try {
+                      await api.send("POST", `playback/${selectedGroupId}/activate`, {
+                        timelineId,
+                        when: "now",
+                      });
+                    } catch (error) {
+                      // Without an answer it may play already: the list says what does.
+                      groups.reload();
+                      throw error;
+                    }
                     // Playback opens on what is now true, not on the
                     // timeline it was showing before.
                     cache?.write(
