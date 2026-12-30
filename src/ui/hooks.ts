@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
-import { type SignageApiFailure, SignageRequestError, wasUnanswered } from "./api.js";
+import { failureOf, mayHaveBeenDone, type SignageApiFailure } from "./api.js";
 
 /**
  * One loading state, used everywhere, so every panel in the dashboard fails the same way.
@@ -14,19 +14,13 @@ export type Loadable<Value> =
   | {
       readonly status: "ready";
       readonly value: Value;
-      /** The last re-read got no answer, so this is what was known before. */
+      /** It couldn't be read again just now, so this is what was known before. */
       readonly outdated?: true;
     }
   | { readonly status: "failed"; readonly failure: SignageApiFailure };
 
-/** How long after a reading that got no answer it is tried again. */
+/** How long after a reading that couldn't be done it is tried again. */
 const READ_AGAIN_MS = 5_000;
-
-function failureOf(error: unknown): SignageApiFailure {
-  return error instanceof SignageRequestError
-    ? error.failure
-    : { code: "SIGNAGE_REQUEST_FAILED", message: "Signage could not be reached.", status: 0 };
-}
 
 export interface Resource<Value> {
   readonly state: Loadable<Value>;
@@ -77,12 +71,25 @@ export function createResourceCache(): ResourceCache {
 
 export const ResourceCacheContext = createContext<ResourceCache | undefined>(undefined);
 
+/** What is shown, and what it was read for. */
+interface Held<Value> {
+  readonly inputs: readonly unknown[];
+  readonly state: Loadable<Value>;
+}
+
+function sameInputs(one: readonly unknown[], other: readonly unknown[]): boolean {
+  return one.length === other.length && one.every((input, index) => Object.is(input, other[index]));
+}
+
 /**
  * One thing read from Signage's server.
  *
  * While the server is away, for an update of the platform or a change of its modules, what is on the
  * page stays, with everything someone is typing on it, and the reading is tried again until it is
  * answered. A refusal is an answer: it replaces what was there.
+ *
+ * What was read for one group, timeline or page is never shown for another: from the first render in
+ * which the inputs differ, the panel shows what is known of the new one, or that it is loading.
  */
 export function useResource<Value>(
   load: () => Promise<Value>,
@@ -91,38 +98,27 @@ export function useResource<Value>(
   key?: string,
 ): Resource<Value> {
   const cache = useContext(ResourceCacheContext);
-  const cached = key === undefined ? undefined : cache?.read(key);
-  const [state, setState] = useState<Loadable<Value>>(
-    cached === undefined
+  const inputs = [cache, key, ...dependencies];
+  const known = (): Loadable<Value> => {
+    const cached = key === undefined ? undefined : cache?.read(key);
+    return cached === undefined
       ? { status: "loading" }
-      : { status: "ready", value: cached.value as Value },
-  );
+      : { status: "ready", value: cached.value as Value };
+  };
+  const [held, setHeld] = useState<Held<Value>>(() => ({ inputs, state: known() }));
+  const state = sameInputs(held.inputs, inputs) ? held.state : known();
   const generation = useRef(0);
   const loadRef = useRef(load);
   loadRef.current = load;
-  /** What is on the page is what is asked for now, not what was asked for before it. */
-  const belongs = useRef(cached !== undefined);
+  const inputsRef = useRef<readonly unknown[]>(inputs);
   const again = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const mounted = useRef(false);
-
-  useEffect(() => {
-    if (key === undefined || !cache) {
-      return;
-    }
-    const current = cache.read(key);
-    if (current !== undefined) {
-      setState({ status: "ready", value: current.value as Value });
-    }
-    return cache.subscribe(key, (value) => {
-      belongs.current = true;
-      setState({ status: "ready", value: value as Value });
-    });
-  }, [cache, key]);
 
   const run = useCallback(() => {
     clearTimeout(again.current);
     generation.current += 1;
     const token = generation.current;
+    const asked = inputsRef.current;
     void loadRef
       .current()
       .then((value) => {
@@ -135,8 +131,7 @@ export function useResource<Value>(
           // Every panel subscribed to this key, including this one, is updated by the write.
           cache.write(key, value);
         } else {
-          belongs.current = true;
-          setState({ status: "ready", value });
+          setHeld({ inputs: asked, state: { status: "ready", value } });
         }
       })
       .catch((error: unknown) => {
@@ -144,13 +139,15 @@ export function useResource<Value>(
           return;
         }
         const failure = failureOf(error);
-        const unanswered = wasUnanswered(failure);
-        setState((shown) =>
-          unanswered && belongs.current && shown.status === "ready"
-            ? { ...shown, outdated: true }
-            : { failure, status: "failed" },
-        );
-        if (unanswered && mounted.current) {
+        const uncertain = mayHaveBeenDone(failure);
+        setHeld((shown) => ({
+          inputs: asked,
+          state:
+            uncertain && shown.state.status === "ready" && sameInputs(shown.inputs, asked)
+              ? { ...shown.state, outdated: true }
+              : { failure, status: "failed" },
+        }));
+        if (uncertain && mounted.current) {
           again.current = setTimeout(run, READ_AGAIN_MS);
         }
       });
@@ -158,13 +155,22 @@ export function useResource<Value>(
 
   // The caller's dependency list is spread deliberately: a resource reloads when *its* inputs
   // change, which is the whole reason this takes one.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `inputs` is that list, as this render has it.
   useEffect(() => {
     mounted.current = true;
-    belongs.current = key !== undefined && cache?.read(key) !== undefined;
+    inputsRef.current = inputs;
+    setHeld((shown) => (sameInputs(shown.inputs, inputs) ? shown : { inputs, state: known() }));
+    const unsubscribe =
+      key === undefined
+        ? undefined
+        : cache?.subscribe(key, (value) =>
+            setHeld({ inputs, state: { status: "ready", value: value as Value } }),
+          );
     run();
     return () => {
       mounted.current = false;
       clearTimeout(again.current);
+      unsubscribe?.();
     };
   }, [run, cache, key, ...dependencies]);
 
@@ -181,7 +187,7 @@ export interface Action {
 }
 
 /**
- * `onSettled` follows a mutation that was done. One that got no answer may have been done too: then
+ * `onSettled` follows a mutation that was done. One that wasn't refused may have been done too: then
  * `readAgain` reads what is there, so the page shows it. It is never sent again by itself.
  */
 export function useAction(onSettled?: () => void, readAgain = onSettled): Action {
@@ -189,8 +195,8 @@ export function useAction(onSettled?: () => void, readAgain = onSettled): Action
   const [failure, setFailure] = useState<SignageApiFailure | undefined>(undefined);
   const settled = useRef(onSettled);
   settled.current = onSettled;
-  const unanswered = useRef(readAgain);
-  unanswered.current = readAgain;
+  const uncertain = useRef(readAgain);
+  uncertain.current = readAgain;
 
   const run = useCallback((work: () => Promise<unknown>) => {
     setPending(true);
@@ -204,8 +210,8 @@ export function useAction(onSettled?: () => void, readAgain = onSettled): Action
         setPending(false);
         const reason = failureOf(error);
         setFailure(reason);
-        if (wasUnanswered(reason)) {
-          unanswered.current?.();
+        if (mayHaveBeenDone(reason)) {
+          uncertain.current?.();
         }
       });
   }, []);

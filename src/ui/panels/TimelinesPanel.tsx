@@ -11,9 +11,9 @@ import {
   TextInput,
 } from "@ekklesia/ui";
 import { type ReactElement, useEffect, useId, useRef, useState } from "react";
-import { type SignageApi, wasUnanswered } from "../api.js";
-import { useAnnounce } from "../status.js";
+import { mayHaveBeenDone, type SignageApi } from "../api.js";
 import { useAction, useResource } from "../hooks.js";
+import { useAnnounce } from "../status.js";
 import type {
   FolderRecord,
   ImageRecord,
@@ -1242,10 +1242,10 @@ function AddImagesDialog({
             </InlineNotice>
           )}
           {run.failure === undefined ? undefined : (
-            <InlineNotice tone={wasUnanswered(run.failure) ? "warning" : "danger"}>
+            <InlineNotice tone={mayHaveBeenDone(run.failure) ? "warning" : "danger"}>
               {addedSoFar === 0
                 ? describeUnsaved(run.failure)
-                : wasUnanswered(run.failure)
+                : mayHaveBeenDone(run.failure)
                   ? `Added at least ${addedSoFar} of ${chosen.length}. Check the timeline before you try again.`
                   : `Added ${addedSoFar} of ${chosen.length} before this stopped. The rest were not added. ${describeFailure(run.failure)}`}
             </InlineNotice>

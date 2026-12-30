@@ -11,7 +11,14 @@
  * so its ordering, concurrency, and failure behaviour are exercised directly.
  */
 
-export type UploadStatus = "queued" | "uploading" | "done" | "failed" | "rejected";
+export type UploadStatus =
+  | "queued"
+  | "uploading"
+  | "done"
+  | "failed"
+  | "rejected"
+  /** Sent, and not refused, but nothing says that it was stored: `settle` ends it. */
+  | "unknown";
 
 export interface UploadItem {
   readonly id: string;
@@ -35,7 +42,9 @@ export interface UploadQueueOptions {
   readonly maxBytes: number;
   readonly maxFiles: number;
   /** Uploads exactly one file. Rejecting is a failure for that file and nothing else. */
-  readonly upload: (file: UploadFile) => Promise<void>;
+  readonly upload: (file: UploadFile, id: string) => Promise<void>;
+  /** Whether the file may be stored although `upload` rejected. It is never sent again by itself. */
+  readonly mayBeStored?: (error: unknown) => boolean;
   readonly onChange: (items: readonly UploadItem[]) => void;
   readonly newId?: () => string;
 }
@@ -47,7 +56,15 @@ export interface UploadQueue {
   /** Resolves when nothing is left in flight. */
   drain(): Promise<void>;
   clearFinished(): void;
+  /** Says what became of an upload whose outcome wasn't known. Any other is left as it is. */
+  settle(
+    id: string,
+    outcome: { readonly status: "done" | "unknown"; readonly message?: string },
+  ): void;
 }
+
+/** What an upload with an unknown outcome says until the library was read again. */
+export const UPLOAD_UNKNOWN = "It may be in your library. Look before you add it again.";
 
 /** Formats the two rejections the queue itself makes, so an operator is told before a byte is sent
  * rather than after the server refuses. */
@@ -85,11 +102,15 @@ export function createUploadQueue(options: UploadQueueOptions): UploadQueue {
       active += 1;
       replace(next.item.id, { status: "uploading" });
       void options
-        .upload(next.file)
+        .upload(next.file, next.item.id)
         .then(() => replace(next.item.id, { status: "done" }))
         .catch((error: unknown) => {
           // One bad file fails alone. The rest of the batch keeps going, which is the entire reason
           // a batch is many requests rather than one.
+          if (options.mayBeStored?.(error) === true) {
+            replace(next.item.id, { message: UPLOAD_UNKNOWN, status: "unknown" });
+            return;
+          }
           const failure = error as { failure?: { code?: string; message?: string } };
           replace(next.item.id, {
             code: failure.failure?.code ?? "SIGNAGE_REQUEST_FAILED",
@@ -188,5 +209,18 @@ export function createUploadQueue(options: UploadQueueOptions): UploadQueue {
     },
 
     items: () => [...items],
+
+    settle(id, outcome): void {
+      const item = items.find((candidate) => candidate.id === id);
+      if (
+        item?.status === "unknown" &&
+        (item.status !== outcome.status || item.message !== outcome.message)
+      ) {
+        items = items.map((candidate) =>
+          candidate.id === id ? { id, name: item.name, size: item.size, ...outcome } : candidate,
+        );
+        publish();
+      }
+    },
   };
 }

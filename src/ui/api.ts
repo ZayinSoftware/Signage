@@ -36,9 +36,18 @@ const GENERIC: SignageApiFailure = {
   status: 0,
 };
 
-/** Signage gave no answer: the server is away, or its answer was lost on the way back. */
-export function wasUnanswered(failure: SignageApiFailure): boolean {
-  return failure.code === GENERIC.code && !(failure.status >= 400 && failure.status < 500);
+/** What any error of a request, or around one, comes down to. */
+export function failureOf(error: unknown): SignageApiFailure {
+  return error instanceof SignageRequestError ? error.failure : GENERIC;
+}
+
+/**
+ * Only a refusal (4xx) says that nothing was changed. Without an answer, the change may have been made
+ * and its answer lost. The server's own errors (5xx) say no more: some routes read what they changed,
+ * or ask storage for its addresses, after the change is kept.
+ */
+export function mayHaveBeenDone(failure: SignageApiFailure): boolean {
+  return !(failure.status >= 400 && failure.status < 500);
 }
 
 async function readFailure(response: Response): Promise<SignageApiFailure> {

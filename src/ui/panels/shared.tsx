@@ -11,7 +11,7 @@ import {
   SkeletonGroup,
 } from "@ekklesia/ui";
 import { type ReactElement, type ReactNode, useEffect, useRef, useState } from "react";
-import { type SignageApiFailure, wasUnanswered } from "../api.js";
+import { mayHaveBeenDone, type SignageApiFailure } from "../api.js";
 import type { Loadable } from "../hooks.js";
 import type { ProviderHealth } from "../types.js";
 
@@ -56,7 +56,7 @@ export function renderLoadable<Value>(
       {/* Below, so that no button moves away under someone's finger. */}
       {state.outdated === true ? (
         <InlineNotice className="signage-outdated" tone="warning">
-          Signage can’t be reached right now, so this may be out of date.
+          Signage couldn’t read this again, so it may be out of date.
         </InlineNotice>
       ) : undefined}
     </>
@@ -126,11 +126,15 @@ export function describeFailure(failure: SignageApiFailure): string {
   return failure.message;
 }
 
-/** What an operator is told when something they did failed. Without an answer, it may have been done. */
+/** What an operator is told when something they did failed. Unless it was refused, it may have been
+ * done. */
 export function describeUnsaved(failure: SignageApiFailure): string {
-  return wasUnanswered(failure)
-    ? "This may already be saved. Check before you try again."
-    : describeFailure(failure);
+  if (!mayHaveBeenDone(failure)) {
+    return describeFailure(failure);
+  }
+  const reason =
+    failure.code === "SIGNAGE_STORAGE_UNAVAILABLE" ? "Storage is not available right now. " : "";
+  return `${reason}This may already be saved. Check before you try again.`;
 }
 
 /**
@@ -189,7 +193,10 @@ export function FailureNote({ failure }: { readonly failure: SignageApiFailure |
     return undefined;
   }
   return (
-    <InlineNotice className="signage-failure" tone={wasUnanswered(failure) ? "warning" : "danger"}>
+    <InlineNotice
+      className="signage-failure"
+      tone={mayHaveBeenDone(failure) ? "warning" : "danger"}
+    >
       {describeUnsaved(failure)}
     </InlineNotice>
   );

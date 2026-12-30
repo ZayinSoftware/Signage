@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { createHash } from "node:crypto";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SignageDashboard } from "../../src/ui/SignageDashboard.js";
@@ -81,13 +82,15 @@ const snapshot = (groupId: string, transport: string) => ({
   staticAssetId: null,
   transport,
 });
-const image = (id: string, displayName: string) => ({
+const sha256 = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
+const image = (id: string, displayName: string, bytes = id) => ({
   byteSize: 1000,
+  contentSha256: sha256(bytes),
   contentType: "image/png",
   createdAt: "2026-10-01T15:00:00.000Z",
   displayName,
   expiresAt: null,
-  folderId: null,
+  folderId: null as string | null,
   height: 1080,
   id,
   originalFilename: displayName,
@@ -101,12 +104,27 @@ function server() {
   const timelines = [{ id: "timeline-1", name: "Sunday" }];
   const slots: string[] = [];
   const groups = [group("group-1", "Main"), group("group-2", "Nursery")];
+  const images = [image("img-1", "Welcome"), image("img-2", "Offering")];
   const posts: string[] = [];
+  const filed: string[] = [];
   const state = {
-    /** `keeps-it-and-goes`: the next POST is done, and its answer is lost. */
-    answers: "here" as "gone" | "here" | "keeps-it-and-goes" | "refuses",
+    /**
+     * `keeps-it-and-goes`: the next POST is done, and its answer is lost. `keeps-it-and-fails`: it is
+     * done, and the server says that something went wrong. `slow`: a read is answered on `release()`.
+     */
+    answers: "here" as
+      | "fails"
+      | "gone"
+      | "here"
+      | "keeps-it-and-fails"
+      | "keeps-it-and-goes"
+      | "refuses"
+      | "slow",
+    release: (): void => undefined,
   };
   const gone = () => new Response("", { status: 503 });
+  const failed = (code = "SIGNAGE_OPERATION_FAILED", status = 500) =>
+    jsonResponse({ code, message: "The operation could not be completed." }, status);
   const view = (timeline: { id: string; name: string }) => ({
     description: null,
     eligibleFrom: null,
@@ -144,14 +162,24 @@ function server() {
     ["timelines", () => ({ timelines: timelines.map(view) })],
     [/^timelines\/[^/]+$/u, (path) => detail(path.slice("timelines/".length))],
     ["providers", () => ({ providers: [] })],
-    ["images", () => ({ images: [image("img-1", "Welcome"), image("img-2", "Offering")] })],
-    ["image-folders", () => ({ folders: [] })],
+    ["images", () => ({ images: [...images] })],
+    [
+      "image-folders",
+      () => ({
+        folders: [
+          { createdAt: "2026-10-01T10:00:00.000Z", id: "easter", imageCount: 0, name: "Easter" },
+        ],
+      }),
+    ],
     [
       /^playback\/[^/]+$/u,
       (path) => ({
         current: null,
         history: [],
-        snapshot: snapshot(path.slice("playback/".length), "playing"),
+        snapshot: snapshot(
+          path.slice("playback/".length),
+          path.endsWith("group-1") ? "playing" : "paused",
+        ),
       }),
     ],
   ];
@@ -159,13 +187,54 @@ function server() {
     ...reads.map(([path, read]) => ({
       method: "GET",
       path,
-      respond: (request: { readonly path: string }) =>
-        state.answers === "gone"
-          ? gone()
-          : state.answers === "refuses"
-            ? jsonResponse({ code: "SIGNAGE_NOT_FOUND", message: "Not found." }, 404)
-            : jsonResponse(read(request.path)),
+      respond: async (request: { readonly path: string }) => {
+        if (state.answers === "gone") return gone();
+        if (state.answers === "fails") return failed("SIGNAGE_STORAGE_UNAVAILABLE", 503);
+        if (state.answers === "refuses") return failed("SIGNAGE_NOT_FOUND", 404);
+        if (state.answers === "slow") {
+          await new Promise<void>((resolve) => {
+            state.release = resolve;
+          });
+        }
+        return jsonResponse(read(request.path));
+      },
     })),
+    {
+      method: "POST",
+      path: /^images\?/u,
+      respond: async ({ init, path }) => {
+        if (state.answers === "gone") return gone();
+        posts.push("images");
+        const name = new URLSearchParams(path.slice("images?".length)).get("filename") ?? "";
+        const bytes = await (init as unknown as { body: Blob }).body.text();
+        const stored = images.find((known) => known.contentSha256 === sha256(bytes));
+        const added = stored ?? image(`img-${images.length + 1}`, name, bytes);
+        if (stored === undefined) images.push(added);
+        if (state.answers === "keeps-it-and-goes") {
+          state.answers = "gone";
+          return gone();
+        }
+        return state.answers === "keeps-it-and-fails"
+          ? failed("SIGNAGE_STORAGE_UNAVAILABLE", 503)
+          : jsonResponse({ deduplicated: stored !== undefined, image: added }, 201);
+      },
+    },
+    {
+      method: "PATCH",
+      path: "timelines/timeline-1",
+      respond: () => (state.answers === "fails" ? failed() : jsonResponse(detail("timeline-1"))),
+    },
+    {
+      method: "PATCH",
+      path: /^images\/[^/]+$/u,
+      respond: ({ init, path }) => {
+        const { folderId } = JSON.parse(String(init?.body)) as { folderId: string };
+        filed.push(`${path.slice("images/".length)} in ${folderId}`);
+        const at = images.findIndex((known) => path.endsWith(known.id));
+        images[at] = { ...(images[at] as (typeof images)[number]), folderId };
+        return jsonResponse({ image: images[at] });
+      },
+    },
     {
       method: "POST",
       path: /^timelines(\/[^/]+\/slots)?$/u,
@@ -180,18 +249,23 @@ function server() {
           state.answers = "gone";
           return gone();
         }
-        return jsonResponse(detail(id), 201);
+        return state.answers === "keeps-it-and-fails" ? failed() : jsonResponse(detail(id), 201);
       },
     },
   ];
-  return { posts, routes, slots, state };
+  return { filed, images, posts, routes, slots, state };
 }
 
 async function open(at: string) {
   const signage = server();
   const host = createFakeHost({
     navigation: createFakeNavigation({ initialPath: at }),
-    permissions: ["signage.view", "signage.timelines.manage", "signage.playback.control"],
+    permissions: [
+      "signage.view",
+      "signage.assets.manage",
+      "signage.timelines.manage",
+      "signage.playback.control",
+    ],
     routes: signage.routes,
   });
   const show = () => act(async () => root.render(<SignageDashboard context={host.context} />));
@@ -216,12 +290,12 @@ describe("Signage's pages while the server is away", () => {
     // The page is still there, with what was typed.
     expect(names()).toEqual(["Sunday"]);
     expect(button("Create timeline")).toBeDefined();
-    expect(container.textContent).toContain("can’t be reached right now");
+    expect(container.textContent).toContain("may be out of date");
 
     state.answers = "here";
     await pass(5_000);
     expect(names()).toEqual(["Sunday", "Easter"]);
-    expect(container.textContent).not.toContain("can’t be reached right now");
+    expect(container.textContent).not.toContain("may be out of date");
     expect(posts).toEqual(["timelines"]);
   });
 
@@ -261,22 +335,165 @@ describe("Signage's pages while the server is away", () => {
     expect(names()).toEqual(["Sunday"]);
   });
 
-  it("never shows one group's screen as another's", async () => {
+  it("doesn't take an error of the server for a refusal: the timeline may be there", async () => {
+    const { posts, show, state } = await open("timelines");
+    await show();
+    await pass(0);
+    await click(button("New timeline"));
+    await type(
+      byTestId("signage-new-timeline-dialog")?.querySelector("input") as HTMLInputElement,
+      "Easter",
+    );
+    state.answers = "keeps-it-and-fails";
+    await click(button("Create timeline"));
+    expect(container.textContent).toContain("This may already be saved.");
+    expect(names()).toEqual(["Sunday", "Easter"]);
+    expect(posts).toEqual(["timelines"]);
+  });
+
+  it("keeps the page through an error of the server, and gives it up when it is refused", async () => {
+    const { show, state } = await open("timelines");
+    await show();
+    await pass(0);
+    await click(container.querySelector('button[aria-label="Edit Sunday"]'));
+    const rename = async (to: string) => {
+      await click(button("Rename"));
+      await type(container.querySelector(".signage-rename input") as HTMLInputElement, to);
+      await click(button("Save"));
+    };
+    state.answers = "fails";
+    await rename("Sunday morning");
+    await pass(20_000);
+    expect(byTestId("signage-timeline-editor")).not.toBeNull();
+    expect(names()).toEqual(["Sunday"]);
+    expect(container.textContent).toContain("may be out of date");
+    state.answers = "refuses";
+    await pass(5_000);
+    expect(byTestId("signage-timeline-editor")).toBeNull();
+    expect(container.textContent).toContain("This item no longer exists.");
+  });
+
+  it("never shows one group's screen as another's, not even while the other's is on its way", async () => {
     const { show, state } = await open("");
     await show();
     await pass(0);
-    expect(container.querySelector('[data-testid="signage-playback"]')).not.toBeNull();
+    const screen = () => byTestId("signage-playback");
+    const choose = async (name: string) => {
+      await click(container.querySelector(".signage-group-select button"));
+      const options = [...document.querySelectorAll('[role="option"]')];
+      await click(options.find((option) => option.textContent?.includes(name)));
+    };
+    expect(screen()?.textContent).toContain("Playing");
+
+    // Asked for, and not answered yet: nothing of Main's is there to look at or to press.
+    state.answers = "slow";
+    await choose("Nursery");
+    expect(screen()).toBeNull();
+    const answerNursery = state.release;
+    // Back to Main, which is known. Nursery's late answer changes nothing.
+    await choose("Main");
+    expect(screen()?.textContent).toContain("Playing");
+    await act(async () => answerNursery());
+    await pass(0);
+    expect(screen()?.textContent).toContain("Playing");
+    expect(screen()?.textContent).not.toContain("Paused");
+
+    // Without an answer it is said that it couldn't be read, and it comes by itself.
     state.answers = "gone";
-    await click(container.querySelector(".signage-group-select button"));
-    await click(
-      [...document.querySelectorAll('[role="option"]')].find((option) =>
-        option.textContent?.includes("Nursery"),
-      ),
-    );
-    expect(container.querySelector('[data-testid="signage-playback"]')).toBeNull();
+    await choose("Nursery");
+    expect(screen()).toBeNull();
     state.answers = "here";
     await pass(5_000);
-    expect(container.querySelector('[data-testid="signage-playback"]')).not.toBeNull();
+    expect(screen()?.textContent).toContain("Paused");
+  });
+
+  describe("an upload", () => {
+    const uploads = () => byTestId("signage-uploads")?.textContent;
+    /** Adds a picture while looking inside Easter. */
+    const add = async (bytes: string) => {
+      const input = byTestId("signage-upload-input") as HTMLInputElement;
+      Object.defineProperty(input, "files", {
+        configurable: true,
+        value: [new File([bytes], "slide.png", { type: "image/png" })],
+      });
+      await act(async () => input.dispatchEvent(new Event("change", { bubbles: true })));
+      await settled();
+    };
+    /** Reading a file and its fingerprint take real moments. */
+    const settled = async () => {
+      for (let turn = 0; turn < 10; turn += 1) {
+        await act(() => new Promise((resolve) => setImmediate(resolve)));
+        await pass(0);
+      }
+    };
+    const library = async () => {
+      const signage = await open("images");
+      await signage.show();
+      await pass(0);
+      await click(
+        [...container.querySelectorAll(".signage-folder-chip")].find((chip) =>
+          chip.textContent?.includes("Easter"),
+        ),
+      );
+      return signage;
+    };
+
+    it("whose answer was lost is found in the library, and filed where it was added", async () => {
+      const { filed, images, posts, state } = await library();
+      state.answers = "keeps-it-and-goes";
+      await add("new");
+      expect(uploads()).toContain("May be added");
+      expect(uploads()).toContain("Look before you add it again.");
+      expect(uploads()).not.toContain("Failed");
+      await pass(30_000);
+      expect(uploads()).toContain("May be added");
+
+      state.answers = "here";
+      await pass(5_000);
+      await settled();
+      expect(uploads()).toContain("Added");
+      expect(uploads()).not.toContain("May be added");
+      expect(filed).toEqual(["img-3 in easter"]);
+      expect(images).toHaveLength(3);
+      expect(posts).toEqual(["images"]);
+    });
+
+    it("that the server stored before it failed is found too", async () => {
+      const { filed, posts, state } = await library();
+      state.answers = "keeps-it-and-fails";
+      await add("new");
+      expect(uploads()).toContain("Added");
+      expect(filed).toEqual(["img-3 in easter"]);
+      expect(posts).toEqual(["images"]);
+    });
+
+    it("of a picture that was there already leaves it where it was", async () => {
+      const { filed, images, state } = await library();
+      state.answers = "keeps-it-and-goes";
+      await add("img-1");
+      state.answers = "here";
+      await pass(5_000);
+      await settled();
+      expect(uploads()).toContain("Added");
+      expect(filed).toEqual([]);
+      expect(images).toHaveLength(2);
+    });
+
+    it("that isn't there can be added again, and is never sent again by itself", async () => {
+      const { filed, posts, state } = await library();
+      state.answers = "gone";
+      await add("new");
+      state.answers = "here";
+      await pass(5_000);
+      await settled();
+      expect(uploads()).toContain("Not in your library yet. You can add it again.");
+      expect(posts).toEqual([]);
+      await add("new");
+      // Both are the same picture.
+      expect(uploads()).not.toContain("May be added");
+      expect(posts).toEqual(["images"]);
+      expect(filed).toEqual(["img-3 in easter"]);
+    });
   });
 
   it("asks nothing more once the page is left", async () => {

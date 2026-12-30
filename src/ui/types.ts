@@ -40,6 +40,8 @@ export interface ImageRecord {
   readonly id: string;
   readonly displayName: string;
   readonly originalFilename: string;
+  /** The uploaded bytes, in lowercase hexadecimal: what tells one picture from another. */
+  readonly contentSha256: string;
   readonly contentType: string;
   readonly byteSize: number;
   readonly width: number;

@@ -23,9 +23,9 @@ import {
   type UploadItem,
   type UploadQueue,
 } from "../../browser/uploads.js";
-import type { SignageApi } from "../api.js";
-import { useAnnounce } from "../status.js";
+import { failureOf, mayHaveBeenDone, type SignageApi } from "../api.js";
 import { useAction, useResource } from "../hooks.js";
+import { useAnnounce } from "../status.js";
 import type { FolderRecord, ImageRecord, SettingsResponse } from "../types.js";
 import {
   ConfirmButton,
@@ -143,13 +143,32 @@ export function ImagesPanel({
     announce("Image deleted");
   }, readAgain);
 
+  /** What was sent, for what of it gets no answer. */
+  const sentRef = useRef(new Map<string, SentImage>());
+  const knownRef = useRef<ReadonlySet<string> | undefined>(undefined);
+  knownRef.current =
+    images.state.status === "ready"
+      ? new Set(images.state.value.images.map((image) => image.id))
+      : undefined;
+
   const queue = useMemo(() => {
     const created = createUploadQueue({
       concurrency: settings.uploads.concurrency,
       maxBytes: settings.uploads.maxBytes,
       maxFiles: settings.uploads.batchMaxFiles,
-      onChange: (items) => setUploads(items),
-      upload: async (file) => {
+      mayBeStored: (error) => mayHaveBeenDone(failureOf(error)),
+      onChange: (items) => {
+        setUploads(items);
+        for (const id of sentRef.current.keys()) {
+          const status = items.find((item) => item.id === id)?.status;
+          if (status !== "uploading" && status !== "unknown") {
+            sentRef.current.delete(id);
+          }
+        }
+      },
+      upload: async (file, id) => {
+        const target = folderRef.current;
+        sentRef.current.set(id, { file, folder: target, known: knownRef.current });
         // One image per request, with the label in the query string so the body is exactly the
         // bytes. The server streams and counts them; nothing here buffers a second copy.
         const query = new URLSearchParams({ displayName: file.name, filename: file.name });
@@ -160,18 +179,8 @@ export function ImagesPanel({
         );
         // Added while looking inside a folder, a new picture goes into that folder, so it is where
         // the operator is looking. A picture that was already in the library stays where it was.
-        const target = folderRef.current;
-        if (
-          result?.deduplicated !== true &&
-          result?.image &&
-          target !== "all" &&
-          target !== "none"
-        ) {
-          try {
-            await api.send("PATCH", `images/${result.image.id}`, { folderId: target });
-          } catch {
-            // It is uploaded; at worst it is not filed. That is not a failed upload.
-          }
+        if (result?.deduplicated !== true && result?.image) {
+          await fileImage(api, result.image.id, target);
         }
       },
     });
@@ -208,11 +217,53 @@ export function ImagesPanel({
         if (failed > 0) {
           announce(`${failed} ${failed === 1 ? "image was" : "images were"} not added`);
         }
+        const unknown = outcomes.filter((item) => item.status === "unknown").length;
+        if (unknown > 0) {
+          announce(`${unknown} ${unknown === 1 ? "image" : "images"} may be added`);
+        }
       });
       event.target.value = "";
     },
     [announce, folders, images, queue],
   );
+
+  // An upload whose answer was lost may be stored: the library says so, by the picture's own bytes.
+  // It is then finished as it would have been, in the folder it was added to. It is never sent again.
+  const library = images.state;
+  const { reload: readImages } = images;
+  const { reload: readFolders } = folders;
+  useEffect(() => {
+    if (library.status !== "ready" || library.outdated === true) {
+      return;
+    }
+    for (const item of queue.items()) {
+      const sent = sentRef.current.get(item.id);
+      if (item.status !== "unknown" || sent === undefined) {
+        continue;
+      }
+      void fingerprint(sent.file).then(async (sha256) => {
+        // Without it, or once it is settled or cleared, there is nothing to say.
+        if (sha256 === undefined || !sentRef.current.has(item.id)) {
+          return;
+        }
+        const stored = library.value.images.find((image) => image.contentSha256 === sha256);
+        if (stored === undefined) {
+          queue.settle(item.id, {
+            message: "Not in your library yet. You can add it again.",
+            status: "unknown",
+          });
+          return;
+        }
+        queue.settle(item.id, { status: "done" });
+        announce("1 image added");
+        if (stored.folderId === null && sent.known?.has(stored.id) === false) {
+          await fileImage(api, stored.id, sent.folder);
+          readImages();
+          readFolders();
+        }
+      });
+    }
+  }, [announce, api, library, queue, readFolders, readImages]);
 
   const finished = uploads.filter(
     (item) => item.status !== "queued" && item.status !== "uploading",
@@ -259,7 +310,9 @@ export function ImagesPanel({
                       ? "success"
                       : item.status === "failed" || item.status === "rejected"
                         ? "danger"
-                        : "info"
+                        : item.status === "unknown"
+                          ? "warning"
+                          : "info"
                   }
                 >
                   {UPLOAD_STATUS_LABELS[item.status]}
@@ -770,10 +823,44 @@ function FolderDialogs({
   );
 }
 
+interface SentImage {
+  readonly file: UploadFile;
+  /** Where the operator was looking when it was sent. */
+  readonly folder: FolderChoice;
+  /** What was in the library then, when that was known: a picture that was there stays where it is. */
+  readonly known: ReadonlySet<string> | undefined;
+}
+
+/** Puts a new picture into the folder it was added to. */
+async function fileImage(api: SignageApi, imageId: string, folder: FolderChoice): Promise<void> {
+  if (folder === "all" || folder === "none") {
+    return;
+  }
+  try {
+    await api.send("PATCH", `images/${imageId}`, { folderId: folder });
+  } catch {
+    // It is uploaded; at worst it is not filed. That is not a failed upload.
+  }
+}
+
+/** The SHA-256 of a file's bytes, as the server states it. A browser offers it on an HTTPS page. */
+async function fingerprint(file: UploadFile): Promise<string | undefined> {
+  try {
+    const digest = await crypto.subtle.digest(
+      "SHA-256",
+      await (file as unknown as Blob).arrayBuffer(),
+    );
+    return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  } catch {
+    return undefined;
+  }
+}
+
 const UPLOAD_STATUS_LABELS: Readonly<Record<UploadItem["status"], string>> = Object.freeze({
   done: "Added",
   failed: "Failed",
   queued: "Waiting",
   rejected: "Not added",
+  unknown: "May be added",
   uploading: "Uploading…",
 });
